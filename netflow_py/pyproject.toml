@@ -1,0 +1,36 @@
+# Packaging of the netflow Python package (bindings and helpers for the NetFlowV2 blood flow solver),
+# built with scikit-build-core from CMakeLists.txt.
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.13"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "netflow"
+version = "0.1.0"
+description = "Python bindings for NetFlowV2 (Secomb): blood flow in microvascular networks"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+]
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+wheel.packages = ["src/netflow"]
+build.verbose = true
+
+# Ninja works with whichever compiler is on PATH (MinGW g++ here, cl.exe if a
+# Visual Studio environment is active) instead of requiring Visual Studio.
+[[tool.scikit-build.overrides]]
+if.platform-system = "^win32"
+cmake.args = ["-GNinja"]
+
+# Rebuild when the bindings or the upstream sources change.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "CMakeLists.txt" },
+    { file = "src/**" },
+    { file = "../NetFlowV2/*.cpp" },
+    { file = "../NetFlowV2/*.h" },
+]
