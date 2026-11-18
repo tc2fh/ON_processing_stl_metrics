@@ -1,0 +1,99 @@
+# Spec: lumped capillary territories per vessel tip (grid solver)
+
+Status: DRAFT for the project owner's review (2026-11-18). No code exists. Open decisions are in the last section.
+Sources: `docs/oxygen_literature_notes.md` sections 4 and 10 (Arciero group, Fritz 2022), `docs/oxygen_modeling_notes.md`.
+
+## Why
+Grid solver, whole tree, owner parameters, tissue within 150 um of a vessel wall (2026-11-18): blood inflow is
+20.9 ml/100 ml/min of that tissue (measured sheep optic nerve: 14), the blood gives up only 18% of its oxygen and leaves
+the tips at 44 mmHg (flow-weighted), yet 67% of the tissue is below 10 mmHg. Tripling the consumption raises uptake by
+only 44%. Supply is diffusion limited: the imaged vessels (smallest 12 um, median 84 um) carry enough oxygen but have
+no capillary bed to hand it over. The blood that leaves the 350 tips still carries 82% of the oxygen.
+
+## What the tree gives us (measured)
+- 1 inflow tip (15,704 nl/min) and 350 outflow tips. Outflow per tip: 5th percentile 10, median 39, largest 94 nl/min.
+- Tip diameters: 5th percentile 38, median 71, 95th percentile 118, largest 805 um. These are cut stumps of larger
+  vessels, not terminal arterioles.
+- Distance from a tip to the nearest other tip: 5th percentile 131, median 436, 95th percentile 1,156 um.
+- Blood tension in the tip segments today: 5th percentile 29, median 42, 95th percentile 58 mmHg.
+
+## Model
+One non-spatial capillary compartment per outflow tip, coupled to a spatial territory of grid cells. No capillary
+geometry, no extra flow solve, no return path: blood leaves each compartment into a venous sink that is not modelled.
+
+For tip i with flow Q_i, discharge hematocrit H_i and blood tension P_in,i (from the existing blood pass):
+1. Capillary count N_i = Q_i / Q_C, with Q_C the flow of one capillary (Arciero group: 0.211 nl/min from diameter 6 um,
+   wall shear stress 15 dyn/cm2, viscosity 9.05 cP). Whole tree: 74,426 capillaries, 29 to 445 per tip.
+2. Territory: a set of grid cells with weights w_c that sum to 1, of total volume V_i (sizing: decision 1). Proposed
+   shape: the ball around the tip node whose non-lumen cells have volume V_i. Balls of neighbouring tips may overlap;
+   the exchange terms then add, which is what a denser capillary bed would do.
+3. Exchange conductance of the compartment, G_i = k_L * N_i * L_C (cm3 O2/s/mmHg): L_C is the capillary length and
+   k_L the conductance per capillary length between capillary blood and the mean of its tissue sleeve. k_L combines in
+   series the intravascular and wall resistance of a 6 um vessel (the solver's existing resistance table) and the
+   Krogh sleeve resistance 1/(2 pi D alpha) * f(R_t / r_c) between the wall and the sleeve mean, with sleeve radius
+   R_t = 1/sqrt(pi * rho_L) from the capillary length density rho_L. The writer derives f and verifies it against a
+   finely resolved Krogh cylinder.
+4. Capillary blood: one-dimensional balance along the capillary against the weighted mean tissue tension of the
+   territory, Pbar_i = sum w_c P_c:   Q_i * dC(P_b, H_i)/ds = -G_i * (P_b - Pbar_i),  s from 0 to 1,  P_b(0) = P_in,i,
+   integrated with the blood pass's exact exponential step (same oxygen conservation). Result: uptake
+   U_i = Q_i * (C(P_in,i) - C(P_out,i)) and venous tension P_out,i.
+5. Tissue source: cell c of territory i receives G_i * w_c * (Pstar_i - P_c) with Pstar_i = Pbar_i + U_i / G_i (the
+   effective capillary tension). Summed over the territory this is exactly U_i, so oxygen is conserved to rounding.
+   In the linear system it adds G_i * w_c to the diagonal and G_i * w_c * Pstar_i to the right-hand side: it keeps the
+   matrix symmetric positive definite. Pstar_i is updated in the existing outer iteration, like the blood values.
+6. Consuming tissue = (cells within `tissue_distance` of a vessel wall) or (cells of any territory), lumens excluded.
+
+Only two combinations of the unknown capillary numbers matter: k_L * rho_L (conductance per tissue volume) and the
+territory volume. The capillary length L_C enters only through the territory volume.
+
+## Parameters (all in one dataclass `CapillaryParams`, defaults in `scripts/oxygen_defaults.py`)
+| Parameter | Proposed default | Range to sweep | Source |
+|---|---|---|---|
+| Capillary flow Q_C | 0.211 nl/min | 0.1 to 0.4 | Arciero group (retina) |
+| Capillary diameter | 6 um | fixed | Arciero group |
+| Length density rho_L | 300 mm/mm3 | 160 to 500 | human white matter 160 +/- 96 (Kubikova 2018); retina 500 |
+| Territory volume | by perfusion, 14 ml/100 ml/min | 10 to 25 | sheep optic nerve (decision 1) |
+
+No optic nerve capillary density or capillary length was found in the literature searches.
+
+## Code
+- New file `oxygen_field/capillary.py`: `CapillaryParams`; `territories(...)` (tips, cells, weights, volumes, built
+  once per solve); `exchange(...)` (step 4 for all tips, vectorized). As few functions as possible.
+- `solve(..., capillary: CapillaryParams | None = None)`: None keeps today's behaviour bit for bit.
+- `FieldResult` gains per tip: node, flow, capillary count, territory volume, inlet and venous tension, uptake; and a
+  cell array with the territory index (-1 outside, lowest index where balls overlap, for display only). The mass
+  balance becomes vessel uptake + capillary uptake = consumption.
+- Warnings: a territory clipped by the grid edge (volume lost), a tip whose ball holds fewer than 8 cells, a venous
+  tension below 1 mmHg (flow ceiling reached).
+
+## Validation ladder
+1. `capillary=None` reproduces the committed results exactly.
+2. One compartment in a closed box with uniform tissue: the solution is the analytic Krogh-type result (uniform
+   tissue tension, capillary profile from the 1-D equation); uptake equals consumption to rounding.
+3. k_L against a finely resolved single Krogh cylinder (resolved 6 um vessel on a fine grid).
+4. Oxygen conservation on random networks: vessel uptake + capillary uptake = consumption = inflow - outflow.
+5. Mutation check by an adversarial reviewer (weights not normalised, G on the diagonal only, wrong hematocrit,
+   overlap double counting).
+6. Whole tree, owner parameters, with the sweeps of the table: tissue statistics inside and outside territories,
+   extraction, venous tension distribution, uptake share of vessels and capillaries, flow per tissue volume.
+
+## Known limits (to state with every result)
+- Territories are balls around cut stumps: where a missing subtree really went is unknown. Results inside a territory
+  are a volume average, not a map.
+- Tip flows are set by the flow solver's boundary conditions; several tips share the largest value, 93.8 nl/min.
+- Whether the tree is arterial is assumed (one inflow, 350 outflows), not established.
+- Flow ceiling: the inflow carries 5.8e-5 cm3 O2/s. Territories sized at 14 ml/100 ml/min total 112 mm3; if all of that
+  consumed at the maximum rate 3.75e-4 it would take 73% of the supply (48% at the measured uptake 2.5e-4), plus the
+  near-vessel band. Typical brain extraction is 35 to 40%. Expect high extraction and low venous tensions at the top
+  of the consumption range; that would be a finding about the parameters, not a solver error.
+
+## Decisions for the owner
+1. Territory size. (a, proposed) from measured perfusion: V_i = Q_i / (14 ml/100 ml/min), one measured optic nerve
+   number, total 112 mm3; (b) from capillary anatomy: V_i = N_i * L_C / rho_L, needs a capillary length nobody has
+   measured for the nerve (0.5 mm and 300 mm/mm3 give 124 mm3).
+2. Territory shape. (a, proposed) overlapping balls, exchange terms add; (b) non-overlapping regions grown outward
+   from all tips at once until each has its volume (more code, no double supply, shapes depend on growth order).
+3. Consuming tissue. (a, proposed) near-vessel band united with the territories; (b) territories only; (c) keep the
+   band only and let territories supply but not extend it.
+4. Blood entering the capillaries. (a, proposed) the tip's own blood tension from the blood pass; (b) a fixed
+   arteriolar value for all tips.

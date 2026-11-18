@@ -77,6 +77,13 @@ to be lifted.
 | Viewer panel | A long estimated run time stays a warning, not a refusal. On-screen check allowed on 2026-11-17. |
 | Order of work | 1 commit, then the owed reviews and the lead's code read; 2 new parameters in both solvers and the viewer defaults; 3 shared tissue mask and the first whole-tree comparison of the two solvers; 4 flow per tissue volume, reported to the owner; then check in before capillary territories, nerve mapping or whole-field results in the viewer. |
 
+## Decisions taken on 2026-11-18 (project owner, in the session)
+
+| Topic | Decision |
+|---|---|
+| FFT Green's solver | Stop investing. It stays as a cross-check at low consumption (0.1 times the nerve value: tissue within 1.65 mmHg mean of the grid solver on the shared mask, uptake within 1.2%); at the full value it does not converge and disagrees on wide vessels. The grid solver `oxygen_field` is the working solver. The hypoxic regime therefore has no second solver confirming it. |
+| Capillary supply | Go: lumped capillary territories per vessel tip. Spec first, for the owner's review: `docs/capillary_territories_spec.md`. |
+
 ## Roadmap items stated by the project owner
 
 1. Nerve region, step 1: find a way to map out the region of the nerve (likely not trivial) and record and compare
