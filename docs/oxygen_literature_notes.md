@@ -242,3 +242,68 @@ Attwell 2012; the Secomb 2000 and 2004 originals.
    FFT version of the Green's method as a Secomb-equivalent whole-field reference at 50 um.
 7. Masking the grid to nerve tissue matters: treating the whole box as tissue inflates demand outside the nerve
    (the owner has chosen the whole box for now, knowingly).
+
+## 10. Julia Arciero's group: capillaries as compartments (search of 2026-11-17, requested by the owner)
+
+Tags as above. Full texts opened for Photonics 2021, Albright 2023, Fry 2020, Fry 2024 and the author manuscript of
+La Matematica 2025; abstracts only for the rest.
+
+Headline: the group does not generate realistic capillary networks. Their method is a NON-SPATIAL compartment after
+each terminal arteriole: identical parallel capillaries, each a Krogh cylinder. It is the Albright 2023 entry of
+section 4. They tried an explicit capillary mesh in 2018 and dropped it (Fry 2020 [V]: it "vastly increased computation
+time and lacked the realistic heterogeneity").
+
+Papers:
+- Fry, Coburn, Whiteman, Harris, Siesky, Arciero 2018, Math Biosci 305:1, doi:10.1016/j.mbs.2018.08.005 [V abstract]:
+  mouse retina from confocal images, Secomb's Green's method, explicit homogeneous capillary mesh.
+- Fry, Harris, Siesky, Arciero 2020, Math Biosci 329:108476, doi:10.1016/j.mbs.2020.108476 [V]: arterioles only, flow
+  regulation.
+- Arciero, Fry, Albright et al. 2021, Photonics 8:409, doi:10.3390/photonics8100409 [V]: origin of the hybrid model
+  (human arteriolar network = mouse network scaled 3.6 times in diameter and 5.9 in length, plus capillary, small
+  venule and large venule compartments after every terminal arteriole).
+- Albright, Fry, Verticchio, Siesky, Harris, Arciero 2023, Math Biosci 357:108969, doi:10.1016/j.mbs.2023.108969 [V].
+- Fry, Gyurek, Albright et al. 2024, Math Biosci 377:109292, doi:10.1016/j.mbs.2024.109292 [V]: capillary density
+  varied 250 to 750 per mm2.
+- Fry, Arciero et al. 2025, IOVS 66(1):42, doi:10.1167/iovs.66.1.42 [V abstract]; Arciero, Fry, Gyurek et al. 2025,
+  La Matematica 4:623, doi:10.1007/s44007-025-00164-y [V manuscript]; Brennan et al. 2026, J Theor Biol 624:112412,
+  doi:10.1016/j.jtbi.2026.112412 [V abstract].
+- Older compartment-only models: Arciero et al. 2013, IOVS 54:5584, doi:10.1167/iovs.12-11543; Guidoboni et al. 2014,
+  IOVS 55:4105, doi:10.1167/iovs.13-13611 [V abstracts].
+
+The hybrid method [V]:
+- Count: flow of one capillary Q_C fixed from diameter 6 um, wall shear stress 15 dyn/cm2, viscosity 9.05 cP
+  ([E] Q_C = pi D^3 tau / (32 mu) = 0.211 nl/min, which reproduces their 69,961 capillaries on 14,752 nl/min); the
+  number after terminal arteriole i is Q_i / Q_C (mean 412, range 9 to 2627).
+- Flow: fixed pressures, 40 mmHg inlet, 24 mmHg at every terminal arteriole, 15 mmHg venous.
+- Length: not measured, back-computed from the leftover pressure drop under symmetry assumptions (value not retrieved).
+- Arrangement: none ("does not explicitly account for the spatial locations of the downstream capillaries").
+- Oxygen: one-dimensional blood balance along each capillary with a Krogh sleeve, constant consumption, wall value
+  equal to blood value, zero flux at the outer radius; sleeve width 22 um at 500 capillaries per mm2.
+- [E, search agent's reading of the equations] The sleeves are tissue volume added outside the Green's function
+  domain and return nothing to the spatial field; published maps show arteriolar tissue only.
+
+Parameters [V]: demand 1 to 4 cm3 O2/100 cm3/min (1.7e-4 to 6.7e-4 cm3/cm3/s; our 2.5e-4 is inside); Michaelis
+constant 10 mmHg; human Hill curve P50 26 mmHg, n 2.7 (mouse 41.5 and 3.5); inlet saturation 0.92 (64.2 mmHg), 0.96
+in 2021; terminal arteriole 22 um; total flow 44,805 nl/min for the four-branch human network; D*alpha believed 6e-10
+(exponent lost in the retrieved text) [R]. Hematocrit, binding capacity, capillary length: not retrieved.
+
+Validation [V]: thin. Total flow consistent with human retinal measurements; a 10% capillary density loss lowers
+venous saturation 0.4% in the model against 1.75% by oximetry in early glaucoma; the compartment geometry itself is
+not validated. No oxygen or capillary model of the optic nerve or its head by this group was found (reviews and
+poroelastic lamina perfusion models only: Prada et al. 2016, doi:10.1016/j.survophthal.2015.10.004; Causin et al. 2014,
+doi:10.1016/j.mbs.2014.08.002). No code of their own is published; they cite Secomb's NetFlowV2 and GreensV4_GPU.
+
+Use for our solver [E, search agent and assistant]:
+- It is the blood-side half of the planned "lumped territories per tip", without the spatial half. Adopt it as the
+  per-tip closure: capillary count from the tip flow, territory volume = count x capillary length / length density
+  (so the territory size follows from data instead of being guessed), a one-dimensional capillary blood balance
+  starting from the tension our blood pass delivers at the tip, and an exchange source conductance x (capillary blood
+  value - cell value) in the territory cells with the conductance from the Krogh geometry. No return path (blood
+  leaves through a non-spatial venous sink), no extra flow solve.
+- Needs two numbers without optic nerve data: capillary length density (their retina value 500 per mm2; human white
+  matter 160 +/- 96 mm/mm3, Kubikova 2018) and capillary length. Sweep them.
+- Risks: the flow ceiling (15,704 nl/min feeds about 0.2 cm3 at 2.5e-4 with full extraction, about 0.08 cm3 at 40%);
+  our tips are not terminal arterioles (some are stumps up to 99 um standing for missing subtrees, so territories
+  must be sized by volume, not nearest-tip distance); artery or vein identity of the tree is not established; their
+  sleeves are extra tissue while ours must be the same grid cells that already consume.
+- For a synthetic space-filling capillary network the relevant route is Smith et al. 2019 (section 4), not this group.
