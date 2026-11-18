@@ -1,7 +1,7 @@
 """Run the FFT Green's function solver on the whole real tree (milestone F2c) and write a JSON summary and an .npz.
 
 Usage: python -m greens_fft.whole_tree OUT.json [--domain near|hull|box] [--spacing 50] [--factor 1]
-           [--distance 150] [--margin 100] [--device gpu] [--ramp 1]
+           [--distance 150] [--margin 100] [--max-length 50] [--device gpu] [--ramp 1]
 
 The tissue lattice is the grid of oxygen_field.solve for the same network, spacing and margin (see build_problem), so
 the two fields can be compared cell by cell. The domain is "near" (the default: lattice points within --distance um of
@@ -52,6 +52,7 @@ def build_problem(
     domain: str = "near",
     distance: float | None = 150.0,
     inlet_po2: float = INLET_PO2,
+    max_length: float = 50.0,
 ) -> tuple[GreensProblem, np.ndarray, np.ndarray]:
     """Build the Green's problem on the lattice of oxygen_field.solve and the shared near-vessel tissue domain.
 
@@ -72,6 +73,9 @@ def build_problem(
         domain: "near", "hull" or "box" (see the module docstring).
         distance: For "near": the largest distance (um) of a tissue point from a vessel wall; ignored otherwise.
         inlet_po2: Blood PO2 at the inflow nodes (mmHg).
+        max_length: Largest distance between vessel points (um), independent of the lattice spacing. It was tied to the
+            spacing before, which at 100 um put points 80 to 100 um apart on vessels 130 to 260 um wide and made the
+            Newton iteration stall at 5 percent of the consumption (4 steps with 50 um, 7 with lumen points kept).
 
     Returns:
         The GreensProblem; the lattice origin (3,) in the network's coordinates (um); and a bool (nnt,) array that
@@ -91,7 +95,8 @@ def build_problem(
     hi = np.maximum(start, end).max(0) + diam.max() / 2.0 + margin
     shape = tuple(int(n) for n in np.ceil((hi - lo) / spacing - 1.0e-9))
     origin = lo - (np.array(shape) * spacing - (hi - lo)) / 2.0
-    cut, boundary_po2 = cut_box(network, flow, origin, origin + np.array(shape) * spacing, spacing, inlet_po2, spacing)
+    high = origin + np.array(shape) * spacing
+    cut, boundary_po2 = cut_box(network, flow, origin, high, spacing, inlet_po2, max_length)
     tissue = None  # the hull of upstream
     if domain == "near":
         tissue = np.argwhere(tissue_mask(start, end, diam, origin, shape, spacing, distance))
@@ -183,6 +188,7 @@ def main() -> None:
     parser.add_argument("--factor", type=float, default=1.0, help="factor on the nerve maximum consumption")
     parser.add_argument("--distance", type=float, default=150.0, help="near domain: um from a vessel wall")
     parser.add_argument("--margin", type=float, default=100.0, help="tissue around the vessels (um)")
+    parser.add_argument("--max-length", type=float, default=50.0, help="largest distance between vessel points (um)")
     parser.add_argument("--device", choices=("cpu", "gpu"), default="gpu")
     parser.add_argument("--ramp", default="1", help="comma list of consumption fractions, ending with 1")
     args = parser.parse_args()
@@ -197,7 +203,7 @@ def main() -> None:
         tissparam=(NERVE_PARAMS.tissparam[0] * args.factor, *NERVE_PARAMS.tissparam[1:]),
     )
     problem, origin, is_tissue = build_problem(
-        full, flow, params, args.spacing, args.margin, args.domain, args.distance
+        full, flow, params, args.spacing, args.margin, args.domain, args.distance, max_length=args.max_length
     )
     built = time.perf_counter() - started
     print(f"built nnv {len(problem.ax)} nnt {len(problem.tisspoints)} in {built:.0f} s", flush=True)
@@ -213,6 +219,7 @@ def main() -> None:
         ),
         "distance_um": args.distance if args.domain == "near" else None,
         "margin_um": args.margin,
+        "max_vessel_point_spacing_um": args.max_length,
         "spacing_um": args.spacing,
         "lattice_origin_um": origin.tolist(),
         "lattice_shape": list(problem.shape),

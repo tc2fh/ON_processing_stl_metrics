@@ -146,10 +146,30 @@ residual 7.7) and with the ramp 0.05, 0.2, 0.5, 1 the line search stalls at stag
 cold start of the full nerve consumption is outside what the mean-slope preconditioner can handle; the converged
 whole-tree results above were at 0.1 times the default.
 
+Second round (2026-11-18): stall diagnosis, warm start, comparison with the grid solver
+- The stall at 5 percent consumption on a 100 um lattice (line search at damping 0.004) was a defect of
+  `whole_tree.build_problem`, not of the preconditioner: it tied the vessel point spacing to the lattice spacing, which at
+  100 um put points 80 to 100 um apart on trunk vessels 95 to 262 um wide. Evidence: 19 of 10,870 vessel points (11 of 7,785
+  segments, all trunk segments with q = -93.85 nl/min) carried the residual, with source strengths of +-3e4 and blood
+  PO2 up to 125 above the 75 inlet; the vessel blocks are well conditioned; with the same lattice and points 50 um apart
+  the case converges in 4 steps. `max_length` (default 50 um, `--max-length`) is now independent of the lattice. At 50 um
+  the 5 percent stage always converged (4 steps). Not determined: why keeping lumen points also converges.
+- `solve(..., initial=(qv, qt, g0))` starts from a given point (tested: zero steps from a solution, same solution from a
+  perturbed start).
+- Grid solution mapped to the Green's unknowns (qv from the piece fluxes re-cut per segment, qt from the tension at the
+  Green's points, g0 by least squares over the vessel rows), 50 um, 150 um, margin 100, inlet 75, `NERVE_PARAMS`:
+  full consumption: the Green's residual at the grid solution is 166 mmHg at worst (p50 8.7, p95 35, widest vessels
+  of 550 to 730 um), tissue rows 8.6 mmHg-equivalent, and the warm-started solve fails at step 1 (`linear_failure`,
+  GMRES residual 6.5e3 after 2532 s). Factor 0.1 (both solvers): residual at the grid solution 38 mmHg (vessel) and
+  0.35 (tissue); the warm start converges in 3 steps, 15 GMRES iterations, 141 s. Differences on the 578,995 shared
+  points: |pt| mean 1.65, median 0.85, p95 7.2 mmHg, Green's lower by 1.49 on average; uptake 2.262e-6 against 2.289e-6
+  cm3 O2/s. Details: `compare_f01.json` and `.npz` in the scratch folder `fft_warm`.
+- The full-consumption whole-tree result is still open; the preconditioner for the anoxic regime remains the first item.
+
 Next attempt, in order
-1. A preconditioner that follows the local slope (iterated screened solves with kt weighting) for the anoxic regime; this is
-   now the blocking item for the whole tree.
+1. A preconditioner that follows the local slope (iterated screened solves with kt weighting) for the anoxic regime; this
+   is the blocking item for the whole tree at full consumption (cold start and warm start from the grid solution both fail
+   in the first Newton system).
 2. Ewald-type split of the vessel-tissue sums through the FFT (smooth part on the lattice, short-range part direct within a
    cutoff), verified against `point_source_potential` on a small case: the direct sums dominate at 50 um.
-3. Compare with the grid solver on the shared mask once (1) gives a converged field: `whole_tree` already writes the fields
-   and lattice needed (`OUT.npz`).
+3. Warm starts at intermediate factors (0.3, 0.5) from the converged 0.1 solution, to find where the Newton iteration stops.

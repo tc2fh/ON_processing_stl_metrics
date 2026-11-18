@@ -595,3 +595,49 @@ def test_shipped_sample_at_the_default_consumption_converges() -> None:
     solution = solve(GreensProblem(network, po2, params, greens.Resistance()), tol=1e-3, device="gpu")
     assert solution.converged
     assert solution.g0 == pytest.approx(26.1817, abs=2e-3) and solution.pt.min() == pytest.approx(6.51, abs=0.02)
+
+
+def test_warm_start_from_a_solution_takes_no_step_and_from_a_perturbed_point_finds_the_same_solution() -> None:
+    """initial=(qv, qt, g0): the converged solution is accepted at once, a perturbed one converges to it."""
+    *_, problem = branched_problem()
+    cold = solve(problem, tol=1e-6)
+    assert cold.converged
+    same = solve(problem, tol=1e-6, initial=(cold.qv, cold.qt, cold.g0))
+    assert same.converged and same.iterations == 0 and same.krylov == 0
+    assert np.array_equal(same.qv, cold.qv) and same.g0 == cold.g0
+    rng = np.random.default_rng(7)
+    start = (cold.qv * (1.0 + 0.3 * rng.standard_normal(len(cold.qv))), cold.qt * 0.5, cold.g0 + 5.0)
+    warm = solve(problem, tol=1e-6, initial=start)
+    assert warm.converged and warm.iterations > 0
+    assert np.abs(warm.pt - cold.pt).max() < 1e-4 and abs(warm.g0 - cold.g0) < 1e-4
+    assert np.abs(warm.qv - cold.qv).max() < 1e-4 * np.abs(cold.qv).max()
+    assert start[0][0] != cold.qv[0]  # the caller's arrays are not overwritten
+
+
+def test_warm_start_with_wrong_shapes_or_non_finite_values_is_a_value_error() -> None:
+    """initial must match the unknowns and be finite."""
+    *_, problem = branched_problem()
+    nnv, nnt = len(problem.ax), len(problem.tisspoints)
+    bad_starts = [
+        (np.zeros(nnv - 1), np.zeros(nnt), 1.0),
+        (np.zeros(nnv), np.zeros(nnt + 1), 1.0),
+        (np.zeros(nnv), np.full(nnt, np.nan), 1.0),
+        (np.zeros(nnv), np.zeros(nnt), np.inf),
+    ]
+    for bad in bad_starts:
+        with pytest.raises(ValueError, match="initial"):
+            solve(problem, initial=bad)
+
+
+def test_vessel_point_spacing_is_independent_of_the_lattice_spacing() -> None:
+    """max_length sets the vessel points (50 um by default), the lattice stays that of the grid solver."""
+    greens = pytest.importorskip("greens")
+    from greens_fft.whole_tree import build_problem
+
+    network, flow = branched()
+    params = greens.SoluteParams()
+    default, origin, _ = build_problem(network, flow, params, 100.0, 100.0, "box")
+    fine, fine_origin, _ = build_problem(network, flow, params, 100.0, 100.0, "box", max_length=25.0)
+    coarse, _, _ = build_problem(network, flow, params, 100.0, 100.0, "box", max_length=100.0)
+    assert fine.shape == default.shape and np.array_equal(origin, fine_origin)
+    assert len(fine.ax) > len(default.ax) > len(coarse.ax) and default.ds.max() <= 50.0 and fine.ds.max() <= 25.0

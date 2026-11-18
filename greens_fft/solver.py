@@ -68,8 +68,10 @@ def solve(
     device: str = "cpu",
     verbose: bool = False,
     ramp: tuple[float, ...] = (1.0,),
+    initial: tuple[np.ndarray, np.ndarray, float] | None = None,
 ) -> Solution:
-    """Solve the problem from upstream's cold start (uniform tissue sink at g0, vessel efflux by length and flow).
+    """Solve the problem from upstream's cold start (uniform tissue sink at g0, vessel efflux by length and flow),
+    or from a given point.
 
     The consumption can be ramped (continuation): each fraction in `ramp` of the problem's own maximum consumption is
     solved in turn, starting from the previous solution; the intermediate stages use a tenfold tolerance. A stage that
@@ -86,17 +88,26 @@ def solve(
         verbose: Print one line per step.
         ramp: Fractions of the consumption to solve in turn, positive and ending with exactly 1.0 (a ramp that stops
             short would report convergence for a reduced problem).
+        initial: (qv, qt, g0) to start from instead of the cold start, for example another solver's solution mapped
+            to these unknowns; with a ramp it is the start of the first stage. Shapes (nnv,), (nnt,) and a float.
 
     Returns:
         The Solution; `status` says why a run that did not converge stopped.
 
     Raises:
-        ValueError: If the ramp is empty, has a fraction that is not positive, or does not end at 1.0.
+        ValueError: If the ramp is empty, has a fraction that is not positive, or does not end at 1.0, or `initial`
+            has the wrong shapes or is not finite.
     """
     if not ramp or min(ramp) <= 0.0 or ramp[-1] != 1.0:
         raise ValueError(f"ramp must be positive fractions ending with 1.0, not {ramp!r}")
     started = time.perf_counter()
     seg, nnv = problem.seg, len(problem.ax)
+    if initial is not None and (
+        np.shape(initial[0]) != (nnv,)
+        or np.shape(initial[1]) != (len(problem.tisspoints),)
+        or not (np.isfinite(initial[0]).all() and np.isfinite(initial[1]).all() and np.isfinite(initial[2]))
+    ):
+        raise ValueError("initial must be finite (qv (nnv,), qt (nnt,), g0)")
     low = problem.lowflow[seg]
     diff = problem.params.diff * 1e8
     selfscale = np.diag(problem.gvv) / diff + problem.gamma[seg] / problem.ds[seg]
@@ -189,8 +200,11 @@ def solve(
 
     try:
         problem.scale_consumption(ramp[0])
-        qt = problem.consumption(np.full(len(problem.tisspoints), g0))
-        qv = -qt.sum() * weight / weight.sum()
+        if initial is None:
+            qt = problem.consumption(np.full(len(problem.tisspoints), g0))
+            qv = -qt.sum() * weight / weight.sum()
+        else:
+            qv, qt, g0 = np.array(initial[0], dtype=float), np.array(initial[1], dtype=float), float(initial[2])
         for stage, fraction in enumerate(ramp):
             problem.scale_consumption(fraction)
             params = problem.params
