@@ -2,7 +2,7 @@
 
 Usage: python -m greens_fft.whole_tree DOMAIN SPACING FACTOR OUT.json [DEVICE [RAMP]]
   DOMAIN hull (upstream's tissue domain) or box (every lattice point of the padded bounding box); SPACING is the
-  lattice spacing in um; FACTOR scales the default consumption; RAMP is a comma list of consumption fractions for
+  lattice spacing in um; FACTOR scales the nerve maximum consumption (scripts.oxygen_defaults); RAMP is a comma list of consumption fractions for
   continuation (default 1).
 """
 
@@ -31,6 +31,7 @@ def main() -> None:
     from greens_fft.problem import GreensProblem
     from greens_fft.solver import solve
     from scripts.netflow_to_greens import cut_box
+    from scripts.oxygen_defaults import INLET_PO2, NERVE_PARAMS
 
     domain, spacing, factor = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
     out, device = sys.argv[4], (sys.argv[5] if len(sys.argv) > 5 else "gpu")
@@ -42,9 +43,9 @@ def main() -> None:
     )
     corners = np.asarray(full.cnode)
     network, po2 = cut_box(
-        full, flow, corners.min(0) - 50, corners.max(0) + 50, spacing, 40.0
+        full, flow, corners.min(0) - 50, corners.max(0) + 50, spacing, INLET_PO2
     )
-    base = greens.SoluteParams()
+    base = NERVE_PARAMS
     params = dataclasses.replace(
         base,
         errfac=1e-6,

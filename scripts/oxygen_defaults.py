@@ -1,0 +1,19 @@
+"""The project's oxygen parameters in one place (constants only), from the owner decisions of 2026-11-17.
+
+See docs/oxygen_modeling_notes.md (second decisions table). The defaults of the greens package itself mirror upstream
+and are not changed; the viewer panel and greens_fft.whole_tree take these values instead.
+"""
+
+import dataclasses
+
+import greens
+
+# Human optic nerve parameters: the package defaults with the human hemoglobin curve (P50 26.7 mmHg, Hill exponent 2.7),
+# tissue D*alpha 6e-10 cm3 O2/cm/s/mmHg, and the maximum consumption 3.75e-4 cm3 O2/cm3/s with the Michaelis constant
+# kept at 10.5 mmHg. The actual uptake of myelinated nerve is 2.5e-4 cm3 O2/cm3/s; the maximum is 1.5 times that
+# because the Michaelis constant stays 10.5 mmHg.
+NERVE_PARAMS = dataclasses.replace(greens.SoluteParams(), p50=26.7, fn=2.7, diff=6e-10, tissparam=(3.75e-4, 10.5, 0.0))
+# Inlet (boundary) blood PO2 in mmHg, as in the Sigal group's lamina cribrosa models.
+INLET_PO2 = 75.0
+# Range of the maximum consumption in cm3 O2/cm3/s for sensitivity runs: actual uptake 1.5e-4 to 5e-4 times 1.5.
+CONSUMPTION_RANGE = (2.25e-4, 7.5e-4)

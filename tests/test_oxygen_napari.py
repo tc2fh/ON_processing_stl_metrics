@@ -28,16 +28,18 @@ from qtpy.QtWidgets import QApplication, QWidget
 from scripts import oxygen_napari, viewer_common
 from scripts.ims_napari import view_box
 from scripts.netflow_to_greens import cut_box
+from scripts.oxygen_defaults import INLET_PO2, NERVE_PARAMS
 from scripts.oxygen_napari import (
     BOX,
     NOT_CONVERGED,
+    PO2_BAR,
     TISSUE,
     VESSEL,
     OxygenPanel,
     estimate_seconds,
 )
 from scripts.solver_worker import lumen_mask
-from scripts.view_netflow_napari import NetFlowPanel, build_viewer
+from scripts.view_netflow_napari import NetFlowPanel, build_viewer, colorbar_of
 from scripts.viewer_common import SIDES, VERTICES_PER_TUBE
 from tests.test_view_netflow_napari import hand_network, wait_until
 
@@ -123,8 +125,10 @@ def test_the_panel_is_docked_and_has_documented_defaults(make_viewer) -> None:
     assert items == (["gpu", "cpu"] if greens.has_gpu() else ["cpu"])
     assert panel.run_button.text() == "Run" and panel.run_button.isEnabled()
     default = OxygenPanel(viewer, viewer.window.dock_widgets["NetFlow"])
-    assert default.spacing.value() == 50.0 and default.inlet.value() == 80.0
-    assert default.consumption.value() == 0.00125 == greens.SoluteParams().tissparam[0]
+    assert default.spacing.value() == 50.0 and default.inlet.value() == 75.0 == INLET_PO2
+    assert default.consumption.value() == 3.75e-4 == NERVE_PARAMS.tissparam[0]
+    assert NERVE_PARAMS.p50 == 26.7 and NERVE_PARAMS.fn == 2.7 and NERVE_PARAMS.diff == 6e-10
+    assert greens.SoluteParams().tissparam[0] == 0.00125 and greens.SoluteParams().p50 == 40.2  # package unchanged
     assert default.device.currentText() == ("gpu" if greens.has_gpu() else "cpu")
     default.deleteLater()
 
@@ -246,11 +250,12 @@ def test_run_adds_three_layers_with_correct_placement_and_limits(solved) -> None
     assert all(layer.name in viewer.layers for layer in panel.layers)
     assert tissue.data.shape == (10, 8, 10) and tissue.data.dtype == np.float32
     assert np.allclose(tissue.scale, [20.0, 18.75, 20.0]) and np.allclose(tissue.translate, BOX_LOW + tissue.scale / 2)
-    assert tuple(tissue.contrast_limits) == (0.0, 80.0) and tissue.projection_mode.value == "none"
-    assert tuple(tissue.units) == ("um",) * 3 and tissue.metadata["colorbar"] == TISSUE and tissue.rendering == "mip"
+    assert tuple(tissue.contrast_limits) == (0.0, INLET_PO2) and tissue.projection_mode.value == "none"
+    assert tuple(tissue.units) == ("um",) * 3 and tissue.metadata["colorbar"] == PO2_BAR and tissue.rendering == "mip"
     assert tissue.colormap.name == viewer.layers[VESSEL].colormap.name and tissue.colorbar.visible
     vessels = viewer.layers[VESSEL]
-    assert tuple(vessels.contrast_limits) == (0.0, 80.0) and vessels.metadata["colorbar"] == VESSEL and vessels.colorbar.visible
+    assert tuple(vessels.contrast_limits) == (0.0, INLET_PO2) and vessels.metadata["colorbar"] == PO2_BAR
+    assert not vessels.colorbar.visible  # one shared bar, on the tissue layer
     assert tuple(vessels.units) == ("um",) * 3 and viewer.layers[BOX].colorbar.visible is False
 
 
@@ -641,8 +646,9 @@ def test_a_non_converged_result_stays_marked_on_screen(make_viewer) -> None:
     names = [TISSUE + NOT_CONVERGED, VESSEL + NOT_CONVERGED, BOX + NOT_CONVERGED]
     assert [layer.name for layer in panel.layers] == names
     assert all(layer in viewer.layers for layer in panel.layers)
-    assert panel.layers[0].metadata["colorbar"] == names[0] and panel.layers[1].metadata["colorbar"] == names[1]
-    assert all(name in viewer.canvas.overlays.text.text for name in names[:2])
+    assert all(layer.metadata["not_converged"] for layer in panel.layers)
+    lines = viewer.canvas.overlays.text.text.splitlines()
+    assert PO2_BAR in lines and lines[-1] == "OXYGEN NOT CONVERGED"
     negative = int((result.po2[np.isfinite(result.po2) & ~lumen_cells(panel)] < 0).sum())
     assert negative > 0 and np.nanmin(panel.layers[0].data) >= 0  # negative PO2 is not drawn as if it were 0
     assert f"{negative} of the" in panel.summary.text() and "negative PO2, which is not physical" in panel.summary.text()
@@ -925,3 +931,83 @@ def test_the_exit_cleanup_does_not_keep_a_destroyed_panel_alive(make_viewer) -> 
     sip.delete(owner)
     gc.collect()
     assert reference() is None
+
+
+def bars_and_labels(viewer: napari.Viewer) -> tuple[list[str], list[str]]:
+    """Return the labels of the colorbars that are drawn (layer and bar visible) and the lines of the corner text."""
+    drawn = [
+        layer.metadata["colorbar"]
+        for layer in reversed(viewer.layers)
+        if layer.visible and "colorbar" in layer.metadata and colorbar_of(layer).visible
+    ]
+    lines = [line for line in viewer.canvas.overlays.text.text.splitlines() if line != "OXYGEN NOT CONVERGED"]
+    return drawn, lines
+
+
+def test_one_po2_colorbar_serves_both_layers_and_matches_the_corner_text(make_viewer) -> None:
+    """Tissue and vessel layers draw one bar; hiding the tissue moves it to the vessels; the text follows the bars."""
+    viewer, _, panel = make_viewer()
+    run_and_wait(panel)
+    tissue, vessel = panel.layers[:2]
+    drawn, lines = bars_and_labels(viewer)
+    assert drawn == lines and drawn.count(PO2_BAR) == 1
+    assert tissue.colorbar.visible and not vessel.colorbar.visible
+    tissue.visible = False
+    drawn, lines = bars_and_labels(viewer)
+    assert vessel.colorbar.visible and drawn == lines and drawn.count(PO2_BAR) == 1
+    vessel.visible = False
+    drawn, lines = bars_and_labels(viewer)
+    assert PO2_BAR not in drawn and drawn == lines
+    tissue.visible = vessel.visible = True
+    drawn, lines = bars_and_labels(viewer)
+    assert drawn == lines and drawn.count(PO2_BAR) == 1 and not vessel.colorbar.visible
+    run_and_wait(panel)  # new layers: still one bar
+    drawn, lines = bars_and_labels(viewer)
+    assert drawn == lines and drawn.count(PO2_BAR) == 1
+
+
+def test_a_non_converged_map_always_shows_a_short_warning_line_in_the_corner(make_viewer) -> None:
+    """Layer names keep the suffix; the corner has short labels plus OXYGEN NOT CONVERGED while a layer is visible."""
+    viewer, _, panel = make_viewer()
+    panel.consumption.setValue(0.5)
+    run_and_wait(panel)
+    assert not panel.result.converged
+    lines = viewer.canvas.overlays.text.text.splitlines()
+    assert lines[-1] == "OXYGEN NOT CONVERGED" and all(len(line) <= 26 for line in lines)
+    for layer in panel.layers:
+        layer.visible = False
+    assert "OXYGEN NOT CONVERGED" not in viewer.canvas.overlays.text.text  # nothing of the map is drawn
+    panel.layers[1].visible = True
+    assert "OXYGEN NOT CONVERGED" in viewer.canvas.overlays.text.text  # the vessels alone are still marked
+    panel.consumption.setValue(LOW_CONSUMPTION)
+    run_and_wait(panel)
+    assert "NOT CONVERGED" not in viewer.canvas.overlays.text.text
+
+
+def test_empty_labels_take_no_space_and_text_never_resizes_the_dock(make_viewer) -> None:
+    """Note and status are hidden while empty, the panel's size hints do not depend on its text, and no line is clipped."""
+    _, _, panel = make_viewer()
+    assert panel.note.isHidden() and panel.status.isHidden() and panel.summary.isHidden() and not panel.region.isHidden()
+    hints = (panel.minimumSizeHint(),)
+    run_and_wait(panel)
+    assert not panel.summary.isHidden() and panel.status.isHidden() and panel.note.isHidden()
+    assert panel.minimumSizeHint() == hints[0]
+    body = panel.widget()
+    assert panel.widgetResizable() and panel.horizontalScrollBarPolicy().name == "ScrollBarAlwaysOff"
+    layout = body.layout()
+    assert layout.hasHeightForWidth()  # the scroll area then gives the wrapped labels their full height
+    for width in (200, 300, 600):
+        inner = width - sum(layout.getContentsMargins()[::2])
+        needed = sum(label.heightForWidth(inner) for label in (panel.region, panel.summary))
+        assert layout.heightForWidth(width) >= needed > 0
+
+
+def test_the_solve_uses_the_nerve_parameters_and_the_summary_says_so(make_viewer, monkeypatch) -> None:
+    """The solver gets the human hemoglobin curve and the nerve diffusivity with the panel's consumption."""
+    _, _, panel = make_viewer()
+    sent = []
+    start = panel.job.start
+    monkeypatch.setattr(panel.job, "start", lambda kind, arguments: sent.append(arguments[6]) or start(kind, arguments))
+    run_and_wait(panel)
+    assert sent == [dataclasses.replace(NERVE_PARAMS, tissparam=(panel.consumption.value(), 10.5, 0.0))]
+    assert "hemoglobin P50 26.7 mmHg, Hill exponent 2.7; tissue D*alpha 6e-10" in panel.summary.text()

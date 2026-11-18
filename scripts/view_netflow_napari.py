@@ -86,6 +86,18 @@ def contrast_limits(values: np.ndarray) -> tuple[float, float]:
     return low, high
 
 
+def colorbar_of(layer: napari.layers.Layer):
+    """Return the colorbar overlay of a layer (a Points layer has a face colorbar, the others one colorbar).
+
+    Args:
+        layer: Any napari layer that can show a colorbar.
+
+    Returns:
+        Its colorbar overlay.
+    """
+    return layer.face_colorbar if hasattr(layer, "face_colorbar") else layer.colorbar
+
+
 class NetFlowPanel(QWidget):
     """Dock panel that owns the NetFlow layers of a viewer, shows segment details and re-runs the simulation.
 
@@ -586,14 +598,17 @@ def build_viewer(
     panel = None
     if network is not None:
         panel = NetFlowPanel(viewer, flow_network, rheology, solver, first_result)
-        viewer.window.add_dock_widget(panel, name="NetFlow", area="right")
+        flow_dock = viewer.window.add_dock_widget(panel, name="NetFlow", area="right")
         viewer.layers.selection.active = panel.layers["flow"]
-        viewer.window.add_dock_widget(OxygenPanel(viewer, panel), name="Oxygen", area="right")
+        # a tab behind the NetFlow panel: stacked, the two panels do not fit the window height
+        viewer.window.add_dock_widget(OxygenPanel(viewer, panel), name="Oxygen", area="right", tabify=True)
+        flow_dock.raise_()  # the NetFlow tab stays in front
 
     def label_colorbars(event: Event | None = None) -> None:
-        """Name every visible colorbar layer on the canvas, top to bottom in layer-list order (= bars left to right).
+        """Name every visible colorbar on the canvas, top to bottom in layer-list order (= bars left to right).
 
-        The first line names the leftmost bar and the layer at the top of the layer list.
+        The first line names the leftmost bar and the layer at the top of the layer list. A last line says
+        OXYGEN NOT CONVERGED while a visible layer carries the metadata flag "not_converged".
 
         Args:
             event: Napari visibility event (unused).
@@ -601,16 +616,28 @@ def build_viewer(
         Returns:
             None.
         """
-        labels = [
-            layer.metadata["colorbar"]
-            for layer in reversed(viewer.layers)
-            if layer.visible and "colorbar" in layer.metadata
-        ]
+        shown = [layer for layer in reversed(viewer.layers) if layer.visible]
+        labels = [layer.metadata["colorbar"] for layer in shown if "colorbar" in layer.metadata and colorbar_of(layer).visible]
+        if any(layer.metadata.get("not_converged") for layer in shown):
+            labels.append("OXYGEN NOT CONVERGED")
         viewer.canvas.overlays.text.text = "\n".join(labels)
         viewer.canvas.overlays.text.visible = bool(labels)
 
+    def watch(layer: napari.layers.Layer) -> None:
+        """Follow the visibility and colorbar of a layer that has a colorbar label (or a not converged flag).
+
+        Args:
+            layer: The layer.
+
+        Returns:
+            None.
+        """
+        if "colorbar" in layer.metadata or "not_converged" in layer.metadata:
+            layer.events.visible.connect(label_colorbars)
+            colorbar_of(layer).events.visible.connect(label_colorbars)
+
     def watch_inserted(event: Event) -> None:
-        """Follow the visibility of a layer added later (the Oxygen panel replaces its layers on every run).
+        """Follow a layer added later (the Oxygen panel replaces its layers on every run).
 
         Args:
             event: Napari layer-list insertion event.
@@ -618,13 +645,11 @@ def build_viewer(
         Returns:
             None.
         """
-        if "colorbar" in event.value.metadata:
-            event.value.events.visible.connect(label_colorbars)
+        watch(event.value)
         label_colorbars()
 
     for layer in viewer.layers:
-        if "colorbar" in layer.metadata:
-            layer.events.visible.connect(label_colorbars)
+        watch(layer)
     viewer.layers.events.inserted.connect(watch_inserted)
     viewer.layers.events.removed.connect(label_colorbars)
     label_colorbars()

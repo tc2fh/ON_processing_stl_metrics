@@ -11,7 +11,11 @@ in um, (z, y, x) order, replaced as a whole (built first, then swapped in at the
     used.
   "vessel PO2 [mmHg]": tubes of the cut network (also the vessels kept outside the box), colored by blood PO2.
   "oxygen box": the outline of the box.
-The layer names and colorbar labels of a run that did not converge end in NOT CONVERGED.
+The layer names of a run that did not converge end in NOT CONVERGED, and the viewer's corner text then carries the
+line OXYGEN NOT CONVERGED (the layers' metadata flag "not_converged"). Tissue and vessel layers share one colorbar
+(PO2_BAR, on the tissue layer; on the vessel layer while the tissue layer is hidden).
+The panel scrolls inside its dock, so no amount of text changes the size of the window. Its parameters come from
+scripts.oxygen_defaults.
 Grid points inside a vessel lumen are masked because the line-source model puts a PO2 above the blood value there;
 negative PO2 is not physical and is masked too (the summary counts both).
 """
@@ -28,17 +32,21 @@ import numpy as np
 from napari.components import LayerList
 from napari.utils.colormaps import Colormap, ensure_colormap
 from napari.utils.events import Event
+from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
+    QFrame,
     QLabel,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
 from scripts.ims_napari import view_box
 from scripts.netflow_to_greens import MAX_GRID_POINTS
+from scripts.oxygen_defaults import INLET_PO2, NERVE_PARAMS
 from scripts.solver_worker import MAX_LENGTH
 from scripts.viewer_common import SIDES, SolverRun, tube_mesh
 
@@ -61,12 +69,38 @@ TISSUE_FRACTION = 0.75
 COEFFICIENTS = {"gpu": (1.0, 4e-3, 2e-7, 2.4e-9), "cpu": (1.0, 1.6e-2, 0.0, 2.4e-6)}
 # Viridis without its darkest tenth, so that low values stay visible on the black canvas.
 COLORMAP = Colormap(ensure_colormap("viridis").map(np.linspace(0.1, 1.0, 256)), name="viridis-trim")
-DEFAULT_CONSUMPTION = greens.SoluteParams().tissparam[0]  # cm3 O2 / cm3 / s
+PO2_BAR = "PO2 tissue+vessel [mmHg]"  # the shared colorbar label: short, so that it fits a narrow canvas corner
 INLET_RANGE = (1.0, 760.0)  # mmHg; no oxygen at the inlet is no model, and the color range needs 0 < inlet
 NOT_CONVERGED = " - NOT CONVERGED"
 TOOLTIP_LINES, TOOLTIP_WIDTH = 10, 160  # the most solver warnings (and characters of each) a tooltip carries
 RED = "color: #e74c3c"
 ORANGE = "color: #e67e22"
+
+
+class TextLabel(QLabel):
+    """Word-wrapped label that takes no space while its text is empty."""
+
+    def __init__(self) -> None:
+        """Create an empty, hidden label.
+
+        Returns:
+            None.
+        """
+        super().__init__()
+        self.setWordWrap(True)
+        self.setVisible(False)
+
+    def setText(self, text: str) -> None:
+        """Set the text and show the label only if the text is not empty.
+
+        Args:
+            text: New text.
+
+        Returns:
+            None.
+        """
+        super().setText(text)
+        self.setVisible(bool(text))
 
 
 def spin_box(low: float, high: float, decimals: int, step: float, value: float) -> QDoubleSpinBox:
@@ -195,8 +229,11 @@ def swap_layers(
         raise
 
 
-class OxygenPanel(QWidget):
+class OxygenPanel(QScrollArea):
     """Dock panel that solves tissue oxygen in the 2D view's box and shows it as layers.
+
+    The controls sit in a frameless vertical scroll area (no horizontal scrolling), so the panel can be as small as
+    the dock and every wrapped line can still be read, and the text never resizes the window.
 
     The Run button solves in a separate process (the button then reads Cancel) from the flow result that the
     NetFlow panel shows now. It is disabled while the NetFlow panel runs. The status line above the summary
@@ -222,20 +259,23 @@ class OxygenPanel(QWidget):
         self.base, self.tooltip = "", ""  # description and solver warnings of the displayed result
         self.refusal = ""  # the status text of a refused Run, which goes away when the inputs change
         self.result: greens.OxygenResult | None = None  # the displayed solver result
-        self.shown_box = (np.zeros(3), 80.0)  # box minimum (z, y, x) and inlet PO2 of the running or last run
+        self.shown_box = (np.zeros(3), INLET_PO2)  # box minimum (z, y, x) and inlet PO2 of the running or last run
         self.job = SolverRun(self, self.show_elapsed, self.end_run)
 
         self.spacing = spin_box(1.0, 1000.0, 1, 5.0, 50.0)
-        self.inlet = spin_box(*INLET_RANGE, 1, 5.0, 80.0)
-        self.consumption = spin_box(1e-6, 1.0, 6, 1e-4, DEFAULT_CONSUMPTION)
+        self.inlet = spin_box(*INLET_RANGE, 1, 5.0, INLET_PO2)
+        self.consumption = spin_box(1e-6, 1.0, 6, 1e-4, NERVE_PARAMS.tissparam[0])
         self.device = QComboBox()
         self.device.addItems(["gpu", "cpu"] if greens.has_gpu() else ["cpu"])
-        self.region, self.status, self.summary, self.note = QLabel(), QLabel(), QLabel(), QLabel()
+        self.region, self.status, self.summary, self.note = TextLabel(), TextLabel(), TextLabel(), TextLabel()
         self.run_button = QPushButton("Run")
         self.run_button.clicked.connect(self.run)
-        layout = QVBoxLayout(self)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        heading = QLabel("Box: the 2D view by a z thickness equal to its larger side")
+        heading.setWordWrap(True)
         for widget in (
-            QLabel("Box: the 2D view by a z thickness equal to its larger side"),
+            heading,
             self.region,
             QLabel("Grid spacing [um]"),
             self.spacing,
@@ -252,8 +292,10 @@ class OxygenPanel(QWidget):
         ):
             layout.addWidget(widget)
         layout.addStretch()
-        for label in (self.region, self.status, self.summary, self.note):
-            label.setWordWrap(True)
+        self.setWidget(body)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         self.spacing.valueChanged.connect(self.update_region)
         self.device.currentIndexChanged.connect(self.update_region)
@@ -350,8 +392,7 @@ class OxygenPanel(QWidget):
             self.end_run(None, "", "")
             return
         problem = self.update_region()
-        defaults = greens.SoluteParams()
-        solute = dataclasses.replace(defaults, tissparam=(self.consumption.value(), *defaults.tissparam[1:]))
+        solute = dataclasses.replace(NERVE_PARAMS, tissparam=(self.consumption.value(), *NERVE_PARAMS.tissparam[1:]))
         try:
             solute.validate()
         except ValueError as error:
@@ -453,11 +494,12 @@ class OxygenPanel(QWidget):
             outline = tube_mesh(corners[edges[:, 0]], corners[edges[:, 1]], thin, thin)
 
             units = {"units": ("um",) * 3}
+            flag = {"not_converged": not result.converged}
             new = [
                 napari.layers.Image(
                     po2,
                     name=names[0],
-                    metadata={"colorbar": names[0]},
+                    metadata={"colorbar": PO2_BAR, **flag},
                     colormap=COLORMAP,
                     contrast_limits=(0.0, inlet),
                     interpolation2d="nearest",
@@ -471,7 +513,7 @@ class OxygenPanel(QWidget):
                 napari.layers.Surface(
                     (vertices, faces, vertex_values),
                     name=names[1],
-                    metadata={"colorbar": names[1]},
+                    metadata={"colorbar": PO2_BAR, **flag},
                     colormap=COLORMAP,
                     contrast_limits=(0.0, inlet),
                     shading="smooth",
@@ -481,19 +523,23 @@ class OxygenPanel(QWidget):
                 napari.layers.Surface(
                     (*outline, np.ones(len(outline[0]))),
                     name=names[2],
+                    metadata=flag,
                     colormap="gray",
                     contrast_limits=(0, 1),
                     projection_mode="all",
                     **units,
                 ),
             ]
-            for layer in new[:2]:
-                layer.colorbar.visible = True
+            new[0].colorbar.visible = True  # one bar for both layers; share_colorbar moves it when the tissue is hidden
 
             lines = [f"converged after {result.iterations} iterations"]
             if not result.converged:
                 lines = [f"NOT CONVERGED after {result.iterations} iterations: do not interpret these values"]
             lines.append(f"solve time {seconds:.1f} s on the {self.device.currentText()}")
+            lines.append(
+                f"hemoglobin P50 {NERVE_PARAMS.p50:g} mmHg, Hill exponent {NERVE_PARAMS.fn:g}; "
+                f"tissue D*alpha {NERVE_PARAMS.diff:g} cm3 O2/cm/s/mmHg"
+            )
             lines.append(
                 f"{len(result.pt)} tissue points; {int((inside & np.isfinite(result.po2)).sum())} of them inside "
                 "vessel lumens are masked (not shown, not in the statistics: the line-source model has no tissue "
@@ -531,5 +577,21 @@ class OxygenPanel(QWidget):
             self.refresh()  # the removals during the swap hid the summary of the layers that were put back
             return
         self.layers, self.used, self.result = new, self.pending, result
+        for layer in new[:2]:
+            layer.events.visible.connect(self.share_colorbar)
+        self.share_colorbar()
         self.base, self.tooltip = "\n".join(lines), "\n".join(tooltip)
         self.refresh()
+
+    def share_colorbar(self, event: Event | None = None) -> None:
+        """Show one PO2 colorbar for the tissue and vessel layers: the tissue layer's, or the vessel layer's while the
+        tissue layer is hidden.
+
+        Args:
+            event: Napari visibility event of one of the two layers (unused).
+
+        Returns:
+            None.
+        """
+        tissue, vessel = self.layers[:2]
+        vessel.colorbar.visible = vessel.visible and not tissue.visible
