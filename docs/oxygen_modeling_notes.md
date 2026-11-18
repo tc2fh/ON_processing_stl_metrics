@@ -1,0 +1,134 @@
+# Oxygen modeling: findings to remember, decisions and roadmap
+
+Companion to `docs/netflow_modeling_rules.md` (flow) and `docs/whole_field_oxygen_spec.md` (the grid solver).
+Written 2026-11-16. Every number here was measured in this project unless marked as an estimate.
+
+## IMPORTANT finding: the imaged vessels alone cannot meet brain-level oxygen demand
+
+Flagged by the project owner on 2026-11-16 as important to be reminded of later.
+
+- Setup: Green's function solver (GreensV4_GPU) on a 1.5 mm box cut from the largest tree
+  (`Harvard_Manual_Optic_decimated_1mfaces/netflow_largest_tree`, flow from `solver="direct"`), centered on a thick
+  vessel, 50 um tissue spacing, inlet oxygen tension 80 mmHg, 61 vessel segments of 66 to 153 um diameter,
+  5,771 tissue points.
+- At the brain default maximum consumption shipped with the code (0.00125 cm3 O2 / cm3 / s) the solver does not
+  converge in 50 iterations and tissue oxygen tension goes negative. At 0.3 times that value it still does not converge.
+- At 0.1 times that value it converges in 6 iterations: mean tissue oxygen tension 40.6 mmHg, minimum 11.8 mmHg.
+  At 0.03 times: mean 66.1. At 0.01 times: mean 75.2. CPU and GPU agree on all converged cases.
+- The unmodified upstream program gives byte-identical output in the non-converged and the converged case, so this is
+  not caused by the Python bindings.
+- Cause: the skeleton has no capillaries (smallest vessel 12 um, median 84 um). Tissue far from a vessel cannot be
+  supplied by diffusion at brain-level consumption. This is the missing capillary bed showing up in the numbers.
+- Consequence: any oxygen map from this tree alone shows hypoxia that reflects imaging resolution, not biology,
+  unless the consumption rate is lower than the brain default or a capillary supply term is added.
+- Script that reproduces the table: session scratchpad `o2_diag.py` (arguments: box size um, spacing um, device);
+  it should be moved into `tests/` or `scripts/` if the result is cited.
+
+## Second finding: grid points inside wide vessels read above blood level in the Green's method
+
+- The Green's method treats vessels as thin line sources. Our vessels are wider than the tissue spacing, so some grid
+  points lie inside a lumen: 353 of 5,771 in the box above.
+- All 83 points above the inlet value (up to 107.7 mmHg) were inside lumens; outside lumens the maximum was 75.8 mmHg,
+  below the largest wall value (76.0 mmHg).
+- The viewer masks these points and excludes them from statistics. The grid solver removes the artefact by treating
+  wide vessels as lumen cells.
+
+## Third finding: cutting a box out of the tree needs the vessels that lead back into it
+
+- Blood that leaves a box and re-enters it must not be reset to the inlet value: on 1 mm boxes of the real tree this
+  affected 21 of 30 boxes, up to 63% of the summed inflow, before the fix.
+- `scripts/netflow_to_greens.py::cut_box` therefore keeps connecting vessels outside the box. Cost on 100 random 1 mm
+  boxes: vessel points 1.2 times the in-box count at the median, 3.8 times at the 90th percentile, 11 times at most;
+  kept vessels reach up to 7.8 mm from the box.
+- Those outside vessels exchange oxygen in a medium with no consumption outside the box, so box edges read somewhat
+  high. This is inherent to running the Green's method on a sub-region.
+
+## Decisions taken on 2026-11-16 (project owner, through the Lavish decision page)
+
+| Topic | Decision |
+|---|---|
+| Tissue grid | Uniform grid first. The owner also wants a fuller comparison of uniform against adaptive grids. |
+| Vessel coupling | Hybrid: wide vessels resolved as lumen cells, thin vessels as line sources. |
+| Framework | Own solver in Python on the GPU (CuPy). DuMux listed as future exploration (see below). |
+| Outer boundary | The whole bounding box is tissue. The nerve is not modeled for now: get the solver working and faithful first. |
+| Capillary bed | Build without a capillary term first; design in a switchable one for later. |
+| Consumption rate | Search the literature for an optic nerve value and propose one with sources for the owner to judge. |
+| Resolution | 50 um first, then refine to 25 and 20 um. |
+| Validation | The four-step ladder (analytic, Green's sample, boxes from our tree, whole field) is sufficient. |
+| Priority | The whole-field solver is the initial effort of the project now. |
+
+Earlier decisions still in force: Green's method on boxes first (done, with the GPU path on CUDA 13.5), arterioles
+included in the exchange (every vessel segment exchanges oxygen), the 16,000 vessel point limit of the upstream GPU code
+to be lifted.
+
+## Decisions taken on 2026-11-17 (project owner, from the page `.lavish/oxygen-open-decisions.html`)
+
+| Topic | Decision |
+|---|---|
+| Tissue region | Interim: tissue is every grid point within a set distance of a vessel (150 um, with 100 and 250 um as sensitivity runs), one shared mask for both solvers; everything else is reported as not modelled. This replaces "whole box" for now. It validates the solvers against each other; it is not a biological statement. The mapped nerve region stays on the roadmap. |
+| Capillary supply | First check solved flow per volume of masked tissue against measured optic nerve perfusion (14 ml/100 g/min, sheep). Then lumped capillary territories per vessel tip. The owner also asked for a literature search of Julia Arciero's work on representing capillary networks, and how it could enter our solver. |
+| Consumption | Actual uptake 2.5e-4 cm3 O2/cm3/s for myelinated nerve, every result reported with runs at 1.5e-4 and 5e-4. |
+| Michaelis constant | Keep 10.5 mmHg and multiply the maximum rate by 1.5 (so M0 = 3.75e-4, range 2.25e-4 to 7.5e-4); one sensitivity run at 1.6 mmHg with M0 = 2.5e-4 on the 25 um grid. |
+| Species | Human. Hemoglobin curve P50 26.7 mmHg, Hill exponent 2.7 (values from the literature notes; check a primary source). |
+| Tissue D*alpha | 6e-10 cm3 O2/cm/s/mmHg. |
+| Inlet oxygen | 75 mmHg (as in the Sigal group's lamina cribrosa models). |
+| Cluster | No CUDA 12 environment for the V100s; jobs of 24 to 40 GB go to a 40 GB class card on `gpu`. |
+| Git | Several logical commits on a new branch, nothing pushed; ignore `cluster_results/`, `p.out` and the two data folders; `.lavish/` not committed. |
+| Viewer panel | A long estimated run time stays a warning, not a refusal. On-screen check allowed on 2026-11-17. |
+| Order of work | 1 commit, then the owed reviews and the lead's code read; 2 new parameters in both solvers and the viewer defaults; 3 shared tissue mask and the first whole-tree comparison of the two solvers; 4 flow per tissue volume, reported to the owner; then check in before capillary territories, nerve mapping or whole-field results in the viewer. |
+
+## Roadmap items stated by the project owner
+
+1. Nerve region, step 1: find a way to map out the region of the nerve (likely not trivial) and record and compare
+   oxygen values inside and outside it.
+2. Nerve region, step 2 (only if step 1 succeeds): treat the nerve as a different tissue with greater oxygen demand,
+   a more active sink of oxygen and possibly other solutes.
+3. DuMux as a future exploration: an existing C++ framework with embedded vessel-tissue models. It targets Linux; this
+   machine has Docker Desktop, so developing in a Linux container is the plausible route. Not tested here.
+4. A learned surrogate (neural operator or similar) only after a trusted whole-field solver exists, for parameter
+   sweeps; a learned or fitted capillary exchange term would need capillary-resolved imaging as training data.
+
+## Status at 2026-11-17 (written before a usage pause, so work can be resumed)
+
+SUPERSEDED in part: the four "decisions waiting" below were answered on 2026-11-17 (table above), the briefs now live in
+`docs/agent_briefs/`, and all the work listed as in progress has finished (bindings and panel reviewed and fixed twice,
+grid solver three fix rounds, FFT solver verified on boxes; see `docs/fft_greens_spec.md`, Status).
+
+Documents: `docs/whole_field_oxygen_spec.md` (grid solver), `docs/fft_greens_spec.md` (FFT Green's solver, requested
+by the owner on 2026-11-17 to be built in parallel), `docs/oxygen_literature_notes.md` (all literature findings).
+Agent brief files (self-contained, a fresh agent can be started with a one-line prompt pointing at them) are in the
+session scratchpad folder `briefs\`: `COMMON.md`, `field_writer.md`, `greens_fixer.md`, `oxygen_reviewer.md`,
+`fft_writer.md`, and the three finished literature briefs. The scratchpad is temporary: copy the briefs if they must
+survive a reboot.
+
+Work in progress when this was written (none of it reviewed or verified by the lead yet):
+- Grid solver milestone A: writer running (`oxygen_field/`, `tests/test_oxygen_field.py`).
+- `greens` bindings fix round: fixer running. Open items are listed in `briefs\greens_fixer.md` (crashes from ordinary
+  arguments, silent wrong results, Ctrl-C, build fallbacks, memory safety, tests). The 16,000 vessel point limit was
+  reported lifted by the previous writer (63,000 points in 611 s using 27.7 GiB), not yet reviewed.
+- Viewer Oxygen panel: written; adversarial review parts 1 and 2 received, more due. Findings to fix so far: deleting
+  an oxygen layer breaks later runs; inlet 0 crashes the display; "NOT CONVERGED" and "OUTDATED" markers get lost
+  after cancel or failed runs; nothing on the layers marks a non-converged result; a hard-killed viewer leaves the
+  solver running; temp folders left after late cancels; the grid limit does not bound run time (cost follows vessel
+  points); NetFlow summary says segments are flowing when none are.
+- FFT Green's solver: spec written, not started.
+- Box cut-out (`scripts/netflow_to_greens.py`): done, reviewed twice, 53 tests.
+- Nothing is committed to git.
+
+Decisions waiting for the owner:
+1. Consumption rate: proposal 2.5e-4 cm3 O2/cm3/s for the myelinated nerve (range 1.5e-4 to 5e-4) and 6e-4 for the
+   nerve head; see the literature notes, section 6.
+2. Michaelis constant: lower to 1 to 2 mmHg, or keep 10.5 and scale the maximum by about 1.5.
+3. Species of the nerve (sets the hemoglobin curve).
+4. Tissue D*alpha: lower from 9.37e-10 to about 6e-10.
+
+Check still to do: solved blood flow per tissue volume against measured optic nerve perfusion (literature notes,
+section 5), before interpreting any oxygen map.
+
+## Placeholders that still need a source
+
+- Maximum oxygen consumption, Michaelis constant, tissue diffusivity times solubility, hemoglobin parameters: currently
+  the brain values shipped with GreensV4_GPU (`SoluteParams.dat`).
+- Inlet oxygen tension: 80 mmHg, chosen by the assistant as a working value, no source.
+- Wall resistance for vessels wider than 50 um: the upstream table ends at 50 um and the code holds the last value
+  (0.730) for anything wider, which covers most of our vessels.

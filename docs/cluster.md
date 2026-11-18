@@ -1,0 +1,35 @@
+# Running the solver tests on the Rivanna cluster
+
+Everything computational runs as Slurm jobs (account `bii_dsc_community`, partition `gpu-mig`, one RTX Pro 6000
+1g.24gb slice). The login node is only used for file transfer, `sbatch`, `squeue`, `sacct`, `scancel`, `tail`, `cat`
+and `ls`. The `gpu-mig` QOS allows at most 4 CPUs, 68 GB RAM and 1 GPU slice per job. GPU choice by estimated
+GPU memory (owner's rule of 2026-11-17: the B200s are in high demand and are reserved for runs estimated above 80 GB):
+up to 24 GB: the default `gpu-mig` slice; above that and below 32 GB: `-p bii-gpu --gres=gpu:v100:1` if available,
+or a 40 GB class card on the `gpu` partition (`-p gpu --gres=gpu:a100:1 -C a100_40gb`, or `--gres=gpu:a40:1` /
+`--gres=gpu:a6000:1`, 48 GB); up to about 80 GB: `-p gpu --gres=gpu:a100:1 -C a100_80gb`; only above an estimated
+80 GB: `-p gpu --gres=gpu:b200:1`, with the reason in the job script. Checked 2026-11-17 (job 23075268): the
+`bii-gpu` V100s are "Tesla V100-SXM2-32GB" (31.7 GiB, compute capability 7.0), and the current environment (CUDA 13,
+`cupy-cuda13x`, `greens` built for sm_100 and sm_120) does NOT run on them: CuPy `rfftn` fails and `greens` aborts
+with "GPU error in cublasCreate: cuBLAS status 8". CPU tests pass there. Until a second environment exists for them
+(`module load cuda/12.8.0`, `cupy-cuda12x`, `greens` built with architecture 70), send 24 to 32 GB runs to an a40,
+a6000 or 40 GB a100 on the `gpu` partition. Job names start with `o2_`; never cancel a job you did not
+submit (use `scancel <jobid>`, never `scancel -u`). Work folder: `/scratch/tc2fh/LivingEyeSSH/oxygen_solvers`.
+All commands run from the repo root in Git Bash. If ssh says "Permission denied" the login lapsed: log in again
+interactively, do not retry in a loop.
+
+1. Sync a snapshot of the local repo (one way, repeatable, replaces `<work>/repo` atomically):
+   `bash cluster/sync.sh`
+2. Build the environment (once, and again after changes to `netflow_py/`, `greens_py/` or the upstream sources;
+   uv Python 3.12 in `<work>/venv`, CuPy `cupy-cuda13x`, netflow and greens compiled with gcc 14.2, CUDA 13.0.2,
+   greens for sm_100 and sm_120): `bash cluster/remote.sh sbatch cluster/build_env.sbatch`.
+   The pure-Python packages (`oxygen_field`, `greens_fft`) are imported from the synced repo and need no rebuild.
+3. Submit work (extra `sbatch` options such as `--time=02:00:00 --mem=64G` go before the script name):
+   - first proof: `bash cluster/remote.sh sbatch cluster/smoke.sbatch` (GPU info, CuPy checks, fast tests of all files)
+   - pytest selection: `bash cluster/remote.sh sbatch cluster/run_pytest.sbatch tests/test_oxygen_field.py -m "not slow" -rs`
+   - script: `bash cluster/remote.sh sbatch cluster/run_script.sbatch scripts/netflow_to_greens.py --help`
+     (write outputs under `/scratch/tc2fh/LivingEyeSSH/oxygen_solvers/results/`)
+4. Monitor: `bash cluster/remote.sh squeue -u tc2fh`, `bash cluster/remote.sh sacct -j <id>`,
+   `bash cluster/remote.sh tail -n 40 /scratch/tc2fh/LivingEyeSSH/oxygen_solvers/logs/<name>-<id>.out`
+5. Fetch logs and small results into `cluster_results/` (untracked): `bash cluster/fetch.sh`
+
+Sync after every local code change, then resubmit. At most two jobs of yours at a time.

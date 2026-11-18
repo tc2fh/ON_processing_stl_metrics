@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en" data-theme="luxury">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Whole-field oxygen solver - decisions and plan</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/daisyui@5.5.19/daisyui.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/daisyui@5.5.19/themes.css">
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.2.4/dist/index.global.js"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  :where(.grid, .flex) > * { min-width: 0; }
+  :where(p, h1, h2, h3, h4, li, td, th, .badge, label, figcaption) { overflow-wrap: anywhere; }
+  body { background: var(--color-base-100); color: var(--color-base-content); }
+  code { font-size: 0.85em; background: var(--color-base-300); padding: 0.1em 0.35em; border-radius: 0.3em; }
+  .muted { opacity: 0.65; }
+  .cost { color: var(--color-warning); }
+</style>
+<script type="application/json" data-lavish-revisions>[{"id":"r1","label":"Round 1","timestamp":"2026-11-17T05:30:00Z","summary":"Recorded your eight decisions, added the uniform against adaptive comparison, the DuMux note, the flagged capillary finding and the current status; removed the answered question forms"}]</script>
+</head>
+<body>
+<main class="mx-auto max-w-6xl p-5 lg:p-10 space-y-12">
+
+<header class="space-y-4">
+  <p class="text-sm uppercase tracking-widest text-primary">Draft 2 - decisions recorded, build started</p>
+  <h1 class="text-4xl lg:text-5xl font-bold">A whole-field oxygen solver for the optic nerve, validated against the Green's method</h1>
+  <p class="text-lg muted max-w-3xl">All eight decisions are taken. The detailed spec is in <code>docs/whole_field_oxygen_spec.md</code>; decisions, findings and roadmap are in <code>docs/oxygen_modeling_notes.md</code>. Select any text on this page to comment on it.</p>
+</header>
+
+<section class="space-y-4" id="decisions" data-lavish-revision="r1">
+  <h2 class="text-2xl font-bold">1. What you decided</h2>
+  <div class="overflow-x-auto rounded-box border border-base-content/10">
+    <table class="table table-zebra">
+      <thead><tr><th>Decision</th><th>Your choice</th><th>What it means for the build</th></tr></thead>
+      <tbody>
+        <tr><td>A. Tissue grid</td><td>Uniform grid, with a fuller comparison against adaptive</td><td>Build on a uniform grid now. Comparison in section 3; a literature search is adding published evidence.</td></tr>
+        <tr><td>B. Vessel coupling</td><td>Hybrid by diameter</td><td>Wide vessels become lumen cells, thin ones line sources. The switch-over gets its own test.</td></tr>
+        <tr><td>C. Framework</td><td>Own solver in CuPy; DuMux as future exploration</td><td>See section 4 for DuMux in Docker.</td></tr>
+        <tr><td>D. Outer boundary</td><td>Whole bounding box is tissue; no nerve for now</td><td>No flux across the box faces. The nerve region comes later (section 5).</td></tr>
+        <tr><td>E. Capillary bed</td><td>Build without it first, switchable term later</td><td>The tissue equation is written so the term can be switched on without restructuring.</td></tr>
+        <tr><td>F. Consumption rate</td><td>Literature search, proposal with sources</td><td>Search running; you judge the sources. The brain default stays as a labelled placeholder until then.</td></tr>
+        <tr><td>G. Resolution</td><td>50 um first, then 25 and 20 um</td><td>Agreement between the three is one of the validation checks.</td></tr>
+        <tr><td>H. Validation</td><td>The four-step ladder is enough</td><td>Analytic, Green's sample, boxes from our tree, whole field.</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="space-y-4" id="finding" data-lavish-revision="r1">
+  <h2 class="text-2xl font-bold">2. The finding you asked to be reminded of</h2>
+  <div role="alert" class="alert alert-warning alert-soft"><span><span class="font-semibold">The imaged vessels alone cannot meet brain-level oxygen demand.</span> On a 1.5 mm box of the largest tree (61 vessel segments of 66 to 153 um, inlet 80 mmHg), the Green's method does not converge at the brain default consumption and tissue goes negative; at one tenth of it, it converges with a mean tissue oxygen tension of 40.6 mmHg. The skeleton has no capillaries.</span></div>
+  <p class="max-w-3xl">Recorded in two places so it comes back when results are interpreted: at the top of <code>docs/oxygen_modeling_notes.md</code> in the repository, with the full table of consumption against convergence, and in my persistent project notes, so a future session raises it when oxygen maps, consumption rates or capillary terms come up.</p>
+</section>
+
+<section class="space-y-4" id="grids" data-lavish-revision="r1">
+  <h2 class="text-2xl font-bold">3. Uniform against adaptive grid</h2>
+  <p class="max-w-3xl muted">This is my own reasoning. A literature search on published evidence is running and may change it.</p>
+  <div class="overflow-x-auto rounded-box border border-base-content/10">
+    <table class="table">
+      <thead><tr><th></th><th>Uniform grid</th><th>Adaptive grid (fine near vessels, coarse elsewhere)</th></tr></thead>
+      <tbody>
+        <tr><td class="font-semibold">Cells</td><td>14 million at 50 um, 109 million at 25 um, 214 million at 20 um (estimates)</td><td>Depends on how much of the volume lies near a vessel, which I have not measured. If vessels are sparse, it could be several times fewer.</td></tr>
+        <tr><td class="font-semibold">Accuracy at vessel walls</td><td>Set by the cell size everywhere</td><td>The same as uniform at the same finest cell size; nothing gained there</td></tr>
+        <tr><td class="font-semibold">Accuracy far from vessels</td><td>More resolution than needed</td><td>Coarser, which is fine only where the field is smooth</td></tr>
+        <tr><td class="font-semibold">Speed per cell on the GPU</td><td>Best case: plain array operations</td><td class="cost">Slower per cell: neighbours are found through lookup tables, not array offsets</td></tr>
+        <tr><td class="font-semibold">Solver</td><td>Standard multigrid</td><td class="cost">Needs careful flux matching where fine and coarse cells meet, a common source of subtle conservation errors</td></tr>
+        <tr><td class="font-semibold">Code and verification effort</td><td>Small</td><td class="cost">Several times larger, or a dependency on an external adaptive-grid library</td></tr>
+        <tr><td class="font-semibold">Fits in 32 GB at 20 um</td><td>Probably (about 10 GB by my count, not yet measured)</td><td>Yes</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="grid md:grid-cols-2 gap-4">
+    <div class="card card-border bg-base-200"><div class="card-body"><h3 class="card-title text-base">When adaptive would start to pay</h3><ul class="list-disc pl-5 space-y-1"><li>If we need cells much smaller than 20 um near walls, for example to resolve capillary-sized vessels as lumen.</li><li>If the domain grows well beyond this nerve.</li><li>If the measured memory at 20 um does not fit the GPU.</li></ul></div></div>
+    <div class="card card-border bg-base-200"><div class="card-body"><h3 class="card-title text-base">How I'd settle it with data</h3><ul class="list-disc pl-5 space-y-1"><li>Measure what fraction of the box lies within 200 um of a vessel: that is the share an adaptive grid would keep fine.</li><li>Measure real memory and time of the uniform solver at 50, 25 and 20 um.</li><li>A middle path exists if needed: a uniform fine grid stored only in blocks near vessels.</li></ul></div></div>
+  </div>
+</section>
+
+<section class="space-y-4" id="dumux" data-lavish-revision="r1">
+  <h2 class="text-2xl font-bold">4. DuMux as a future exploration</h2>
+  <p class="max-w-3xl">Listed in the roadmap. On your question: yes, developing in a Docker container on this machine is the plausible route. DuMux targets Linux, Docker Desktop is installed here, and as far as I know it runs on CPUs, so the container would not need GPU access. I have not tested it. The literature search is checking its current version, licence, what its vessel-tissue examples actually provide and whether official container images exist.</p>
+  <p class="max-w-3xl muted">Its natural role later would be a second, independent reference for our solver on mid-sized problems, not a replacement.</p>
+</section>
+
+<section class="space-y-4" id="roadmap" data-lavish-revision="r1">
+  <h2 class="text-2xl font-bold">5. Plan, status and roadmap</h2>
+  <ul class="steps steps-vertical lg:steps-horizontal w-full">
+    <li class="step step-primary">A: core solver, analytic and Green's sample checks</li>
+    <li class="step">B: boxes from our tree, whole field at 50 um</li>
+    <li class="step">C: 25 and 20 um</li>
+    <li class="step">Viewer layers</li>
+  </ul>
+  <div class="grid md:grid-cols-2 gap-4">
+    <div class="card card-border bg-base-200"><div class="card-body"><h3 class="card-title text-base">Running now (six agents, fresh context)</h3><ul class="list-disc pl-5 space-y-1"><li>Whole-field solver, milestone A.</li><li>Literature: optic nerve oxygen consumption values.</li><li>Literature: fast methods mathematically equivalent to the Green's method.</li><li>Literature: simulations at comparable scale, capillary-bed models, adaptive grids, DuMux.</li><li>Fix round on the Green's solver bindings (crash and wrong-answer findings from review).</li><li>Adversarial review of the viewer's Oxygen panel.</li></ul></div></div>
+    <div class="card card-border bg-base-200"><div class="card-body"><h3 class="card-title text-base">Later, as you set out</h3><ol class="list-decimal pl-5 space-y-1"><li>Map the nerve region (not trivial) and compare oxygen inside and outside it.</li><li>If that works, treat the nerve as a separate tissue with higher demand, for oxygen and possibly other solutes.</li><li>Capillary supply term, once it has parameters with a source.</li><li>DuMux in Docker as an independent reference.</li></ol></div></div>
+  </div>
+  <div class="card card-border bg-base-200"><div class="card-body"><h3 class="card-title text-base">Green's method on the GPU: the 16,000 vessel point limit</h3><p>Reported lifted by the previous writer, not yet reviewed: both 32-bit limits are replaced by a check against free RAM and VRAM. Its measurements on the RTX 5090: 17,000 vessel points in 33 s using 3.3 GiB, 30,000 in 106 s using 8.3 GiB, 63,000 in 611 s using 27.7 GiB, so VRAM is now the ceiling at roughly 63,000 points. Results below the old limit are bit-identical to the upstream files on the shipped sample.</p></div></div>
+</section>
+
+<section class="space-y-4" id="risks">
+  <h2 class="text-2xl font-bold">6. Risks and things not yet verified</h2>
+  <div class="grid md:grid-cols-2 gap-4">
+    <div class="card card-border bg-base-200"><div class="card-body"><h3 class="card-title text-base">Whole box as tissue</h3><p>Space outside the nerve will consume oxygen like tissue, so values near the edge of the vessel tree are not meaningful until the nerve region is mapped. You chose this knowingly, to get the solver right first.</p></div></div>
+    <div class="card card-border bg-base-200"><div class="card-body"><h3 class="card-title text-base">Memory and speed at 20 um are estimates</h3><p>If it does not fit, the fallbacks are 25 um, solving in overlapping slabs, or the block-sparse grid above.</p></div></div>
+    <div class="card card-border bg-base-200"><div class="card-body"><h3 class="card-title text-base">The Green's method is an imperfect reference for our vessels</h3><p>It treats vessels as thin lines, so agreement is expected on its capillary-scale sample and only in interiors on our tree.</p></div></div>
+    <div class="card card-border bg-base-200"><div class="card-body"><h3 class="card-title text-base">Flow assumptions carry over</h3><p>The oxygen map inherits every assumption in the flow solution (see <code>docs/netflow_modeling_rules.md</code>).</p></div></div>
+  </div>
+</section>
+
+</main>
+</body>
+</html>
