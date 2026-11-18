@@ -12,7 +12,9 @@ Correctness is shown against closed forms, independent references and conservati
     value problem solved with scipy.integrate.solve_bvp), the switch between the two treatments, independence of
     how a vessel is cut into segments and of the blood piece length;
   - results: mass balance, non-negativity, convergence flags, the location of the field in space, flow direction,
-    hematocrit, and that every flowing segment takes part.
+    hematocrit, and that every flowing segment takes part;
+  - tissue mask: against a brute-force distance, and a consuming sleeve around one vessel against the Krogh-Erlang
+    solution of a closed box.
 Tolerances state their basis in the docstrings: the measured worst case of the sweep in `tests/` history (random
 orientations and offsets, see the module docstring of `oxygen_field/coupling.py`) with a margin of about 1.5.
 """
@@ -31,7 +33,7 @@ from scipy.optimize import brentq
 from scipy.sparse.linalg import spsolve
 from scipy.special import k0, k1
 
-from oxygen_field import solve
+from oxygen_field import solve, tissue_mask
 from oxygen_field.blood import BloodPass
 from oxygen_field.coupling import (
     LAMBDA_OVER_H,
@@ -39,6 +41,7 @@ from oxygen_field.coupling import (
     RHO_OVER_H,
     build_exchange,
     ring_weights,
+    voxelize_lumen,
 )
 from oxygen_field.multigrid import Multigrid
 from oxygen_field.physics import Blood, wall_resistance
@@ -226,10 +229,12 @@ def first_order_ratio(h: float, d: float, lam_cells: float, seed: int, **kw: flo
 @pytest.mark.parametrize("d_over_h", [0.1, 0.5, 1.0, 1.9, 2.1, 4.0])
 def test_first_order_vessel_worst_case_error(d_over_h: float, lam_cells: float) -> None:
     """Thin (line source, d < 2 h) and resolved (lumen cells) vessels of 0.1 to 4 cells per diameter, decay length 1
-    and 3 cells, three random orientations and offsets: the uptake per length is within 4% (thin) and 8%
-    (resolved) of the analytic Bessel solution `line_uptake` in the worst case. Basis: the worst cases measured on
-    exactly these draws are 1.3% (thin) and 5.2% (resolved), and 3.3% and 6.6% in the sweep over decay lengths of
-    0.5 to 8 cells (`test_first_order_worst_case_through_the_switch`)."""
+    and 3 cells, three random orientations and offsets (seeds 0 to 2): the uptake per length is within 4% (thin)
+    and 8% (resolved) of the analytic Bessel solution `line_uptake` in the worst case. Basis: the worst cases
+    measured on exactly these draws are 1.3% (thin) and 5.2% (resolved). Three draws are a smoke test, not the
+    accuracy statement: the sweep over decay lengths of 0.5 to 8 cells on six draws
+    (`test_first_order_worst_case_through_the_switch`) gives 3.3% and 6.8%, and over 120 draws resolved vessels
+    reach -10% and +18% (`test_resolved_vessel_random_orientation_scan`)."""
     ratios = [first_order_ratio(10.0, d_over_h * 10.0, lam_cells, seed) for seed in range(3)]
     assert max(abs(np.array(ratios) - 1.0)) < (0.04 if d_over_h < 2.0 else 0.08)
 
@@ -706,6 +711,12 @@ def test_solver_warns_about_unreliable_regimes() -> None:
     thin_net, thin_fr = make_vessels([[0, 0, 0], [0, 0, 200]], [[0, 1]], 8.0, 1.0e7)
     short = solve(thin_net, thin_fr, linear_params(10.0, 0.1), spacing=10.0, margin=60.0, device="cpu")
     assert any("ring table range" in w for w in short.warnings)
+    # the same hypoxic decay length of 20 um at h = 100 um warns for Km = 10 mmHg but not for Km = 100 mmHg, above
+    # the inlet tension of 80 mmHg (the tissue at the wall is not saturated there); max_outer 2 keeps it short
+    for km, expected in ((10.0, True), (100.0, False)):
+        m0 = SoluteParams().diff * 1.0e8 * km / 20.0**2
+        hyp = solve(net, fr, SoluteParams(tissparam=(m0, km, 0.0)), spacing=100.0, margin=200.0, device="cpu", max_outer=2)
+        assert any("hypoxic decay length" in w for w in hyp.warnings) == expected
 
 
 BENDS = {
@@ -801,8 +812,8 @@ def test_resolved_vessel_dense_offset_scan_worst_case() -> None:
     """Quasi-2D resolved vessel (along z through the whole box, 10 um cells) at 2.01 to 3.5 cells per diameter, decay
     length 0.5, 1 and 3 cells, 21 offsets of the axis in the cell: the uptake per length is between 0.90 and 1.18 of
     the Bessel value (measured 0.96 to 1.15; the error follows the number of cell centers inside the lumen
-    cross-section, e.g. at d/h = 3.0, 4 cells give +12% and 9 cells -3.6%; the mean is +1%). The honest accuracy of
-    a resolved vessel at 2 to 3.5 cells per diameter is about +-10% per vessel position."""
+    cross-section, e.g. at d/h = 3.0, 4 cells give +12% and 9 cells -3.6%; the mean is +1%). Random orientations
+    widen the range to 0.90 to 1.18 at the tails (`test_resolved_vessel_random_orientation_scan`)."""
     h = 10.0
     for lam_cells in (0.5, 1.0, 3.0):
         params = linear_params(h, lam_cells)
@@ -822,22 +833,33 @@ def test_resolved_vessel_dense_offset_scan_worst_case() -> None:
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("d_over_h", [2.2, 2.5, 3.0])
-def test_resolved_vessel_random_orientation_worst_case(d_over_h: float) -> None:
-    """Resolved vessels of 2.2 to 3 cells per diameter, decay length 1 cell, 24 random orientations and offsets each:
-    the uptake per length is between 0.88 and 1.12 of the Bessel value. Measured on these draws 0.945 to 1.076 (other draws gave lower values); other
-    draws gave 0.888 and 0.897 (first-order decay length 1 cell), so the honest accuracy of a resolved vessel at 2 to
-    3.5 cells per diameter is about +-12% per vessel position (mean +-2%)."""
-    ratios = np.array([first_order_ratio(10.0, d_over_h * 10.0, 1.0, seed, length_cells=24) for seed in range(1, 25)])
-    assert 0.88 < ratios.min() and ratios.max() < 1.12
+@pytest.mark.parametrize("lam_cells", [0.5, 1.0, 3.0])
+def test_resolved_vessel_random_orientation_scan(lam_cells: float) -> None:
+    """Resolved vessels of 2.2, 2.5 and 3.0 cells per diameter at a decay length of `lam_cells` cells, 120 random
+    orientations and offsets each (seeds 6 to 125, 10 um cells, length 30 cells): the uptake per length over the
+    Bessel value has, per case, its 5th to 95th percentile within 0.93 to 1.11, its mean within 0.97 to 1.05 and
+    its extremes within 0.88 to 1.22. Measured on these draws over the nine cases: percentiles 0.956 to 1.087, mean
+    0.997 to 1.026, worst case 0.903 to 1.178. The upper tail (1.125 to 1.178) is at d/h 2.2 and 2.5 with decay
+    0.5 and 1 cells, mostly vessels lying within a few degrees of a coordinate plane; at decay 3 cells or d/h 3.0
+    the range is 0.938 to 1.081. A scan of 24 draws (the earlier test) saw 0.945 to 1.076 and hid the tail."""
+    for d_over_h in (2.2, 2.5, 3.0):
+        ratios = np.array(
+            [first_order_ratio(10.0, d_over_h * 10.0, lam_cells, seed, length_cells=30) for seed in range(6, 126)]
+        )
+        low, high = np.percentile(ratios, [5, 95])
+        assert 0.88 < ratios.min() and ratios.max() < 1.22, (d_over_h, ratios.min(), ratios.max())
+        assert 0.93 < low and high < 1.11 and 0.97 < ratios.mean() < 1.05, (d_over_h, low, high, ratios.mean())
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize("lam_cells", [0.5, 1.0, 3.0, 8.0])
 def test_first_order_worst_case_through_the_switch(lam_cells: float) -> None:
     """Worst-case error against d/h from 0.05 to 16 in fine steps through the switch at d/h = 2 (six random
-    orientations and offsets each), first-order consumption at decay length 0.5, 1, 3 and 8 cells: thin within 4%,
-    resolved within 8% (the measured worst cases are 3.3% and 6.6%), and the jump across the switch is below 9%."""
+    orientations and offsets each, seeds 0 to 5), first-order consumption at decay length 0.5, 1, 3 and 8 cells:
+    thin within 4%, resolved within 8% (measured worst cases on these draws: 3.3% and 6.8% at decay 0.5, 2.1% and
+    5.0% at 1, 1.5% and 3.7% at 3, 1.6% and 4.6% at 8 cells), and the jump across the switch is below 9% (measured
+    3.5% at most). Six draws do not show the tail of resolved vessels at 2.2 to 3 cells per diameter that
+    `test_resolved_vessel_random_orientation_scan` measures over 120 draws."""
     doh = [0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.5, 1.8, 1.9, 1.98, 2.02, 2.1, 2.2, 2.5, 3.0, 4.0, 6.0, 8.0]
     if lam_cells < 4:
         doh += [12.0, 16.0]
@@ -847,6 +869,188 @@ def test_first_order_worst_case_through_the_switch(lam_cells: float) -> None:
         worst[x], mean[x] = np.abs(ratios - 1.0).max(), ratios.mean()
         assert worst[x] < (0.04 if x < 2 else 0.08), (x, ratios)
     assert abs(mean[2.02] / mean[1.98] - 1.0) < 0.09
+
+
+def test_voxelize_lumen_joint_ball_has_the_radius_of_the_thickest_incident_segment() -> None:
+    """A bend of a wide (50 um) and a narrower (20 um) segment on 2.5 um cells: the lumen cells are exactly the
+    cells whose center lies in one of the two cylinders or in the ball at the joint, whose radius is that of the
+    thickest incident segment (25 um). The cells only the ball holds (outer side of the bend, beyond the cap of the
+    wide segment) are many, so dropping the ball or giving it the thinnest radius (10 um) changes the result."""
+    h, origin, shape = 2.5, np.array([-60.0, -60.0, -30.0]), (72, 48, 68)
+    pts, radius = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 100.0], [100.0, 0.0, 100.0]]), np.array([25.0, 10.0])
+    owner = voxelize_lumen(
+        pts[:-1], pts[1:], 2 * radius, np.array([0, 1]), np.array([1, 2]), np.ones(2, bool), origin, h, shape
+    )
+    centers = origin + (np.indices(shape).reshape(3, -1).T + 0.5) * h
+    cylinders = np.zeros(len(centers), bool)
+    for a, b, r in zip(pts[:-1], pts[1:], radius):
+        axis = (b - a) / np.linalg.norm(b - a)
+        along = (centers - a) @ axis
+        radial = np.linalg.norm((centers - a) - along[:, None] * axis, axis=1)
+        cylinders |= (radial <= r) & (along >= 0) & (along <= 100)
+    ball = np.linalg.norm(centers - pts[1], axis=1) <= radius.max()
+    assert np.array_equal(owner.reshape(-1) >= 0, cylinders | ball)
+    assert (ball & ~cylinders).sum() > 100
+
+
+def test_thin_pieces_with_the_midpoint_outside_the_grid_exchange_nothing() -> None:
+    """A thin vessel along z from -302 to 298 um through a grid from -105 to 105 um in 10 um pieces: exactly the
+    pieces whose midpoint lies inside the grid (z from -97 to 103 um) hold a valid exchange group. The piece from
+    -112 to -102 um lies partly inside (3 um), but its midpoint does not, so it is dropped as the pieces outside
+    are; without the midpoint filter the rings of all of them would be clamped onto the edge cells."""
+    h = 10.0
+    cpl = build_exchange(
+        np.array([[0.3, 0.2, -302.0]]), np.array([[0.3, 0.2, 298.0]]), np.array([8.0]), np.array([0.9]),
+        np.array([0]), np.array([1]), np.array([-105.0, -105.0, -105.0]), (21, 21, 21), h, 2.0, h, 0.0937,
+    )
+    middle = -302.0 + h * (np.arange(60) + 0.5)
+    valid = np.zeros(60, bool)
+    valid[cpl.group_piece[cpl.group_valid & ~cpl.group_face]] = True
+    assert (valid == (np.abs(middle) <= 105.0)).all()
+
+
+def test_thin_piece_conductance_is_scaled_by_the_weight_that_falls_on_tissue() -> None:
+    """A thin vessel (4 um) 3 um outside the wall of a wide one (60 um, 10 um cells): its ring (radius 5 um)
+    reaches into lumen cells, whose weight is dropped. The group length of every piece is the piece length times
+    the share of the ring weight that falls on tissue cells, computed here from `ring_weights` and the lumen;
+    without that scale the thin piece would exchange its whole length with the few tissue cells it reaches."""
+    h, origin, shape = 10.0, np.array([-100.0, -100.0, -120.0]), (30, 20, 24)
+    start, end = np.array([[0.0, 0.0, -100.0], [33.0, 0.0, -100.0]]), np.array([[0.0, 0.0, 100.0], [33.0, 0.0, 100.0]])
+    cpl = build_exchange(
+        start, end, np.array([60.0, 4.0]), np.array([0.9, 0.9]), np.array([0, 2]), np.array([1, 3]), origin, shape, h,
+        2.0, h, 0.0937,
+    )
+    thin = np.flatnonzero(cpl.piece_segment == 1)
+    mid = start[1] + cpl.piece_t[thin, None] * (end[1] - start[1])
+    g, c, w = ring_weights(mid, np.tile([0.0, 0.0, 1.0], (len(thin), 1)), np.full(len(thin), 5.0), origin, shape, h)
+    share = np.bincount(g, weights=w * (cpl.owner.reshape(-1)[c] < 0), minlength=len(thin))
+    own = np.isin(cpl.group_piece, thin) & ~cpl.group_face
+    assert 0.3 < share.min() and share.max() < 0.95
+    assert np.allclose(cpl.group_length[own], cpl.piece_length[thin] * share, rtol=1e-9)
+
+
+def test_tissue_mask_matches_a_brute_force_distance() -> None:
+    """`tissue_mask` against a brute-force distance of every cell center to 5 random oblique segments with ends in
+    the grid (diameters 4 to 90 um, so some radii exceed the distance, and many cells lie beyond the ends): a cell is
+    tissue when its distance to the finite axis is at most radius + 25 um for some segment and below the radius for
+    none. The reference uses the cross product for the perpendicular distance and the end points beyond the ends,
+    not the clipped projection of the code, and it differs from a version with infinite cylinders in 115 cells."""
+    rng = np.random.default_rng(5)
+    shape, h, origin, distance = (16, 14, 12), 10.0, np.array([-20.0, 5.0, -35.0]), 25.0
+    lo, hi = origin, origin + np.array(shape) * h
+    start, end, diam = rng.uniform(lo, hi, (5, 3)), rng.uniform(lo, hi, (5, 3)), rng.uniform(4.0, 90.0, 5)
+    centers = origin + (np.indices(shape).reshape(3, -1).T + 0.5) * h
+    near, inside, near_line = (np.zeros(len(centers), bool) for _ in range(3))
+    for a, b, r in zip(start, end, diam / 2.0):
+        length = np.linalg.norm(b - a)
+        axis, v = (b - a) / length, centers - a
+        along, perpendicular = v @ axis, np.linalg.norm(np.cross(v, axis), axis=1)
+        beyond = np.where(along > length, np.linalg.norm(centers - b, axis=1), perpendicular)
+        dist = np.where(along < 0, np.linalg.norm(v, axis=1), beyond)
+        near |= dist <= r + distance
+        inside |= dist < r
+        near_line |= perpendicular <= r + distance
+    mask = tissue_mask(start, end, diam, origin, shape, h, distance)
+    assert np.array_equal(mask.reshape(-1), near & ~inside)
+    reach = tissue_mask(start, end, diam, origin, shape, h, distance, exclude_lumen=False)
+    assert np.array_equal(reach.reshape(-1), near)
+    assert 100 < mask.sum() < mask.size and (near_line & ~near).sum() == 115
+
+
+def test_tissue_distance_restricts_consumption_to_a_sleeve_around_the_vessel() -> None:
+    """One resolved vessel (40 um) with consumption only within 60 um of its wall, 10 um cells, quasi-2D closed box,
+    zero-order consumption (Km = 1e-4 mmHg), random offsets. (1) `tissue` is exactly the annulus of cell centers
+    between the wall and 60 um beyond it. (2) In steady state all uptake is consumed in the sleeve (balance below
+    1e-3, and the consumption equals h^3 times the Michaelis-Menten rate summed over `tissue`). (3) With zero flux
+    through the closed box the sleeve is a Krogh cylinder with outer radius R = a + 60: the uptake is within 3% of
+    q = M pi (R^2 - a^2) (measured 0.987 to 1.008) and outside the sleeve (beyond R + 2 cells) the field is flat,
+    its mean within 2.5 mmHg of the Krogh-Erlang tension at R (measured 0.2 to 1.7) with a spread below 5% of the
+    drop across the sleeve (measured 2.7% worst), not zero as for cells removed from the domain. A negative
+    distance is rejected."""
+    h, d, width, res = 10.0, 40.0, 60.0, Resistance()
+    params = SoluteParams(tissparam=(SoluteParams().tissparam[0], 1.0e-4, 0.0))
+    k_wall, d_alpha = float(wall_resistance(res, np.array([d]))[0]), params.diff * 1e8
+    m0, a = params.tissparam[0], d / 2
+    big_r = a + width
+    q_exact = m0 * np.pi * (big_r**2 - a**2)
+    p_wall = 80.0 - k_wall * q_exact
+    p_edge = p_wall + m0 * (big_r**2 - a**2) / (4 * d_alpha) - m0 * big_r**2 * np.log(big_r / a) / (2 * d_alpha)
+    assert p_edge > 10.0
+    w = np.ceil((big_r + 60.0) / h) * h
+    for seed in range(3):
+        c = np.random.default_rng(seed).uniform(-0.5, 0.5, 2) * h
+        net, fr = make_vessels([[c[0], c[1], -2 * h], [c[0], c[1], 2 * h]], [[0, 1]], d, 1.0e9)
+        r = solve(
+            net, fr, params, res, spacing=h, box=((-w, -w, -2 * h), (w, w, 2 * h)), device="cpu", tissue_distance=width,
+            max_outer=400,
+        )
+        ix, iy, _ = np.indices(r.po2.shape)
+        radial = np.hypot(r.origin[0] + (ix + 0.5) * h - c[0], r.origin[1] + (iy + 0.5) * h - c[1])
+        assert r.converged and np.array_equal(r.tissue, (radial <= big_r) & (radial > a))
+        rate = m0 * r.po2[r.tissue] / (r.po2[r.tissue] + 1.0e-4)
+        assert abs(r.consumption * 1e12 - rate.sum() * h**3) < 1e-9 * r.consumption * 1e12
+        assert r.mass_balance_error < 1e-3 and abs(r.uptake * 1e12 / (4 * h) / q_exact - 1.0) < 0.03
+        flat = r.po2[radial > big_r + 2 * h]
+        assert abs(flat.mean() - p_edge) < 2.5 and np.ptp(flat) < 0.05 * (80.0 - p_edge)
+    with pytest.raises(ValueError, match="tissue_distance"):
+        solve(net, fr, params, res, spacing=h, device="cpu", tissue_distance=-1.0)
+
+
+def test_a_large_tissue_distance_gives_the_whole_box_result_exactly() -> None:
+    """A resolved (40 um) and a thin (8 um) segment in a closed box: `tissue_distance` of 1e6 um returns the same
+    field, uptake and `tissue` (every cell outside the lumen) as no distance at all, bit for bit, and a distance of
+    30 um consumes less."""
+    net, fr = make_vessels([[0, 0, 0], [0, 0, 100], [80, 0, 180]], [[0, 1], [1, 2]], [40.0, 8.0], 1.0e6)
+    kw = {"spacing": 10.0, "margin": 60.0, "device": "cpu"}
+    whole, big = solve(net, fr, **kw), solve(net, fr, tissue_distance=1.0e6, **kw)
+    small = solve(net, fr, tissue_distance=30.0, **kw)
+    assert np.array_equal(whole.po2, big.po2, equal_nan=True) and whole.uptake == big.uptake
+    assert np.array_equal(big.tissue, ~big.lumen) and 0 < small.tissue.sum() < big.tissue.sum()
+    assert small.consumption < whole.consumption and small.mass_balance_error < 1e-3
+
+
+def test_overshoot_is_reported_and_warned_about(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The overshoot is the largest tissue tension above the highest blood tension. A converged vessel has none (0.0,
+    no warning); with one cell raised by 100 mmHg in a wrapped `Multigrid.solve` (an exaggerated ring-coupling
+    artifact) `overshoot` equals the excess of that cell over the inlet value and the result warns that 1 cell is
+    more than 1 mmHg above the blood."""
+    net, fr = make_vessels([[0, 0, 0], [0, 0, 100]], [[0, 1]], 8.0, 1.0e3)
+    kw = {"spacing": 10.0, "margin": 60.0, "device": "cpu", "max_outer": 3}
+    clean = solve(net, fr, linear_params(10.0, 3.0), **kw)
+    assert clean.overshoot == 0.0 and not any("above the highest blood" in w for w in clean.warnings)
+    original = Multigrid.solve
+
+    def raised(self: Multigrid, *args: object, **kw: object) -> tuple:
+        x, iterations, res = original(self, *args, **kw)
+        x = x.copy()
+        x[0, 0, 0] += 100.0
+        return x, iterations, res
+
+    monkeypatch.setattr(Multigrid, "solve", raised)
+    r = solve(net, fr, linear_params(10.0, 3.0), **kw)
+    assert r.overshoot > 10.0 and np.isclose(r.overshoot, np.nanmax(r.po2) - max(80.0, r.piece_po2.max()), rtol=1e-12)
+    assert any(w.startswith("1 of ") and "mmHg above the highest blood tension" in w for w in r.warnings)
+
+
+def test_clamped_is_zero_without_negative_tensions() -> None:
+    """`clamped` is the magnitude of the most negative tension before the clamp, so 0.0 for a field that is positive
+    everywhere, also for a network without any lumen cell (it was the negative of the smallest tension there)."""
+    net, fr = make_vessels([[0, 0, 0], [0, 0, 100]], [[0, 1]], 8.0, 1.0e3)
+    r = solve(net, fr, linear_params(10.0, 3.0), spacing=10.0, margin=60.0, device="cpu")
+    assert not r.lumen.any() and np.nanmin(r.po2) > 0.0 and r.clamped == 0.0
+
+
+def test_stalled_iteration_stops_early_and_says_how_to_continue() -> None:
+    """A single thin vessel with q = 1e-6 nl/min (an uptake of 3e-14 cm3/s, tissue tensions of 3e-4 mmHg, far below
+    the absolute tolerance) stops after 24 outer iterations as stalled, with a message that names both remedies:
+    `linear_rtol` for a linear residual that is too high and `tol` for a vanishing uptake (here the cause: the
+    linear residual is at its tolerance). Lowering `tol` to 1e-6 converges without warnings."""
+    net, fr = make_vessels([[0, 0, 0], [0, 0, 100]], [[0, 1]], 8.0, 1.0e-6)
+    stalled = solve(net, fr, spacing=10.0, margin=60.0, device="cpu")
+    assert not stalled.converged and stalled.iterations < 200 and stalled.linear_residuals[-1] < 1e-7
+    message = [w for w in stalled.warnings if "no longer changes the solution" in w]
+    assert len(message) == 1 and "`linear_rtol`" in message[0] and "`tol`" in message[0]
+    assert solve(net, fr, spacing=10.0, margin=60.0, device="cpu", tol=1e-6).converged
 
 
 @pytest.mark.slow

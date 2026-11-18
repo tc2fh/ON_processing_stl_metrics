@@ -112,9 +112,9 @@ class BloodPass:
 
         P_out is the root of  phi(P_out) = P_out - P_cell - (P_in - P_cell) exp(-z)  with S the exact secant slope
         of the content over [P_out, P_in] (a difference of contents per mmHg, not multiplied by Q, so no wall flux
-        is lost when Q is large; Simpson's rule on the slope when the difference is below 1e-3 mmHg). phi changes sign on the bracket between P_in and P_cell
-        (from <= 0 at the end nearer to P_cell to >= 0 at the other), so the Illinois variant of regula falsi on it
-        always converges.
+        is lost when Q is large; Simpson's rule on the slope when the difference is below 1e-3 mmHg). phi changes
+        sign on the bracket between P_in and P_cell (from <= 0 at the end nearer to P_cell to >= 0 at the other), so
+        the Illinois variant of regula falsi on it always converges.
 
         Args:
             q: Volume flow of the segments (um3/s), shape (n,).

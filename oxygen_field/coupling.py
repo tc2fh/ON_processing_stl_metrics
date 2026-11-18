@@ -28,14 +28,15 @@ Two treatments, chosen per segment by its diameter d (resolved when d >= switch_
   1978/1983, r_e = 0.2 h) is not used: its r_e varies by tens of percent with orientation and offset of the line
   inside the cell. Weights that fall on lumen cells of resolved vessels are dropped and the rest renormalized. The
   tissue volume of a cell is its volume minus the lumen volume pi a^2 L of the pieces (spread over the cells by
-  trilinear weights at the axis), so that the blood inside a thin vessel does not consume oxygen. The conductance of a group is scaled by the weight that
-  falls on tissue cells (what falls on lumen cells exchanges with the lumen blood, not the tissue); without that
-  scaling the whole flux of a thin piece next to a wide vessel landed on few cells and put two cells of the real tree
-  5.6 mmHg above the inlet (1.2 mmHg with it).
-- Resolved vessel. Cells whose center lies inside the lumen (the cylinder of a wide segment, or the ball at a joint of two
-  or more wide segments, so that a bend leaves no wedge; free ends stay flat, which the cap rule 4 relies on) are lumen cells (blood, no
-  tissue unknown). Every face between a tissue cell and a lumen cell is a wall face. What is geometry and what is
-  calibration:
+  trilinear weights at the axis), so that the blood inside a thin vessel does not consume oxygen. The conductance
+  of a group is scaled by the weight that falls on tissue cells (what falls on lumen cells exchanges with the lumen
+  blood, not the tissue); without that scaling the whole flux of a thin piece next to a wide vessel landed on few
+  cells and put two cells of the real tree 5.6 mmHg above the inlet (1.2 mmHg with it, default parameters; 6.3 mmHg
+  with the human parameters of `scripts/oxygen_defaults.py`, see `FieldResult.overshoot`).
+- Resolved vessel. Cells whose center lies inside the lumen (the cylinder of a wide segment, or the ball at a joint
+  of two or more wide segments, so that a bend leaves no wedge; free ends stay flat, which the cap rule 4 relies on)
+  are lumen cells (blood, no tissue unknown). Every face between a tissue cell and a lumen cell is a wall face. What
+  is geometry and what is calibration:
   1. Radial resistance (derived). The face carries (P_blood - P(c)) * g with  g = A / (K pi d + R_annulus):
      the wall resistance per wall area K pi d in series with the diffusion resistance of the cylindrical annulus
      between a wall radius a_w and the tissue cell center (distance r_c from the vessel axis, measured, not assumed
@@ -44,16 +45,22 @@ Two treatments, chosen per segment by its diameter d (resolved when d >= switch_
   2. Accuracy (measured, not derived). The voxelized lumen of a chain has the equivalent radius sqrt(N h^3 / (pi L))
      (N lumen cells, L chain length), which differs from the true radius a by up to 30 percent at 2 to 3.5 cells per
      diameter and follows the number of cell centers in the cross-section. The model uses the true radius a, so the
-     uptake of a resolved vessel at 2 to 3.5 cells per diameter is within about +-10 percent per vessel position
-     (mean +1 to +2 percent; axis-aligned dense offset scan 0.96 to 1.15, random orientations 0.90 to 1.10; at d/h =
-     3.0, 4 cell centers in the section give +12 percent and 9 give -3.6 percent). A wall radius equal to the voxel
-     radius overcorrected, and a half-weight mix reduced the axis-aligned range only, so neither is used.
+     uptake of a resolved vessel at 2 to 3.5 cells per diameter is within about +-10 percent per vessel position for
+     most positions, with a tail to +18 and -10 percent (axis-aligned dense offset scan 0.96 to 1.15; at d/h = 3.0,
+     4 cell centers in the section give +12 percent and 9 give -3.6 percent). Random orientations and offsets, 120
+     draws (seeds 6 to 125) per case, d/h 2.2, 2.5 and 3.0, decay length 0.5, 1 and 3 cells (h = 10 um, length 30
+     cells): central range (5th to 95th percentile) 0.956 to 1.087 of the Bessel value, mean 0.997 to 1.026, worst
+     case 0.903 to 1.178 (upper tail 1.125 to 1.178 at d/h 2.2 and 2.5 with decay 0.5 and 1 cells, mostly vessels
+     within a few degrees of a coordinate plane; at decay 3 cells and at d/h 3.0 the range is 0.938 to 1.081).
+     A wall radius equal to the voxel radius overcorrected, and a half-weight mix reduced the axis-aligned range
+     only, so neither is used.
   3. Area (a normalization, not a fit). A face stands for the true wall area h^2 / |n|_1 (n the unit radial direction
      at the face), the sum of these areas over the faces of a chain is then scaled to the true wall area  sum(pi d L)
      of the chain (a chain is a set of wide segments joined at nodes of degree two, so the result does not depend on
      how a straight vessel is cut). The scale absorbs any common factor of the face areas; only the relative areas
-     of the faces of a chain come from |n|_1 (tested directly, since the uptake of a vessel hardly notices). The scale is far
-     from a small staircase correction on real geometry: on the real tree at 50 um it is 1.3 area-weighted (median
+     of the faces of a chain come from |n|_1 (tested directly, since the uptake of a vessel hardly notices). The
+     scale is far from a small staircase correction on real geometry: on the real tree at 50 um it is 1.3
+     area-weighted (median
      1.02, p90 1.7, up to 7), because 25 percent of the lumen-tissue faces are dropped as caps (3.) and at the thin
      ends of short chains few faces remain. It is reported (`Coupling.wall_factor`, `FieldResult.wall_factor`) and
      the solver warns when more than 10 percent of the wall area has a factor above 3. Without the joint
@@ -213,7 +220,7 @@ def voxelize_lumen(
 ) -> np.ndarray:
     """Mark the cells whose center lies inside the cylinder of a wide segment or inside the ball at a joint.
 
-    A joint is a node shared by at least two wide segments; its ball (radius of the thinnest incident segment) closes
+    A joint is a node shared by at least two wide segments; its ball (radius of the thickest incident segment) closes
     the wedge that two cylinders leave open on the outer side of a bend. A cell inside several of these shapes
     belongs to the one in which it is closest to the axis or center in units of the radius.
 
@@ -264,6 +271,55 @@ def voxelize_lumen(
         owner[window][take] = segs[incident][np.argmax(diam[segs[incident]])]
         best[window][take] = rel[take]
     return owner
+
+
+def tissue_mask(
+    start: np.ndarray,
+    end: np.ndarray,
+    diam: np.ndarray,
+    origin: np.ndarray,
+    shape: tuple,
+    spacing: float,
+    distance: float,
+    exclude_lumen: bool = True,
+) -> np.ndarray:
+    """Mark the cells whose center lies within `distance` of the wall of a segment and outside every lumen.
+
+    The distance of a cell center to a segment is measured to the finite axis (the end caps are spheres); the center
+    is within reach when that distance is at most radius + distance, and inside the lumen when it is below the radius.
+    The test is exact at the cell centers and windowed per segment, so it needs no distance transform of the grid.
+
+    Args:
+        start: Segment start points (um), shape (nseg, 3).
+        end: Segment end points (um), shape (nseg, 3).
+        diam: Segment diameters (um), shape (nseg,).
+        origin: Low corner of the grid (um), shape (3,); cell (i, j, k) is centered at origin + (index + 0.5) * spacing.
+        shape: Grid shape (nx, ny, nz).
+        spacing: Cell size (um).
+        distance: Largest distance from a vessel wall that still counts as tissue (um).
+        exclude_lumen: True to leave out the cells whose center lies inside the lumen of any segment; False to keep
+            them (the grid solver, which accounts for the blood volume of its own lumen cells and thin vessels).
+
+    Returns:
+        True for the cells within reach of at least one segment (and, with `exclude_lumen`, inside no lumen); bool
+        array of the grid shape.
+    """
+    reach, lumen = np.zeros(shape, dtype=bool), np.zeros(shape, dtype=bool)
+    last = np.array(shape) - 1
+    for s in range(len(start)):
+        r = diam[s] / 2.0
+        span = r + distance
+        lo = np.floor((np.minimum(start[s], end[s]) - span - origin) / spacing).astype(int).clip(0, last)
+        hi = np.floor((np.maximum(start[s], end[s]) + span - origin) / spacing).astype(int).clip(0, last)
+        centers = [origin[a] + (np.arange(lo[a], hi[a] + 1) + 0.5) * spacing for a in range(3)]
+        v = np.stack(np.meshgrid(*centers, indexing="ij"), axis=-1) - start[s]
+        axis = end[s] - start[s]
+        t = np.clip((v @ axis) / max(axis @ axis, 1.0e-300), 0.0, 1.0)
+        dist = np.linalg.norm(v - t[..., None] * axis, axis=-1)
+        window = tuple(slice(lo[a], hi[a] + 1) for a in range(3))
+        reach[window] |= dist <= span
+        lumen[window] |= (dist < r) & exclude_lumen
+    return reach & ~lumen
 
 
 def ring_weights(
@@ -492,7 +548,7 @@ def build_exchange(
     has_face = chain_area > 0.0
     wall_factor = wall_area[has_face] / chain_area[has_face]
     fc = chain[f_seg]
-    face_area *= (wall_area[fc] / chain_area[fc])
+    face_area *= wall_area[fc] / chain_area[fc]
 
     # every face spreads its area over the blood pieces of its chain that its axial footprint (the projection of
     # the h x h face on the axis of its owner) overlaps, in proportion to the overlap, so that the exchange of

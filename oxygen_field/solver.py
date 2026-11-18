@@ -9,10 +9,11 @@ the same k sets the screening length of the vessel coupling (`Coupling.conductan
 multigrid-preconditioned CG (multigrid.py) with the blood tensions of the last blood pass in the Robin terms, then the
 blood pass is repeated with the new cell values. The linear system is symmetric positive definite but not an M-matrix
 (the ring coupling of line sources has positive off-diagonal entries), so the solution can undershoot zero by a small
-amount (and, at thin vessels next to wide ones, exceed the highest blood tension by a little: `FieldResult.overshoot`); it is clamped at zero and the size of the clamp is reported (`FieldResult.clamped`) and counts as a change.
-It stops when the change of the tissue and of the blood tension AND the clamp are below `tol * pref`, the linear
-solves reached their tolerance, and the oxygen balance (uptake from the blood against consumption in the tissue) is
-below `balance_tol`; otherwise `converged` is False.
+amount (and, at thin vessels next to wide ones, exceed the highest blood tension by a little:
+`FieldResult.overshoot`); it is clamped at zero and the size of the clamp is reported (`FieldResult.clamped`) and
+counts as a change. It stops when the change of the tissue and of the blood tension AND the clamp are below
+`tol * pref`, the linear solves reached their tolerance, and the oxygen balance (uptake from the blood against
+consumption in the tissue) is below `balance_tol`; otherwise `converged` is False.
 
 Deliberate differences from the Green's function method (GreensV4_GPU):
   1. The domain is the bounding box of the network plus a margin (or an explicit box), all of it tissue, with no flux
@@ -23,6 +24,10 @@ Deliberate differences from the Green's function method (GreensV4_GPU):
   4. Thin vessels are ring-kernel line sources on the grid (coupling.py) instead of Green's self-interaction kernels.
   5. Blood pieces: upstream cuts segments into pieces of at most maxl; here `max_length` (default = spacing); the
      exchange of a thin piece is spread from rings sampled every spacing or less along it, so any piece length works.
+  6. With `tissue_distance` only the cells within that distance of a vessel wall consume oxygen (`tissue_mask`, the
+     point set that the FFT Green's solver `greens_fft` uses as its tissue); the other cells of the box stay active,
+     diffusing cells without consumption, so the result differs from a domain cut at the distance (measurements in
+     the docstring of `solve`).
 Segments with q = 0 or that are not flowing carry no oxygen and exchange none.
 """
 
@@ -36,7 +41,7 @@ from greens import Resistance, SoluteParams
 from netflow import FlowResult, Network
 
 from .blood import BloodPass
-from .coupling import LAMBDA_OVER_H, build_exchange
+from .coupling import LAMBDA_OVER_H, build_exchange, tissue_mask
 from .multigrid import Multigrid
 from .physics import (
     DIFF_TO_UNIT,
@@ -50,8 +55,10 @@ from .physics import (
 # mismatches only produce a warning and are reported in FieldResult.junction_source.
 MAX_HD_MISMATCH = 0.01
 # A warning is issued when the hypoxic decay length sqrt(D alpha Km / M0) is below this many cells (Michaelis-Menten
-# consumption): there the one-rate wall conductance of resolved and thin vessels reads 5 to 14 percent high.
+# consumption): there the one-rate wall conductance of resolved and thin vessels reads a few percent high (message).
 MIN_HYPOXIC_DECAY_CELLS = 0.5
+# A warning is issued when a tissue cell lies more than this many mmHg above the highest blood tension.
+MAX_OVERSHOOT = 1.0
 # A warning is issued when more than this fraction of the resolved wall area belongs to chains whose true wall area
 # exceeds EXTREME_WALL_FACTOR times the area of their voxel faces (the real tree at 50 um: 3 percent above 3).
 EXTREME_WALL_FACTOR = 3.0
@@ -64,11 +71,15 @@ class FieldResult:
     segments that carry no flow); piece arrays have one entry per blood piece (a vessel point).
 
     Attributes:
-        po2: Tissue oxygen tension, shape (nx, ny, nz), NaN in lumen cells (mmHg). Axes x, y, z of the network.
+        po2: Tissue oxygen tension, shape (nx, ny, nz), NaN in lumen cells (mmHg). Axes x, y, z of the network. Where
+            `tissue` is False (cells outside `tissue_distance`) it is the value of a conductor that does not
+            consume oxygen: keep it out of tissue statistics.
         origin: Coordinates of the low corner of cell (0, 0, 0) (um); cell (i, j, k) is centered at
             origin + (i + 0.5, j + 0.5, k + 0.5) * spacing.
         spacing: Cell size (um).
         lumen: True for lumen cells of resolved vessels, same shape as po2.
+        tissue: True for the cells that consume oxygen: every cell outside the lumen, or with `tissue_distance` those
+            within that distance of a vessel wall (and outside the lumen cells); same shape as po2.
         piece_segment: Segment (index into the input network) of each piece.
         piece_position: Midpoint of each piece, shape (npiece, 3) (um).
         piece_length: Length of each piece (um).
@@ -86,9 +97,14 @@ class FieldResult:
         junction_source: Oxygen created at junctions by a hematocrit that is not conserved there (cm3 O2 / s,
             = uptake - (inflow - outflow)); zero for a consistent flow solution.
         overshoot: Largest tissue tension above the highest blood tension (inlet value or any piece), mmHg, >= 0. The
-            exact solution has none (maximum principle); the ring coupling of thin vessels (positive off-diagonal entries)
-            can produce a little (1.2 mmHg in 1 of 18 million cells of the real tree at 50 um).
-        clamped: Largest negative tissue tension before the clamp at zero in the last iteration (mmHg, >= 0).
+            exact solution has none (maximum principle); the ring coupling of thin vessels (positive off-diagonal
+            entries) produces a little next to wide vessels. Measured on the real tree at 50 um (17.9 million cells):
+            default parameters (inlet 80 mmHg): 1.18 mmHg in 1 cell, which is 4.2 mmHg above the nearest blood piece;
+            human parameters of `scripts/oxygen_defaults.py` (inlet 75 mmHg): 6.33 mmHg, 6 cells above the blood (4
+            of them by more than 1 mmHg), the worst 9.4 mmHg above the nearest blood piece.
+            A warning names the number of cells more than 1 mmHg above the blood.
+        clamped: Magnitude of the most negative tissue tension before the clamp at zero in the last iteration (mmHg),
+            0 when no cell was negative.
         converged: True if the outer iteration met all four stopping criteria: the change of tissue and blood tension
             and the clamp below `tol * pref`, the linear residual at its tolerance, and the balance error below
             `balance_tol`.
@@ -110,6 +126,7 @@ class FieldResult:
     origin: np.ndarray
     spacing: float
     lumen: np.ndarray
+    tissue: np.ndarray
     piece_segment: np.ndarray
     piece_position: np.ndarray
     piece_length: np.ndarray
@@ -147,6 +164,7 @@ def solve(
     inlet_po2: float = 80.0,
     margin: float | tuple[float, float, float] = 100.0,
     box: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    tissue_distance: float | None = None,
     device: str = "gpu",
     switch_factor: float = 2.0,
     max_length: float | None = None,
@@ -173,6 +191,18 @@ def solve(
             grid covers it with whole cells centered on it (so it can be up to one cell larger per axis). Vessel
             pieces outside the grid exchange nothing with it (their blood still flows and keeps its oxygen); the
             result warns how many pieces are partly or fully outside.
+        tissue_distance: None (default): every cell outside the lumen consumes oxygen. A number (um): only the cells
+            whose center lies within that distance of the wall of a flowing segment (`tissue_mask`) and outside the
+            lumen cells of resolved vessels consume (a thin vessel only lowers the tissue volume of its cells, as
+            without a distance); the other cells of the box stay active diffusing cells with zero consumption (not
+            removed from the domain). The same array sets the diagonal of the tissue system and the
+            reported consumption, so the oxygen balance holds. A large distance gives exactly the default result.
+            Measured on the real tree at 50 um with the human parameters (inlet 75 mmHg), for 100, 150, 250 um and
+            no distance: 0.36, 0.60, 1.13 and 17.9 million consuming cells (45, 75, 142 and 2236 mm3); uptake 9.57,
+            10.38, 10.44 and 10.44e-6 cm3 O2/s (8.4 and 0.7 percent below the whole-box value at 100 and 150 um, 0.004
+            at 250); 511, 432, 326 and 108 CG iterations in total (cells without consumption make the system stiffer),
+            12 to 13 outer iterations and 29 to 37 s on the GPU (22 s without distance); the blood minimum 25.2,
+            23.6, 23.5 and 23.5 mmHg.
         device: "gpu" (CuPy) or "cpu" (NumPy).
         switch_factor: Vessels with diameter >= switch_factor * spacing are resolved as lumen cells.
         max_length: Longest blood piece (um); defaults to the spacing.
@@ -189,13 +219,16 @@ def solve(
         The FieldResult.
 
     Raises:
-        ValueError: If the network has no flowing segment, the resistance table is empty or the device is unknown.
+        ValueError: If the network has no flowing segment, the resistance table is empty, the device is unknown or
+            `tissue_distance` is negative.
         ImportError: If device is "gpu" and CuPy is not installed.
     """
     t_start = time.perf_counter()
     params, resistance = params or SoluteParams(), resistance or Resistance()
     if len(resistance.diameter) == 0:
         raise ValueError("the resistance table must not be empty")
+    if tissue_distance is not None and tissue_distance < 0.0:
+        raise ValueError(f"tissue_distance must not be negative, not {tissue_distance!r}")
     if device == "gpu":
         import cupy as xp
         from cupyx.scipy import sparse
@@ -233,22 +266,29 @@ def solve(
 
     d_alpha = params.diff * DIFF_TO_UNIT  # U / (um mmHg)
     cp = wall_resistance(resistance, diam)
-    cpl = build_exchange(start, end, diam, cp, node_from, node_to, origin, shape, h, switch_factor, max_length, d_alpha)
+    cpl = build_exchange(
+        start, end, diam, cp, node_from, node_to, origin, shape, h, switch_factor, max_length, d_alpha
+    )
     npiece = len(cpl.piece_segment)
     blood = Blood(params)
     bp = BloodPass(blood, node_from, node_to, flow, hd, cpl.segment_pieces, inlet_po2)
     if bp.hd_mismatch.max() > MAX_HD_MISMATCH:
         raise ValueError(
-            f"hematocrit is not conserved at {int((bp.hd_mismatch > MAX_HD_MISMATCH).sum())} junction(s): worst relative "
-            f"mismatch {bp.hd_mismatch.max():.3g} exceeds {MAX_HD_MISMATCH:g} (the flow result is inconsistent)"
+            f"hematocrit is not conserved at {int((bp.hd_mismatch > MAX_HD_MISMATCH).sum())} junction(s): worst "
+            f"relative mismatch {bp.hd_mismatch.max():.3g} exceeds {MAX_HD_MISMATCH:g} "
+            "(the flow result is inconsistent)"
         )
 
     lumen = xp.asarray(cpl.owner >= 0)
     active = ~lumen
-    tissue = xp.asarray(cpl.volume) / h**3  # fraction of each cell that is tissue
+    consuming = cpl.owner < 0
+    if tissue_distance is not None:
+        consuming &= tissue_mask(start, end, diam, origin, shape, h, tissue_distance, exclude_lumen=False)
+    tissue = xp.asarray(cpl.volume) / h**3 * xp.asarray(consuming)  # fraction of each cell that consumes oxygen
     p_e = xp.asarray(cpl.group_piece)
     w_mat = sparse.csr_matrix(
-        (xp.asarray(cpl.w_value), (xp.asarray(cpl.w_group), xp.asarray(cpl.w_cell))), shape=(len(cpl.group_piece), ncell)
+        (xp.asarray(cpl.w_value), (xp.asarray(cpl.w_group), xp.asarray(cpl.w_cell))),
+        shape=(len(cpl.group_piece), ncell),
     )
     w_mat_t = w_mat.T.tocsr()
     scale = 1.0 / (d_alpha * h)  # divides every conductance: the operator has unit face weights
@@ -283,7 +323,7 @@ def solve(
         mg.set_diag(diag)
         rhs = (w_mat_t @ (g_e * xp.asarray(pe)[p_e]) * scale).reshape(shape)
         p_new, n_lin, res_lin = mg.solve(rhs, p, linear_rtol, linear_maxit, extra)
-        clamped = float(xp.where(active, -p_new, 0.0).max())
+        clamped = float(xp.where(active, xp.maximum(-p_new, 0.0), 0.0).max())
         p_new = xp.where(active, xp.maximum(p_new, 0.0), 0.0)
         weighted = xp.bincount(p_e, weights=g_e * (w_mat @ p_new.reshape(-1)), minlength=npiece)
         p_cell = np.asarray(weighted.get() if device == "gpu" else weighted) / np.where(g_piece > 0, g_piece, 1.0)
@@ -340,7 +380,9 @@ def solve(
             f"mismatch {bp.hd_mismatch.max():.3g}): oxygen created at junctions {source * UNIT_TO_CM3_PER_S:.3g} cm3/s"
         )
     if len(cpl.unresolved):
-        messages.append(f"{len(cpl.unresolved)} wide segment(s) hold no lumen cell wall and are treated as line sources")
+        messages.append(
+            f"{len(cpl.unresolved)} wide segment(s) hold no lumen cell wall and are treated as line sources"
+        )
     heavy = cpl.wall_area[cpl.wall_factor > EXTREME_WALL_FACTOR].sum() / max(cpl.wall_area.sum(), 1.0e-300)
     if heavy > MAX_EXTREME_WALL_AREA:
         messages.append(
@@ -356,14 +398,19 @@ def solve(
     lam_hypoxic = np.sqrt(d_alpha * km / m0)
     if km < inlet_po2 and lam_hypoxic < MIN_HYPOXIC_DECAY_CELLS * h:
         messages.append(
-            f"the hypoxic decay length sqrt(D alpha Km / M0) = {lam_hypoxic:.3g} um is below {MIN_HYPOXIC_DECAY_CELLS} "
-            f"cells ({h:g} um): the wall conductance uses one consumption rate for the saturated tissue at the wall and "
-            "the hypoxic tissue in the cell, so vessels read about 5 to 14 percent too much uptake (measured at "
-            "h = 100 um); use a spacing below "
+            f"the hypoxic decay length sqrt(D alpha Km / M0) = {lam_hypoxic:.3g} um is below "
+            f"{MIN_HYPOXIC_DECAY_CELLS} cells ({h:g} um): the wall conductance uses one consumption rate for the "
+            "saturated tissue at the wall and the hypoxic tissue in the cell, so vessels read too much uptake "
+            "(measured on straight vessels: with Km 1.6 mmHg, M0 2.5e-4, 0.39 cells, at 50 um thin vessels up to "
+            "2.5 percent and resolved vessels 1.5 percent on average, up to 4.5; with Km 10.5, M0 3.75e-4, 0.41 "
+            "cells, at 100 um thin vessels 6 to 8 percent and resolved vessels 3 to 6 percent on average, up to "
+            "11); use a spacing below "
             f"{lam_hypoxic / MIN_HYPOXIC_DECAY_CELLS:.3g} um for accurate vessels"
         )
     decay_cells = np.sqrt(d_alpha / np.maximum(k_group.get() if device == "gpu" else k_group, 1.0e-300)) / h
-    outside_table = ~cpl.group_face & cpl.group_valid & ((decay_cells < LAMBDA_OVER_H[0]) | (decay_cells > LAMBDA_OVER_H[-1]))
+    outside_table = (
+        ~cpl.group_face & cpl.group_valid & ((decay_cells < LAMBDA_OVER_H[0]) | (decay_cells > LAMBDA_OVER_H[-1]))
+    )
     if outside_table.any():
         messages.append(
             f"{int(outside_table.sum())} line-source group(s) see a tissue decay length outside the ring table range "
@@ -374,12 +421,25 @@ def solve(
     if stalled:
         messages.append(
             "the outer iteration stopped because it no longer changes the solution (below 1e-3 of the tolerance) "
-            "while the linear residual or the balance error stays above its tolerance: lower `linear_rtol`"
+            f"while the linear residual ({res_lin:.3g}) or the balance error ({balance:.3g}) stays above its "
+            "tolerance: if the linear residual is the one above its tolerance, lower `linear_rtol`; if it is the "
+            "balance error, the uptake is vanishing (tissue tensions as small as the absolute tolerance "
+            "`tol * pref`, e.g. a single vessel with q = 1e-5 nl/min) and `tol` has to be lowered"
         )
     if not converged:
         messages.append(
             f"the outer iteration did not converge (last change {max(d_tissue, d_blood):.3g} mmHg, clamp "
             f"{clamped:.3g} mmHg, linear residual {res_lin:.3g}, balance error {balance:.3g})"
+        )
+    highest_blood = max(float(inlet_po2), float(p_mid.max()))
+    overshoot = max(float(np.nanmax(po2)) - highest_blood, 0.0)
+    too_high = int((po2 > highest_blood + MAX_OVERSHOOT).sum())
+    if too_high:
+        messages.append(
+            f"{too_high} of {int((cpl.owner < 0).sum())} cells outside the lumen lie more than {MAX_OVERSHOOT:g} mmHg "
+            f"above the highest blood tension (largest excess {overshoot:.3g} mmHg): the ring coupling of thin "
+            "vessels puts a little too much oxygen into a few cells next to wide vessels (`FieldResult.overshoot` "
+            "gives the size on the real tree); the exact solution has none"
         )
     mempool = xp.get_default_memory_pool() if device == "gpu" else None
     return FieldResult(
@@ -387,6 +447,7 @@ def solve(
         origin=origin,
         spacing=h,
         lumen=cpl.owner >= 0,
+        tissue=consuming,
         piece_segment=seg_of,
         piece_position=start[ps] + cpl.piece_t[:, None] * (end - start)[ps],
         piece_length=cpl.piece_length,
@@ -402,7 +463,7 @@ def solve(
         outflow=outflow * UNIT_TO_CM3_PER_S,
         junction_source=source * UNIT_TO_CM3_PER_S,
         clamped=clamped,
-        overshoot=max(float(np.nanmax(po2)) - max(float(inlet_po2), float(p_mid.max())), 0.0),
+        overshoot=overshoot,
         converged=converged,
         iterations=it,
         linear_iterations=linear_its,

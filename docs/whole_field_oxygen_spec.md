@@ -109,6 +109,33 @@ dependency group so that a machine without a GPU can still install and run the C
 Milestone A = steps 1 and 2 (core solver correct). Milestone B = steps 3 and 4 at 50 um. Milestone C = 25 and 20 um.
 Viewer integration (whole-field layers in the Oxygen panel) follows milestone B.
 
+## Measured accuracy and known artifacts (as built, 2026-11-17)
+
+- Resolved vessels (2 to 3.5 cells per diameter), first-order consumption against the Bessel solution, 120 random
+  orientations and offsets per case (d/h 2.2, 2.5, 3.0; decay length 0.5, 1, 3 cells; 10 um cells; seeds 6 to 125;
+  `tests/test_oxygen_field.py::test_resolved_vessel_random_orientation_scan`): central range (5th to 95th percentile)
+  0.956 to 1.087, mean 0.997 to 1.026, worst case 0.903 to 1.178. The upper tail (1.125 to 1.178) occurs at d/h 2.2
+  and 2.5 with decay 0.5 and 1 cells, mostly for vessels within a few degrees of a coordinate plane. Thin vessels
+  (d < 2 h): within 3.3 percent in the sweep through the switch. The model was not tuned to shrink the tail.
+- Tissue above blood: the ring coupling of thin vessels next to wide ones puts a few cells above the highest blood
+  tension (`FieldResult.overshoot`, a warning above 1 mmHg). Real tree at 50 um: 1.18 mmHg in 1 of 17.9 million
+  cells (default parameters, inlet 80) and 6.33 mmHg in 6 cells (human parameters, inlet 75; worst cell 9.4 mmHg
+  above the nearest blood piece). The coupling was not changed to remove it.
+- Hypoxic tissue (decay length below 0.5 cells): vessels read too much uptake (thin up to 2.5 percent, resolved 1.5
+  percent on average and up to 4.5 percent at 50 um; thin 6 to 8 and resolved up to 11 percent at 100 um); the solver
+  warns.
+- `Blood`: the content is continuous at 0.1 and 5 P50, the slope only at 5 P50 (at 0.1 P50 it jumps by a factor of
+  2.3 to 2.4, as upstream).
+
+## Consumption only near vessels (`tissue_distance`, owner decision of 2026-11-17)
+
+`solve(..., tissue_distance=d)` lets only the cells within d of a vessel wall consume oxygen (`oxygen_field.tissue_mask`,
+exported so that the FFT Green's solver builds the identical point set); the rest of the box stays active, diffusing
+and without consumption (`FieldResult.tissue` marks the consuming cells; `po2` elsewhere must be excluded from
+tissue statistics). `None` is the whole box and is reproduced exactly by a very large distance. Whole real tree at 50
+um, human parameters, 100, 150, 250 um and none: 0.36, 0.60, 1.13 and 17.9 million consuming cells, uptake 9.57,
+10.38, 10.44 and 10.44e-6 cm3 O2/s, blood inflow per mask volume 34.7, 20.9, 11.1 and 0.70 ml/100 ml/min.
+
 ## Out of scope for now
 
 - The nerve region as a separate tissue (owner roadmap, see `docs/oxygen_modeling_notes.md`).

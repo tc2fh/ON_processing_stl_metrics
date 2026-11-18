@@ -29,8 +29,9 @@ class Blood:
     """Blood oxygen content C(P, Hd) [cm3 O2 / cm3 blood], its slope and inverse, as in upstream blood.cpp.
 
     Between P = 0.1*P50 and 5*P50 the content is the Hill curve Hd*cs*S(P) + alphab*P; below and above, upstream
-    continues linearly (value and slope matched at the junctions); for P < 0 it is alphab*P. All methods take
-    numpy arrays (or scalars) and are vectorized.
+    continues linearly; for P < 0 it is alphab*P. The value is continuous at both junctions; the slope only at
+    5*P50 (at 0.1*P50 it jumps by a factor of 2.3 to 2.4 for the default and the human P50, as upstream). All
+    methods take numpy arrays (or scalars) and are vectorized.
     """
 
     def __init__(self, params: SoluteParams) -> None:
