@@ -1,0 +1,68 @@
+# Packaging of the greens Python package (bindings and helpers for the GreensV4_GPU oxygen transport solver),
+# built with scikit-build-core from CMakeLists.txt.
+[build-system]
+# 1.1 is the first version this file was tried with; it provides the retry on failure used below (if.failed).
+requires = ["scikit-build-core>=1.1", "pybind11>=2.13"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "greens"
+version = "0.1.0"
+description = "Python bindings for GreensV4_GPU (Secomb): oxygen transport from microvascular networks to tissue"
+requires-python = ">=3.10"
+dependencies = [
+    "netflow",
+    "numpy>=1.26",
+]
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+wheel.packages = ["src/greens"]
+build.verbose = true
+
+# Without CUDA the Ninja generator works with whichever compiler is on PATH (MinGW g++ here, cl.exe in a Visual
+# Studio environment), like netflow.
+[[tool.scikit-build.overrides]]
+if.platform-system = "^win32"
+cmake.args = ["-GNinja"]
+
+# With the CUDA toolkit installed (its installer sets CUDA_PATH) nvcc needs MSVC as host compiler; the Visual
+# Studio generator finds both without a prepared command prompt.
+[[tool.scikit-build.overrides]]
+if.platform-system = "^win32"
+if.env.CUDA_PATH = ".+"
+cmake.args = ["-GVisual Studio 17 2022", "-Ax64"]
+
+# GREENS_WITH_CUDA=OFF in the environment builds CPU-only on every platform (and, on Windows, with Ninja even if
+# CUDA_PATH is set).
+[[tool.scikit-build.overrides]]
+if.env.GREENS_WITH_CUDA = "(?i)^(0|off|no|false)$"
+cmake.define.GREENS_WITH_CUDA = "OFF"
+
+[[tool.scikit-build.overrides]]
+if.platform-system = "^win32"
+if.env.GREENS_WITH_CUDA = "(?i)^(0|off|no|false)$"
+cmake.args = ["-GNinja"]
+
+# A failed GPU build (no Visual Studio 2022, no CUDA integration for it, a compiler error in the CUDA files) is
+# retried once as a CPU-only Ninja build, so that installing the workspace never fails because of the GPU
+# toolchain. CMakeLists.txt prints a warning that says so.
+[[tool.scikit-build.overrides]]
+if.failed = true
+cmake.args = ["-GNinja"]
+cmake.define.GREENS_CUDA_FALLBACK = "ON"
+
+# Rebuild when the bindings or the upstream sources change (not on __pycache__ or .ruff_cache folders).
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "CMakeLists.txt" },
+    { file = "src/cpp/**" },
+    { file = "src/cuda/**" },
+    { file = "src/greens/*.py" },
+    { file = "../GreensV4_GPU/*.cpp" },
+    { file = "../GreensV4_GPU/*.cu" },
+    { file = "../GreensV4_GPU/*.h" },
+    { env = "CUDA_PATH" },
+    { env = "GREENS_WITH_CUDA" },
+]
