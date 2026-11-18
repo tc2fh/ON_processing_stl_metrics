@@ -1,6 +1,6 @@
 # Spec: lumped capillary territories per vessel tip (grid solver)
 
-Status: DRAFT for the project owner's review (2026-11-18). No code exists. Open decisions are in the last section.
+Status: decisions taken by the project owner on 2026-11-18 (last section); ready to build. No code exists yet.
 Sources: `docs/oxygen_literature_notes.md` sections 4 and 10 (Arciero group, Fritz 2022), `docs/oxygen_modeling_notes.md`.
 
 ## Why
@@ -24,9 +24,14 @@ geometry, no extra flow solve, no return path: blood leaves each compartment int
 For tip i with flow Q_i, discharge hematocrit H_i and blood tension P_in,i (from the existing blood pass):
 1. Capillary count N_i = Q_i / Q_C, with Q_C the flow of one capillary (Arciero group: 0.211 nl/min from diameter 6 um,
    wall shear stress 15 dyn/cm2, viscosity 9.05 cP). Whole tree: 74,426 capillaries, 29 to 445 per tip.
-2. Territory: a set of grid cells with weights w_c that sum to 1, of total volume V_i (sizing: decision 1). Proposed
-   shape: the ball around the tip node whose non-lumen cells have volume V_i. Balls of neighbouring tips may overlap;
-   the exchange terms then add, which is what a denser capillary bed would do.
+2. Territory: a set of grid cells with weights w_c that sum to 1, of total volume V_i = Q_i / perfusion (default
+   14 ml/100 ml/min; `sizing="anatomy"` gives V_i = N_i * L_C / rho_L instead). Default shape `"grown"`: regions that
+   do not overlap. All (tip, non-lumen cell) pairs are taken in order of increasing distance from the tip node to the
+   cell center (ties by tip index, then cell index); a cell goes to the first tip in that order that still has room,
+   until every tip holds round(V_i / cell volume) cells or the grid has no free cell within reach. Every cell of a
+   territory has the same weight. Alternative shape `"balls"`: the ball around the tip whose non-lumen cells have
+   volume V_i; balls may overlap and their exchange terms add. Measured on the real tree at 14 ml/100 ml/min: balls sum
+   to 103 mm3 but cover 79 mm3, up to 8 on one cell, which is why "grown" is the default.
 3. Exchange conductance of the compartment, G_i = k_L * N_i * L_C (cm3 O2/s/mmHg): L_C is the capillary length and
    k_L the conductance per capillary length between capillary blood and the mean of its tissue sleeve. k_L combines in
    series the intravascular and wall resistance of a 6 um vessel (the solver's existing resistance table) and the
@@ -53,6 +58,7 @@ territory volume. The capillary length L_C enters only through the territory vol
 | Capillary diameter | 6 um | fixed | Arciero group |
 | Length density rho_L | 300 mm/mm3 | 160 to 500 | human white matter 160 +/- 96 (Kubikova 2018); retina 500 |
 | Territory volume | by perfusion, 14 ml/100 ml/min | 10 to 25 | sheep optic nerve (decision 1) |
+| Capillary length L_C (anatomy sizing only) | 0.5 mm | one sensitivity run | placeholder, no source |
 
 No optic nerve capillary density or capillary length was found in the literature searches.
 
@@ -87,13 +93,9 @@ No optic nerve capillary density or capillary length was found in the literature
   near-vessel band. Typical brain extraction is 35 to 40%. Expect high extraction and low venous tensions at the top
   of the consumption range; that would be a finding about the parameters, not a solver error.
 
-## Decisions for the owner
-1. Territory size. (a, proposed) from measured perfusion: V_i = Q_i / (14 ml/100 ml/min), one measured optic nerve
-   number, total 112 mm3; (b) from capillary anatomy: V_i = N_i * L_C / rho_L, needs a capillary length nobody has
-   measured for the nerve (0.5 mm and 300 mm/mm3 give 124 mm3).
-2. Territory shape. (a, proposed) overlapping balls, exchange terms add; (b) non-overlapping regions grown outward
-   from all tips at once until each has its volume (more code, no double supply, shapes depend on growth order).
-3. Consuming tissue. (a, proposed) near-vessel band united with the territories; (b) territories only; (c) keep the
-   band only and let territories supply but not extend it.
-4. Blood entering the capillaries. (a, proposed) the tip's own blood tension from the blood pass; (b) a fixed
-   arteriolar value for all tips.
+## Decisions (project owner, 2026-11-18, page `.lavish/capillary-decisions.html`)
+1. Territory size: from measured perfusion, V_i = Q_i / (14 ml/100 ml/min), total 112 mm3; one sensitivity run sized
+   from capillary anatomy (N_i * L_C / rho_L).
+2. Territory shape: non-overlapping grown regions by default; one comparison run with overlapping balls.
+3. Consuming tissue: the near-vessel band united with the territories.
+4. Blood entering the capillaries: each tip's own blood tension from the blood pass.

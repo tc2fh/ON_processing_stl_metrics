@@ -83,6 +83,7 @@ to be lifted.
 |---|---|
 | FFT Green's solver | Stop investing. It stays as a cross-check at low consumption (0.1 times the nerve value: tissue within 1.65 mmHg mean of the grid solver on the shared mask, uptake within 1.2%); at the full value it does not converge and disagrees on wide vessels. The grid solver `oxygen_field` is the working solver. The hypoxic regime therefore has no second solver confirming it. |
 | Capillary supply | Go: lumped capillary territories per vessel tip. Spec first, for the owner's review: `docs/capillary_territories_spec.md`. |
+| Capillary territories (four decisions, page `.lavish/capillary-decisions.html`) | Size from measured perfusion (14 ml/100 ml/min; anatomy sizing once as sensitivity). Non-overlapping grown regions (overlapping balls once for comparison). Consuming tissue = 150 um band united with the territories. Capillary inlet = each tip's own solved blood tension. |
 
 ## Roadmap items stated by the project owner
 
