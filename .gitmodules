@@ -1,3 +1,9 @@
 [submodule "skeletor"]
 	path = skeletor
 	url = https://github.com/navis-org/skeletor.git
+[submodule "NetFlowV2"]
+	path = NetFlowV2
+	url = https://github.com/secomb/NetFlowV2.git
+[submodule "GreensV4_GPU"]
+	path = GreensV4_GPU
+	url = https://github.com/secomb/GreensV4_GPU

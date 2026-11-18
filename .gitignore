@@ -9,3 +9,9 @@ __pycache__/
 
 # Exceeds GitHub's 100MB file size limit
 /Result.to-labelfield-8_bits0000.surf.stl
+
+# Local data, cluster output and solver logs
+/Harvard_Manual_Optic_decimated_1mfaces/
+/Harvard_Manual_Optic_full_33mfaces/
+/cluster_results/
+/p.out
