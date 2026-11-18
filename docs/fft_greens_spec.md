@@ -87,50 +87,69 @@ because any Green's formulation treats vessels as thin lines and ours are 12 to 
 - Infinite domain: no boundary condition can be imposed at the nerve surface without new dense unknowns.
 - One global constant g0 carries the whole mass balance; with supply well below demand this is fragile.
 
-## Status (2026-11-17, end of the first implementation pass)
+## Status (2026-11-18, after the first fix round following the adversarial review)
 
 Code: `greens_fft/` (`convolution.py`, `problem.py`, `solver.py`, `whole_tree.py`), tests `tests/test_greens_fft.py`
-and `tests/test_greens_fft_solver.py` (12 pass with CuPy, 5 skip cleanly without it).
+and `tests/test_greens_fft_solver.py`. Fast tests (`-m "not slow"`): 29 pass and 4 skip without CuPy (the 4 skips are the
+GPU tests), 33 pass with CuPy; 3 slow tests need the GPU.
 
 Verified
 - F1: the CPU table index and the GPU flattened index are the same function of the offset vector; the padded FFT equals
   the all-pairs sum to 6e-16 relative (float64) and 1e-7 to 2e-7 (float32). `pt` rebuilt from converged `greens.simulate`
   source strengths agrees to about 1e-3 mmHg (9e-3 on the GPU path); the rest is upstream's float32 accumulation.
-  The vessel and tissue potentials cancel: about 60 mmHg on the sample, about 200 on a 1.5 mm box.
-- F2a: `GreensProblem` reproduces upstream's equations; the residual at the converged `greens.simulate` solution is at most
-  5e-3 mmHg (vessel), 1e-3 (tissue), 1e-6 relative (mass).
-- F2b: `solve` (damped Newton-Krylov, exact Jacobian, vessel LU plus screened tissue preconditioner) from upstream's cold
-  start: 1.5 mm box, 6 steps, g0 27.07217 against 27.07251, pt within 5.6e-3 mmHg; sample, 4 steps, g0 46.93672 against
-  46.93806, pt within 7.9e-4 mmHg. Unchanged by the later scaling fix.
-- F2c, near-vessel domain (lattice points within 150 um of a vessel point, not upstream's hull), consumption 0.1 times
-  the default, cold start, local RTX 5090: 5 mm cube at 50 um (28,633 tissue points, 2,206 vessel points) converges in 4
-  steps, 22 GMRES iterations, 19 s. WHOLE TREE at 50 um (373,603 tissue points of 13,996,125 lattice points, 18,899
-  vessel points) converges in 5 steps, 54 GMRES iterations, 545 s on a CPU-contended machine (about 110 s per step; the
-  dense LU is 68 s of it); tissue PO2 mean 27.6, max 504, min -683 (inside the widest lumens, where the line source
-  meets a resolved lumen), g0 23.49, mass balance closed to rounding. Not compared with the grid solver (no common mask).
+- F2a/F2b: `GreensProblem` and `solve` agree with `greens.simulate` point by point, now also in fast CPU tests on a small
+  branched network (junction of unequal hematocrits, low-flow branch, unequal inlet tensions, vessels up to 140 um wide):
+  pt to 1.2e-3, blood PO2 at every point (low-flow points included) to 2.2e-3, g0 to 4e-4 mmHg. Upstream's own iteration
+  does not converge on that network once the tissue falls below about 10 mmHg, so the comparison stops above it.
+- Mutation check of the fast tests (47 planted bugs, `fft_fixer` scratch): all killed except two that change cost, not the
+  answer (the vessel factorization refresh policy; the screened preconditioner, which on small domains even costs
+  iterations) - killed only on a large domain, which no fast test has.
 
-Not converged: whole bounding box or upstream hull as tissue (14.0 M or 6.3 M points) at 0.1 times the default
-consumption. Then 60 to 90 percent of the tissue is anoxic and the problem is hard for Newton:
-- Merit scaling bug, fixed: tissue rows were divided by the local reaction slope (zero in anoxic tissue), which amplified
-  harmless residuals 1000-fold and collapsed the line search (damping 0.03). They are now divided by the constant slope
-  at p = 0 (vol m0 / pcr). Cold start on the 5 mm cube went from vessel residual 2000 to 9 after 5 steps.
-- Continuation in consumption (`solve(ramp=...)`, tested) helps: ramp 0.05, 0.2, 0.5, 1 converges the early stages, but
-  the last stage still stalls (GMRES 65 iterations, tissue residual about 0.8 mmHg-equivalent after 17 steps, 15 min).
-  A 2 mm cube at 0.3 times the default with the whole box as tissue does not converge either (40 percent below 1 mmHg
-  without the ramp, 17 percent with it). The cluster jobs of the whole box and hull (23073246, 23073247) ran the old
-  scaling, did 4 to 5 steps at damping 0.03 to 0.25 and were cancelled.
-- Cost per operation at 50 um, whole tree, RTX 5090: one vessel-tissue direct sum 3.8 s (each of the two directions, in
-  every residual, Jacobian product and preconditioner call, so one GMRES iteration is about 16 s on the full box), FFT
-  convolution 0.02 s, dense vessel LU 68 s per step (CPU; the factorization is reused while GMRES stays under 20
-  iterations), dense gvv 2.9 GB.
+Fixed in this round
+- GMRES failures were ignored (`info` discarded, stale vessel factorization reused while the Jacobian changed): the shipped
+  sample at the default consumption failed ("not converged" after 3 steps, GMRES residual 450 at step 3). The true residual
+  of every Newton direction is now checked, the factorization is refreshed and GMRES given more cycles on failure, a
+  direction still at relative residual 0.5 or more ends the run as `status == "linear_failure"` (never line-searched), and
+  `Solution` has `status` and `message`. The sample now converges in 7 steps, 174 GMRES iterations, 47 s on the GPU.
+- The domain: unknown `DOMAIN` values raise; `whole_tree.build_problem` builds the grid of `oxygen_field.solve` (same
+  origin and shape, cell centers to float32 rounding) and the near-vessel domain is `oxygen_field.tissue_mask` itself, so
+  the two fields compare cell by cell; statistics and the `.npz` leave out lumen points.
+- A `ramp` must end at exactly 1.0; consumption is restored in a `finally`; `Solution.pv` at low-flow points is upstream's
+  (mean extravascular PO2 of the subsegment); empty tissue or an index outside the lattice is a ValueError; a network
+  without red cells no longer gives a NaN cold start; the GPU path now runs every tissue FFT on the GPU with one cached
+  convolver per (dtype, device) (before: residual and Jacobian always on the CPU and the convolver rebuilt whenever the
+  device alternated; whole-tree lattice 514 x 213 x 164, padded 1080 x 432 x 360: CPU FFT 2.8 s per call and 2.0 s to
+  build, GPU 0.08 s and 1.4 s).
+
+Earlier results that must be read with care
+- The earlier near-vessel results (5 mm cube converged in 4 steps; whole tree "converged in 5 steps, 545 s", tissue PO2 mean
+  27.6, g0 23.49) used a domain of lattice points within 150 um of a vessel POINT (centreline, not wall), counted lumen
+  points as tissue, took an inlet PO2 of 40 mmHg (the project value is 75) and 0.1 times the default consumption. They are
+  not comparable with the shared mask and are superseded.
+
+Cases listed as not converged, re-run with the fixed solver (GPU, tolerance 1e-3)
+- Shipped sample, default consumption: was the GMRES bug; converges (direct and with the ramp 0.05, 0.2, 0.5, 1).
+- 2 mm cube at 100 um, 0.3 times the default, whole box as tissue: still open. Direct: `linear_failure` at step 2 (GMRES
+  residual 6.4 on the Newton system with a fresh factorization, 13 percent of the tissue below 1 mmHg); with the ramp it fails
+  at stage 0.5 step 1.
+- 5 mm cube at 50 um, 0.1 times the default, whole box, ramp 0.05, 0.2, 0.5, 1: still open, `linear_failure` at stage 0.2.
+  (These two ran with the stricter threshold of 1e-2 on the residual; the threshold is now 0.5 after a refresh.)
+  The cause is the preconditioner, not the failure bookkeeping: with a large anoxic part the mean-slope Yukawa operator is a
+  poor inverse of the tissue block (on the small test network, factor 4, GMRES needs 319 iterations with it and 90 without).
+
+Whole tree on the shared mask, `NERVE_PARAMS` (maximum consumption 3.75e-4), inlet 75 mmHg, 50 um, 150 um from the wall,
+margin 100 um, cold start: NOT converged. Lattice 514 x 213 x 164 (17,955,048 cells), 578,995 tissue points, 18,899 vessel
+points. Newton step 1 was taken (GMRES 10 iterations, vessel residual 3139 mmHg afterwards, g0 -25.6, blood PO2 down to
+-3182); at step 2 GMRES left a relative residual of 5.6e4 with a fresh factorization after 380 iterations and the run
+stopped (`linear_failure`), 49 minutes, peak host memory 18.8 GB. A 100 um lattice stops even earlier (step 1, relative
+residual 7.7) and with the ramp 0.05, 0.2, 0.5, 1 the line search stalls at stage 0.05 (vessel 2.5 mmHg, tissue 2.8). So the
+cold start of the full nerve consumption is outside what the mean-slope preconditioner can handle; the converged
+whole-tree results above were at 0.1 times the default.
 
 Next attempt, in order
-1. Ewald-type split of the vessel-tissue sums through the FFT (smooth part on the lattice, short-range part direct within
-   a cutoff), verified against `point_source_potential` on a small case: the direct sums dominate at 50 um on the full
-   box and scale with nnv times the tissue points.
-2. A preconditioner that follows the local slope (iterated screened solves with kt weighting) for the anoxic regime; the
-   mean-slope Yukawa operator is poor when 70 percent of the slope is zero.
-3. A common tissue mask for both solvers (for example tissue within a stated distance of vessels, lumens excluded), so
-   that the grid solver and this solver are compared on the same domain; the near-vessel run above is the natural
-   candidate. Add that domain and a lumen mask (zero source strength, excluded from statistics) as tested options of
-   `whole_tree.py` (an earlier untested mask was removed).
+1. A preconditioner that follows the local slope (iterated screened solves with kt weighting) for the anoxic regime; this is
+   now the blocking item for the whole tree.
+2. Ewald-type split of the vessel-tissue sums through the FFT (smooth part on the lattice, short-range part direct within a
+   cutoff), verified against `point_source_potential` on a small case: the direct sums dominate at 50 um.
+3. Compare with the grid solver on the shared mask once (1) gives a converged field: `whole_tree` already writes the fields
+   and lattice needed (`OUT.npz`).

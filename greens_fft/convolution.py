@@ -95,7 +95,14 @@ class TissueConvolver:
         self._kernel = self._rfftn(self._xp.asarray(circulant)).real.copy()
 
     def _rfftn(self, x):
-        """Real FFT over the three axes of x on the chosen device (x already has the padded shape)."""
+        """Real FFT over the three axes on the chosen device.
+
+        Args:
+            x: Array of the padded shape (NumPy or CuPy to match the device).
+
+        Returns:
+            The rfftn spectrum, a complex array on the same device.
+        """
         if self.device == "gpu":
             return self._xp.fft.rfftn(x)
         return scipy.fft.rfftn(x, workers=-1)

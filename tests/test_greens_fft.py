@@ -43,11 +43,10 @@ def lattice() -> tuple[tuple[np.ndarray, ...], np.ndarray, np.ndarray]:
     return axes, points, -rng.random(len(points))
 
 
-def all_pairs(axes: tuple[np.ndarray, ...], points: np.ndarray, q: np.ndarray, table: np.ndarray) -> np.ndarray:
+def all_pairs(points: np.ndarray, q: np.ndarray, table: np.ndarray) -> np.ndarray:
     """Sum table[|offset|] * q over all pairs of hull points, as upstream's CPU loop does.
 
     Args:
-        axes: Plane coordinates (unused, kept for symmetry with lattice()).
         points: (n, 3) lattice indices.
         q: (n,) strengths.
         table: Offset table indexed by absolute index differences.
@@ -91,7 +90,7 @@ def test_fft_equals_all_pairs_sum_with_the_same_table(device: str, dtype: str, t
     axes, points, q = lattice()
     strength = np.zeros(SHAPE)
     strength[tuple(points.T)] = q
-    expected = all_pairs(axes, points, q, exact_table(axes))
+    expected = all_pairs(points, q, exact_table(axes))
     result = TissueConvolver(axes, REQ, dtype, device)(strength)[tuple(points.T)]
     assert np.abs(result - expected).max() / np.abs(expected).max() < tolerance
 
@@ -108,7 +107,7 @@ def test_cpu_table_and_gpu_flattened_index_agree() -> None:
     for a, p in enumerate(points):
         d = np.abs(points - p)
         gpu[a] = (flat[d[:, 0] + d[:, 1] * mx + d[:, 2] * mx * my] * q).sum()
-    assert np.abs(gpu - all_pairs(axes, points, q, table)).max() == 0.0
+    assert np.abs(gpu - all_pairs(points, q, table)).max() == 0.0
 
 
 def test_point_source_kernel_is_continuous_at_req_and_matches_direct_loop() -> None:
@@ -123,6 +122,19 @@ def test_point_source_kernel_is_continuous_at_req_and_matches_direct_loop() -> N
     assert np.allclose(point_source_potential(targets, sources, q, REQ, chunk=20), direct, rtol=1e-13)
     inner = FAC * (1.5 - 0.5) / REQ
     assert inner == pytest.approx(FAC / REQ)
+
+
+@pytest.mark.skipif(not GPU, reason="no CuPy or CUDA device")
+def test_point_source_potential_gpu_matches_the_cpu_sum_inside_and_outside_the_core() -> None:
+    """The CUDA kernel (float32 arithmetic) equals the float64 sum to 2e-6 relative, with pairs closer than req."""
+    rng = np.random.default_rng(4)
+    sources, targets, q = rng.random((300, 3)) * 60, rng.random((200, 3)) * 60, rng.random(300)
+    cpu = point_source_potential(targets, sources, q, REQ)
+    gpu = point_source_potential(targets, sources, q, REQ, device="gpu")
+    assert np.abs(gpu - cpu).max() < 2e-6 * np.abs(cpu).max()
+    near = point_source_potential(sources[:5] + 1.0, sources[:5], q[:5], REQ)  # separations of 1.7 um, inside req
+    inside = point_source_potential(sources[:5] + 1.0, sources[:5], q[:5], REQ, device="gpu")
+    assert np.allclose(inside, near, rtol=2e-6)
 
 
 def test_invalid_arguments_are_rejected() -> None:
