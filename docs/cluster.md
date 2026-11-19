@@ -28,6 +28,9 @@ interactively, do not retry in a loop.
    - pytest selection: `bash cluster/remote.sh sbatch cluster/run_pytest.sbatch tests/test_oxygen_field.py -m "not slow" -rs`
    - script: `bash cluster/remote.sh sbatch cluster/run_script.sbatch scripts/netflow_to_greens.py --help`
      (write outputs under `/scratch/tc2fh/LivingEyeSSH/oxygen_solvers/results/`)
+   - whole tree with the grid solver (the runner saves `OUT.npz` and `OUT.json`; compare two runs with `--compare A.npz B.npz`,
+     see the docstring of `scripts/oxygen_whole_tree.py`; this one is the 25 um run in float32 with the capillary model):
+     `bash cluster/remote.sh sbatch --time=02:00:00 --mem=64G cluster/run_script.sbatch -m scripts.oxygen_whole_tree /scratch/tc2fh/LivingEyeSSH/oxygen_solvers/results/tree25.npz --spacing 25 --float32 --capillary --box-like /scratch/tc2fh/LivingEyeSSH/oxygen_solvers/results/tree50.npz` (the 50 um run `tree50.npz` comes first; `--box-like` gives the 25 um run exactly twice the cells per axis over the same box)
 4. Monitor: `bash cluster/remote.sh squeue -u tc2fh`, `bash cluster/remote.sh sacct -j <id>`,
    `bash cluster/remote.sh tail -n 40 /scratch/tc2fh/LivingEyeSSH/oxygen_solvers/logs/<name>-<id>.out`
 5. Fetch logs and small results into `cluster_results/` (untracked): `bash cluster/fetch.sh`
