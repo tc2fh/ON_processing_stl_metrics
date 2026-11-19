@@ -5,11 +5,16 @@ Usage: python -m scripts.solver_worker JOB RESULT. JOB holds a pickled (kind, ar
   "oxygen": (network, flow result, low xyz, high xyz, spacing, inlet PO2, SoluteParams, device) -> (cut network,
     boundary PO2, greens.OxygenResult, grid cells inside vessel lumens, solve seconds): the cut and the Green's
     function solve of that box.
+  "whole_tree": a list of command line arguments [OUT.npz, options...] of scripts.oxygen_whole_tree -> OUT.npz as a
+    string: the grid solver on the whole tree, run by that module's own `main` (same option parsing and checks as
+    its command line); a run that did not converge still counts as delivered, its files are written and flagged.
 RESULT is written atomically and holds (True, outcome), or (False, (tooltip, message)) if the job raised: the message
 is the exception text on one line, the tooltip the exception type name and, if the exception carries one (greens
 attaches the solver log), the last lines of that log.
 """
 
+import contextlib
+import io
 import os
 import pickle
 import sys
@@ -57,6 +62,34 @@ def lumen_mask(network: netflow.Network, axes: tuple[np.ndarray, np.ndarray, np.
     return inside
 
 
+def whole_tree(argv: list[str]) -> str:
+    """Run scripts.oxygen_whole_tree on a command line and report its output file.
+
+    Args:
+        argv: Command line arguments without the program name; the first one is OUT.npz.
+
+    Returns:
+        The path OUT.npz (written together with OUT.json, also when the solve did not converge: exit code 1).
+
+    Raises:
+        ValueError: With the runner's one-line message when it rejects the options or the input files (exit code 2).
+    """
+    # imported here: it imports the GPU solver, which only this job kind needs
+    from scripts.oxygen_whole_tree import main as runner
+
+    errors = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(errors):
+            runner(argv)
+    except SystemExit as stop:
+        if stop.code != 1:
+            lines = [line for line in errors.getvalue().splitlines() if line.strip()]
+            # argparse prefixes the program name, and the runner quotes paths with repr (doubled backslashes)
+            message = lines[-1].split("error: ", 1)[-1].replace("\\\\", "\\") if lines else ""
+            raise ValueError(message or f"the runner exited with code {stop.code}") from None
+    return argv[0]
+
+
 def main() -> None:
     """Run the job named by the first command line argument and write the outcome to the second.
 
@@ -70,6 +103,8 @@ def main() -> None:
         if kind == "netflow":
             network, params, solver = arguments
             outcome = netflow.simulate(network, params, solver=solver)
+        elif kind == "whole_tree":
+            outcome = whole_tree(arguments)
         else:
             import greens
 

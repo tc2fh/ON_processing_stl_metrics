@@ -1,9 +1,9 @@
-"""Pieces shared by the dock panels of the napari viewer: tube geometry and the killable solver process.
+"""Pieces shared by the dock panels of the napari viewer: colorbars, tube geometry and the killable solver process.
 
-tube_mesh builds the tube surfaces of vessels. SolverRun runs one job of scripts.solver_worker in a separate
-process (never a thread: a solver may never finish and a crash must not take the viewer down), polls it from a Qt
-timer and cleans up after it; spawn and terminate tie that process (and what it starts) to the viewer process.
-Both panels that solve (blood flow and oxygen) use it.
+colorbar_of finds the colorbar overlay of a layer. tube_mesh builds the tube surfaces of vessels. SolverRun runs one
+job of scripts.solver_worker in a separate process (never a thread: a solver may never finish and a crash must not
+take the viewer down), polls it from a Qt timer and cleans up after it; spawn and terminate tie that process (and what
+it starts) to the viewer process. Both panels that solve (blood flow and oxygen) use it.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
 
+import napari
 import numpy as np
 from qtpy.QtCore import QTimer
 from qtpy.QtWidgets import QWidget
@@ -29,6 +30,18 @@ from qtpy.QtWidgets import QWidget
 WORKSPACE = Path(__file__).resolve().parents[1]
 SIDES = 8
 VERTICES_PER_TUBE = 2 * SIDES
+
+
+def colorbar_of(layer: napari.layers.Layer):
+    """Return the colorbar overlay of a layer (a Points layer has a face colorbar, the others one colorbar).
+
+    Args:
+        layer: Any napari layer that can show a colorbar (not Labels).
+
+    Returns:
+        Its colorbar overlay.
+    """
+    return layer.face_colorbar if hasattr(layer, "face_colorbar") else layer.colorbar
 
 
 def tube_mesh(

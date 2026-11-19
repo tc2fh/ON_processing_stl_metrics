@@ -47,7 +47,13 @@ from scripts.ims_io import ImsFile
 from scripts.ims_napari import ImagingPanel, add_ims_labels, enable_async_slicing
 from scripts.oxygen_napari import OxygenPanel
 from scripts.swc_to_netflow import read_swc
-from scripts.viewer_common import SIDES, VERTICES_PER_TUBE, SolverRun, tube_mesh
+from scripts.viewer_common import (
+    SIDES,
+    VERTICES_PER_TUBE,
+    SolverRun,
+    colorbar_of,
+    tube_mesh,
+)
 
 CLICK_TOLERANCE_PIXELS = 3
 
@@ -84,18 +90,6 @@ def contrast_limits(values: np.ndarray) -> tuple[float, float]:
         padding = 0.1 * abs(low) or 0.5
         return low - padding, high + padding
     return low, high
-
-
-def colorbar_of(layer: napari.layers.Layer):
-    """Return the colorbar overlay of a layer (a Points layer has a face colorbar, the others one colorbar).
-
-    Args:
-        layer: Any napari layer that can show a colorbar.
-
-    Returns:
-        Its colorbar overlay.
-    """
-    return layer.face_colorbar if hasattr(layer, "face_colorbar") else layer.colorbar
 
 
 class NetFlowPanel(QWidget):
@@ -601,7 +595,10 @@ def build_viewer(
         flow_dock = viewer.window.add_dock_widget(panel, name="NetFlow", area="right")
         viewer.layers.selection.active = panel.layers["flow"]
         # a tab behind the NetFlow panel: stacked, the two panels do not fit the window height
-        viewer.window.add_dock_widget(OxygenPanel(viewer, panel), name="Oxygen", area="right", tabify=True)
+        # the whole-tree run solves the files of the folder: only if the viewer shows that Network.dat and params
+        folder = network.resolve().parent  # absolute: the solver process starts in the repository folder
+        tree = folder if params is not None and params.resolve() == folder / "RheolParams.dat" else None
+        viewer.window.add_dock_widget(OxygenPanel(viewer, panel, tree), name="Oxygen", area="right", tabify=True)
         flow_dock.raise_()  # the NetFlow tab stays in front
 
     def label_colorbars(event: Event | None = None) -> None:
