@@ -228,7 +228,9 @@ std::uint64_t nvml_free_bytes(const unsigned char uuid[16]) {
                   uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
 #ifdef _WIN32
     HMODULE lib = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto symbol = [&](const char* function) { return lib ? reinterpret_cast<void*>(GetProcAddress(lib, function)) : nullptr; };
+    const auto symbol = [&](const char* function) {
+        return lib ? reinterpret_cast<void*>(GetProcAddress(lib, function)) : nullptr;
+    };
 #else
     void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW);
     const auto symbol = [&](const char* function) { return lib ? dlsym(lib, function) : nullptr; };

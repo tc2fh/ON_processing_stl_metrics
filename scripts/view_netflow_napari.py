@@ -359,7 +359,8 @@ class NetFlowPanel(QWidget):
             separator: Text placed between the fields.
 
         Returns:
-            Name, end nodes, diameter, length, signed flow, velocity, pressure, hematocrit, shear and viscosity with units.
+            Name, end nodes, diameter, length, signed flow, velocity, pressure, hematocrit, shear and viscosity with
+            units.
         """
         result, net = self.result, self.result.network
         return separator.join(
@@ -614,7 +615,9 @@ def build_viewer(
             None.
         """
         shown = [layer for layer in reversed(viewer.layers) if layer.visible]
-        labels = [layer.metadata["colorbar"] for layer in shown if "colorbar" in layer.metadata and colorbar_of(layer).visible]
+        labels = [
+            layer.metadata["colorbar"] for layer in shown if "colorbar" in layer.metadata and colorbar_of(layer).visible
+        ]
         if any(layer.metadata.get("not_converged") for layer in shown):
             labels.append("OXYGEN NOT CONVERGED")
         viewer.canvas.overlays.text.text = "\n".join(labels)

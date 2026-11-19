@@ -263,7 +263,8 @@ void check_read(const Expected& expected) {
     }
     if (expected.vary_ints.size() != 3 * static_cast<std::size_t>(nvaryparams) ||
         expected.vary_values.size() != static_cast<std::size_t>(nruns) * nvaryparams)
-        throw py::value_error("expected: vary_ints and vary_values do not match the number of varied parameters and runs");
+        throw py::value_error(
+            "expected: vary_ints and vary_values do not match the number of varied parameters and runs");
     for (int j = 1; j <= nvaryparams; j++)
         for (int k = 1; k <= 3; k++)
             if (ivaryparams[j][k] != expected.vary_ints[3 * (j - 1) + k - 1])
@@ -289,9 +290,11 @@ void check_read(const Expected& expected) {
 // with the numbers in the message, if the host RAM or GPU memory that is free now cannot hold the run.
 void check_sizes() {
     if (nnt < 1) throw py::value_error("no tissue point lies inside the tissue domain; check the box, the grid and lb");
-    if (nnv < 2) throw py::value_error("the network has fewer than two vessel points; use a smaller maxl or longer segments");
+    if (nnv < 2)
+        throw py::value_error("the network has fewer than two vessel points; use a smaller maxl or longer segments");
     const double n = static_cast<double>(nnv) + 1, grid = static_cast<double>(mxx) * myy * mzz;
-    double host = 16 * n * n + 200.0 * nnv + 64.0 * nnt + 8 * grid;  // setuparrays0/2: bytes per vessel, tissue, grid point
+    // setuparrays0/2: bytes per vessel, tissue, grid point
+    double host = 16 * n * n + 200.0 * nnv + 64.0 * nnt + 8 * grid;
     double device = 0;
     if (useGPU > 0) {
         const double padded = static_cast<double>(nnv) + 100;  // greens() enlarges the GPU buffers by 100 points
@@ -312,8 +315,8 @@ void check_sizes() {
         if (useGPU > 0) message += " and " + gib(device) + " of GPU memory";
         message += " but only " + gib(host_free) + (useGPU > 0 ? " and " + gib(device_free) : "") + " are free";
         if (useGPU > 0 && !system_wide)
-            message += " (the GPU figure is the CUDA runtime's, which on Windows counts only this process: memory held by "
-                       "other programs is not subtracted, so a run that passes this check can still be very slow)";
+            message += " (the GPU figure is the CUDA runtime's, which on Windows counts only this process: memory held "
+                       "by other programs is not subtracted, so a run that passes this check can still be very slow)";
         throw py::value_error(message);
     }
 }

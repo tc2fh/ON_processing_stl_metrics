@@ -2,8 +2,8 @@
 """Convert the largest tree of an SWC skeleton into NetFlow input files (no GUI dependencies).
 
 read_swc loads and validates an SWC file. The tree is cleaned (zero-length edges merged, radii median filtered
-along branches and floored at a minimum), turned into a NetFlow network (one segment per skeleton edge, diameter = sum of the end
-radii), given an inflow at the leaf with the largest x and outlets at all other leaves, and
+along branches and floored at a minimum), turned into a NetFlow network (one segment per skeleton edge, diameter =
+sum of the end radii), given an inflow at the leaf with the largest x and outlets at all other leaves, and
 written as Network.dat, RheolParams.dat and ContourParams.dat plus the converted tree as tree.swc.
 
 The inflow is the inlet velocity times the lumen area of the inlet's tip vessel. The tip diameter of a

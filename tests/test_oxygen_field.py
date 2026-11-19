@@ -92,7 +92,11 @@ def test_wall_resistance_interpolates_and_holds_ends() -> None:
 
 
 def make_vessels(
-    points: list | np.ndarray, segments: list | np.ndarray, diam: float | list, flow: float | list, hd: float | list = 0.4
+    points: list | np.ndarray,
+    segments: list | np.ndarray,
+    diam: float | list,
+    flow: float | list,
+    hd: float | list = 0.4,
 ) -> tuple[Network, FlowResult]:
     """Network and FlowResult of a directed vessel graph with prescribed flows.
 
@@ -145,7 +149,9 @@ def line_uptake(d: float, lam: float, k_wall: float, p_blood: np.ndarray, d_alph
     return p_blood / (k_wall + k0(x) / (2.0 * np.pi * d_alpha * x * k1(x)))
 
 
-def radial_mm_uptake(d: float, p_blood: float, params: SoluteParams, resistance: Resistance, radius: float = 3000.0) -> float:
+def radial_mm_uptake(
+    d: float, p_blood: float, params: SoluteParams, resistance: Resistance, radius: float = 3000.0
+) -> float:
     """Oxygen leaving a straight vessel per unit length (U / um) for Michaelis-Menten consumption.
 
     Radially symmetric steady state of  D alpha (P'' + P' / r) = M0 P / (P + Km)  for a < r < radius with zero flux
@@ -176,7 +182,9 @@ def radial_mm_uptake(d: float, p_blood: float, params: SoluteParams, resistance:
     r = np.geomspace(a, radius, 400)
     lam = np.sqrt(d_alpha * km / m0)
     decay = np.exp(-(r - a) / lam * 0.3)
-    sol = solve_bvp(rhs, bc, r, np.vstack([p_blood * decay, -p_blood * 0.3 / lam * r * decay]), tol=1e-8, max_nodes=200000)
+    sol = solve_bvp(
+        rhs, bc, r, np.vstack([p_blood * decay, -p_blood * 0.3 / lam * r * decay]), tol=1e-8, max_nodes=200000
+    )
     assert sol.success
     return float(-2.0 * np.pi * d_alpha * sol.y[1, 0])
 
@@ -270,7 +278,8 @@ def test_zero_order_krogh_thin_and_resolved(d: float) -> None:
     2% of q (measured 0.8% and 0.9% worst case at h = 10 um, random offsets)."""
     h, res = 10.0, Resistance()
     params = SoluteParams(tissparam=(SoluteParams().tissparam[0], 1.0e-4, 0.0))
-    k_wall, d_alpha, m0, a = float(wall_resistance(res, np.array([d]))[0]), params.diff * 1e8, params.tissparam[0], d / 2
+    k_wall = float(wall_resistance(res, np.array([d]))[0])
+    d_alpha, m0, a = params.diff * 1e8, params.tissparam[0], d / 2
 
     def profile(radius: float, r: float) -> float:
         p_wall = 80.0 - k_wall * m0 * np.pi * (radius**2 - a**2)
@@ -393,7 +402,9 @@ def test_wall_face_conductance_limits() -> None:
     assert np.allclose(g0[faces], expected, rtol=1e-6)
     k = np.full(len(faces), 1.0e-2)
     lam = np.sqrt(d_alpha / k[faces])
-    screened = cpl.group_length[faces] / (0.9 + lam * (k0(a / lam) - k0(r_c / lam)) / k1(a / lam) / (2 * np.pi * a * d_alpha))
+    screened = cpl.group_length[faces] / (
+        0.9 + lam * (k0(a / lam) - k0(r_c / lam)) / k1(a / lam) / (2 * np.pi * a * d_alpha)
+    )
     assert np.allclose(cpl.conductance(k)[faces], screened, rtol=1e-9)
     assert (screened >= g0[faces]).all() and (screened > 1.05 * g0[faces]).any()
 
@@ -588,7 +599,8 @@ def test_every_flowing_segment_takes_part_and_flow_direction_is_followed() -> No
 def test_result_grid_origin_and_spacing_locate_the_field() -> None:
     """The tissue field sits where the vessel is: a thin vessel along z at (30, 10) um in an off-center box
     (x from -170 to 230, y from -190 to 210, 10 um cells, 200 um from the walls on both sides of each axis), whose
-    field decays within 30 um so that it is symmetric about the vessel: the tension-weighted centroid of the field computed from
+    field decays within 30 um so that it is symmetric about the vessel: the tension-weighted centroid of the field
+    computed from
     `origin + (index + 0.5) * spacing` is within 2.5 um (a quarter cell) of the vessel in x and y; a grid origin that
     is wrong by one cell would move it by 10 um."""
     h = 10.0
@@ -660,7 +672,8 @@ def test_short_wide_segment_falls_back_to_line_source_and_box_is_used() -> None:
 @pytest.mark.parametrize("d", [8.0, 40.0])
 def test_vessel_pieces_outside_an_explicit_box_exchange_nothing(d: float) -> None:
     """A thin (8 um) and a resolved (40 um) vessel along z that runs from -300 to 300 um through a box from -100 to
-    100 um takes up the same oxygen (relative difference below 1e-2) as the same vessel cut at the box faces (the faces at 105 um fall inside blood pieces of 10 um, so a partly outside piece is tested), since
+    100 um takes up the same oxygen (relative difference below 1e-2) as the same vessel cut at the box faces (the
+    faces at 105 um fall inside blood pieces of 10 um, so a partly outside piece is tested), since
     the pieces outside exchange nothing and their blood keeps the inlet tension (clamping them onto the edge cells
     deposited their exchange in the face cells: -12% uptake and +10 mmHg near the faces on a cut_box network). The
     result says how many pieces are outside, and the cut vessel gives no such warning."""
@@ -684,7 +697,8 @@ def test_short_segments_of_a_resolved_vessel_get_their_share_of_the_wall_exchang
     aligned and oblique: every segment away from the two ends carries between 0.8 and 1.2 times the median
     segment flux (measured 0.88 to 1.11 oblique, 1.00 to 1.02 aligned; before, owning the lumen cell next to a wall
     face decided which segment got the face: 0 to 2 times the median, 17 of 97 short segments with exactly zero
-    flux on the real tree), and the total uptake equals that of the vessel as one segment to 3% (measured 1.6 to 2.6%: the joint balls of segments shorter than the radius poke out past the free ends)."""
+    flux on the real tree), and the total uptake equals that of the vessel as one segment to 3% (measured 1.6 to 2.6%:
+    the joint balls of segments shorter than the radius poke out past the free ends)."""
     u = np.array(direction) / np.linalg.norm(direction)
     n, c = 80, np.array([1.3, -2.2, 0.7])
     z = np.linspace(-200.0, 200.0, n + 1)
@@ -715,14 +729,21 @@ def test_solver_warns_about_unreliable_regimes() -> None:
     # the inlet tension of 80 mmHg (the tissue at the wall is not saturated there); max_outer 2 keeps it short
     for km, expected in ((10.0, True), (100.0, False)):
         m0 = SoluteParams().diff * 1.0e8 * km / 20.0**2
-        hyp = solve(net, fr, SoluteParams(tissparam=(m0, km, 0.0)), spacing=100.0, margin=200.0, device="cpu", max_outer=2)
+        hyp = solve(
+            net, fr, SoluteParams(tissparam=(m0, km, 0.0)), spacing=100.0, margin=200.0, device="cpu", max_outer=2
+        )
         assert any("hypoxic decay length" in w for w in hyp.warnings) == expected
 
 
 BENDS = {
     "bend90": ([[0, 0, 0], [0, 0, 100], [100, 0, 100]], [[0, 1], [1, 2]], [40.0, 40.0], [1e7, 1e7]),
     "bend140": ([[0, 0, 0], [0, 0, 100], [64.3, 0, 176.6]], [[0, 1], [1, 2]], [40.0, 40.0], [1e7, 1e7]),
-    "Y": ([[0, 0, 0], [0, 0, 100], [80, 0, 180], [-80, 0, 180]], [[0, 1], [1, 2], [1, 3]], [50.0, 36.0, 36.0], [1e7, 5e6, 5e6]),
+    "Y": (
+        [[0, 0, 0], [0, 0, 100], [80, 0, 180], [-80, 0, 180]],
+        [[0, 1], [1, 2], [1, 3]],
+        [50.0, 36.0, 36.0],
+        [1e7, 5e6, 5e6],
+    ),
 }
 
 
@@ -732,8 +753,8 @@ def test_bent_and_branched_wide_vessels_agree_with_a_grid_four_times_finer(name:
     """Bends (90 and 140 degrees) and a Y junction of resolved vessels (36 to 50 um, 3.6 to 5 cells wide at h = 10 um,
     first-order decay length 30 um): the total uptake on 10 um cells is within 5% of the uptake on 2.5 um cells (16
     to 20 cells per diameter, converged: 5 um cells are within 2% of those). Measured 1.4%, 1.8% and 3.7%. The
-    wall-area factors stay below 3, and no cell whose center lies inside a vessel (union of the cylinders and the ball at
-    the joint) is left as tissue."""
+    wall-area factors stay below 3, and no cell whose center lies inside a vessel (union of the cylinders and the
+    ball at the joint) is left as tissue."""
     pts, segs, diam, flow = BENDS[name]
     net, fr = make_vessels(pts, segs, diam, flow)
     up = {}
@@ -749,7 +770,8 @@ def test_bent_and_branched_wide_vessels_agree_with_a_grid_four_times_finer(name:
     for (a, b), d in zip(nodes, diam):
         axis, length = pts[b] - pts[a], np.linalg.norm(pts[b] - pts[a])
         v, along = centers - pts[a], (centers - pts[a]) @ axis / length
-        inside |= (np.linalg.norm(v - along[:, None] * axis / length, axis=1) <= d / 2.0) & (along >= 0) & (along <= length)
+        radial = np.linalg.norm(v - along[:, None] * axis / length, axis=1)
+        inside |= (radial <= d / 2.0) & (along >= 0) & (along <= length)
     inside |= np.linalg.norm(centers - pts[1], axis=1) <= max(diam) / 2.0  # the joint ball
     assert coarse.lumen.reshape(-1)[inside].all()
 
@@ -778,7 +800,9 @@ def test_wall_tension_and_segment_tension_outputs(d: float) -> None:
     h, lam, params = 10.0, 30.0, linear_params(10.0, 3.0)
     pts = [[1.3, -2.2, -100.0], [1.3, -2.2, 0.0], [1.3, -2.2, 100.0]]
     net, fr = make_vessels(pts, [[0, 1], [1, 2]], d, 30.0)
-    r = solve(net, fr, params, spacing=h, box=((-150, -150, -100), (150, 150, 100)), device="cpu", tol=1e-6, balance_tol=1e-5)
+    r = solve(
+        net, fr, params, spacing=h, box=((-150, -150, -100), (150, 150, 100)), device="cpu", tol=1e-6, balance_tol=1e-5
+    )
     mid = np.abs(r.piece_position[:, 2]) < 40.0
     x, d_alpha = d / 2.0 / lam, params.diff * 1e8
     q = (r.piece_flux * 1e12 / r.piece_length)[mid]

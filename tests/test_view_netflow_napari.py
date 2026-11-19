@@ -434,7 +434,9 @@ def test_run_with_a_different_flowing_set_keeps_everything_consistent(
     )
 
 
-def test_run_failure_in_the_child_is_reported_in_the_panel(viewer_and_panel: tuple[napari.Viewer, NetFlowPanel]) -> None:
+def test_run_failure_in_the_child_is_reported_in_the_panel(
+    viewer_and_panel: tuple[napari.Viewer, NetFlowPanel],
+) -> None:
     """A simulation that raises in the child shows its message in red, leaves the data and re-enables the controls."""
     viewer, panel = viewer_and_panel
     before = viewer.layers[FLOW].vertex_values.copy()
@@ -471,7 +473,8 @@ def test_cancel_kills_a_slow_run_and_keeps_the_previous_result(
     assert panel.run_button.text() == "Cancel"
     panel.run_button.click()
 
-    assert panel.summary.text() == f"Cancelled\n{summary}" and "segments flowing" in summary and panel.job.process is None
+    assert panel.summary.text() == f"Cancelled\n{summary}" and "segments flowing" in summary
+    assert panel.job.process is None
     assert process.poll() is not None
     wait_until(lambda: not folder.exists(), timeout=10.0)  # a killed process may still hold a file for a moment
     assert panel.run_button.text() == "Run" and panel.run_button.isEnabled() and panel.solver.isEnabled()
@@ -481,7 +484,9 @@ def test_cancel_kills_a_slow_run_and_keeps_the_previous_result(
     assert panel.summary.text().startswith("Cancelled\n")
 
 
-def test_a_crashed_solver_process_is_reported_with_its_exit_code(slow_panel: tuple[napari.Viewer, NetFlowPanel]) -> None:
+def test_a_crashed_solver_process_is_reported_with_its_exit_code(
+    slow_panel: tuple[napari.Viewer, NetFlowPanel],
+) -> None:
     """A solver process that dies without answering shows a failure with its exit code."""
     _, panel = slow_panel
     panel.run()
@@ -727,7 +732,8 @@ def crossing_panel(
 def thin_front_panel(
     make_panel: Callable[..., tuple[napari.Viewer, NetFlowPanel]],
 ) -> tuple[napari.Viewer, NetFlowPanel]:
-    """Build a viewer of a thin tube A (4 um, along x from -100 to 200 at z = 0) in front of a fat B (60 um, z = 100)."""
+    """Build a viewer of a thin tube A (4 um, along x from -100 to 200 at z = 0) in front of a fat B (60 um,
+    z = 100)."""
     network = hand_network(
         [[-100.0, 0.0, 0.0], [200.0, 0.0, 0.0], [0.0, 0.0, 100.0], [100.0, 0.0, 100.0]],
         [[1, 2], [3, 4]],
@@ -820,7 +826,9 @@ def pick_agreement(panel: NetFlowPanel, lines: int, seed: int) -> tuple[int, int
         if np.linalg.norm(across) < 0.3:
             continue
         across /= np.linalg.norm(across)
-        point = panel.start[tube] + rng.uniform(0.2, 0.8) * axis + 0.6 * rng.uniform(-1, 1) * panel.radius[tube] * across
+        point = (
+            panel.start[tube] + rng.uniform(0.2, 0.8) * axis + 0.6 * rng.uniform(-1, 1) * panel.radius[tube] * across
+        )
         origin = point - direction * rng.uniform(-300, 300)
         truth = first_tube_hit(panel, origin, direction)
         if truth is None:
@@ -861,7 +869,9 @@ def test_pick_3d_returns_the_tube_nearest_to_the_camera(crossing_panel: tuple[na
     assert panel.pick(ray(crossing, [-1, 0, 0])) == 1  # camera on the +z side: B at z = 100 is in front
 
 
-def test_pick_direct_hit_behind_beats_a_near_miss_in_front(thin_front_panel: tuple[napari.Viewer, NetFlowPanel]) -> None:
+def test_pick_direct_hit_behind_beats_a_near_miss_in_front(
+    thin_front_panel: tuple[napari.Viewer, NetFlowPanel],
+) -> None:
     """A line that just misses thin tube A (inside the pixel tolerance) but pierces fat tube B behind it picks B."""
     viewer, panel = thin_front_panel
     viewer.scene.camera.zoom = 0.5  # the tolerance of 2 px is 4 um, so A is "hit" up to 6 um from its axis

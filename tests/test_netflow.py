@@ -14,10 +14,9 @@ import threading
 import time
 from pathlib import Path
 
+import netflow
 import numpy as np
 import pytest
-
-import netflow
 from netflow import _netflow as nf
 from netflow.simulate import _collect
 
@@ -34,7 +33,8 @@ PARITY_FILES = [
     "SegPress.ps",
 ]
 NETWORK_ARRAYS = (
-    "segname segtyp segnodname diam nodname cnode bcnodname bctyp bcprfl bchd nodsegm q hd".split()
+    ["segname", "segtyp", "segnodname", "diam", "nodname", "cnode", "bcnodname", "bctyp", "bcprfl", "bchd"]
+    + ["nodsegm", "q", "hd"]
 )
 CONSTANT_PARAMS = netflow.RheolParams(varyviscosity=False, phaseseparation=False, constvisc=3.0)
 
@@ -316,7 +316,8 @@ def parity(tmp_path_factory: pytest.TempPathFactory) -> dict:
     root = tmp_path_factory.mktemp("parity")
     exe = root / "netflow_ref.exe"
     sources = sorted(str(p) for p in UPSTREAM.glob("*.cpp"))
-    link = ["-static"] if sys.platform == "win32" else ["-lstdc++fs"]  # upstream uses <experimental/filesystem> on Linux
+    # upstream uses <experimental/filesystem> on Linux
+    link = ["-static"] if sys.platform == "win32" else ["-lstdc++fs"]
     subprocess.run([compiler, "-O2", "-w", "-o", str(exe), *sources, *link], check=True, timeout=600)
     ref = _copy_inputs(root / "ref")
     subprocess.run([str(exe)], cwd=ref, check=True, timeout=600, capture_output=True)
@@ -608,7 +609,12 @@ def test_file_round_trips_and_upstream_input_reads_them(tmp_path: Path) -> None:
     scalars = nf.get_scalars()
     counts = (scalars["nseg"], scalars["nnod"], scalars["nnodbc"])
     assert counts == (len(network.segname), len(network.nodname), len(network.bcnodname))
-    assert (scalars["nitmax"], scalars["nitmax1"], scalars["varyviscosity"], scalars["phaseseparation"]) == (123, 7, 0, 1)
+    assert (scalars["nitmax"], scalars["nitmax1"], scalars["varyviscosity"], scalars["phaseseparation"]) == (
+        123,
+        7,
+        0,
+        1,
+    )
     assert np.allclose(nf.get_array("bifpar"), [1.0, 2.0, 3.0])
     assert np.allclose(nf.get_array("diam"), network.diam, rtol=1e-6)
     assert np.array_equal(nf.get_array("segnodname"), network.segnodname)
@@ -853,7 +859,7 @@ def test_calls_from_another_thread_raise_while_flow_runs() -> None:
         """Run flow() in a worker thread."""
         try:
             nf.flow()
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - handed to the test's thread, which checks it
             errors.append(err)
 
     thread = threading.Thread(target=work)
@@ -1054,7 +1060,8 @@ def test_repeated_simulations_remove_the_same_marginal_segments() -> None:
     for other in results[1:]:
         assert np.array_equal(other.flowing, results[0].flowing)
         assert np.array_equal(other.network.q, results[0].network.q)
-        assert re.search(r"Flowtest: \d+ iterations", other.log).group() == re.search(r"Flowtest: \d+ iterations", results[0].log).group()
+        pattern = r"Flowtest: \d+ iterations"
+        assert re.search(pattern, other.log).group() == re.search(pattern, results[0].log).group()
 
 
 # --- sizes, integer arguments, exclusive runs and failed loads ---------------------------------------
@@ -1108,7 +1115,9 @@ def test_sizes_that_overflow_upstream_matrices_are_rejected(nodsegm: int) -> Non
     assert nf.stage()["network"] is False
 
 
-@pytest.mark.parametrize(("nodsegm", "message"), [("0", "at least 1"), ("-1", "at least 1"), ("1073741824", "too large")])
+@pytest.mark.parametrize(
+    ("nodsegm", "message"), [("0", "at least 1"), ("-1", "at least 1"), ("1073741824", "too large")]
+)
 def test_input_rejects_a_bad_nodsegm_before_anything_is_allocated(tmp_path: Path, nodsegm: str, message: str) -> None:
     """A nodsegm of 0 reached setuparrays1 and a huge one overflowed its matrices; input() now refuses both."""
     root = _copy_inputs(tmp_path / "nodsegm")
@@ -1191,7 +1200,7 @@ def test_a_second_run_is_refused_while_one_is_running(tmp_path: Path, monkeypatc
         """Run a simulation that blocks inside NetFlow while it echoes its output."""
         try:
             netflow.simulate(_y_network(), echo=True)
-        except BaseException as err:
+        except BaseException as err:  # noqa: BLE001 - handed to the test's thread, which checks it
             errors.append(err)
 
     thread = threading.Thread(target=work)
@@ -1211,7 +1220,8 @@ def test_a_second_run_is_refused_while_one_is_running(tmp_path: Path, monkeypatc
 
 
 def test_failing_to_restore_the_echo_setting_does_not_mask_the_real_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When the run itself failed, its error is raised even if restoring echo fails too; otherwise the restore error is."""
+    """When the run itself failed, its error is raised even if restoring echo fails too; otherwise the restore error
+    is."""
     real, calls = nf.set_echo, []
 
     def flaky(echo: bool) -> None:
@@ -1231,7 +1241,9 @@ def test_failing_to_restore_the_echo_setting_does_not_mask_the_real_error(monkey
         netflow.simulate(_y_network())
 
 
-def test_netflow_called_from_its_own_echo_output_is_refused_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_netflow_called_from_its_own_echo_output_is_refused_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A stdout that calls NetFlow while NetFlow echoes into it gets a clear error instead of a double lock."""
     nf.set_workdir(str(_copy_inputs(tmp_path / "echo")))
     seen: list[str] = []

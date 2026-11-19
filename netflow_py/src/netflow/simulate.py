@@ -103,7 +103,7 @@ def _session(echo: bool, workdir: str | None = None) -> Iterator[None]:
         pending = None
         try:
             yield
-        except BaseException as err:
+        except BaseException as err:  # noqa: BLE001 - kept and raised again after the settings are restored
             pending = err
         for restore, value in zip((nf.set_echo, nf.set_workdir), previous):
             try:

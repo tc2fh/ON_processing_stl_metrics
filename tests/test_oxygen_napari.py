@@ -141,7 +141,8 @@ def test_the_box_is_the_2d_view_with_the_imaging_roi_rule(make_viewer) -> None:
     assert panel.update_region() == ""
     assert np.allclose(panel.box[0], BOX_LOW) and np.allclose(panel.box[1], BOX_HIGH)
     assert panel.region.text().startswith(
-        "200 x 150 x 200 um (x, y, z), grid 10 x 8 x 10 = 800 points (the tissue points inside the vessel hull are fewer)\n"
+        "200 x 150 x 200 um (x, y, z), grid 10 x 8 x 10 = 800 points "
+        "(the tissue points inside the vessel hull are fewer)\n"
         "rough upper estimate of the solve time: about "
     )
     viewer.scene.camera.zoom = 2.0  # the label follows the view without a click
@@ -154,7 +155,8 @@ def test_the_box_is_refused_in_3d_when_too_small_and_when_the_grid_is_too_large(
     """A clear red message names the reason, and Run starts nothing."""
     viewer, _, panel = make_viewer()
     viewer.dims.ndisplay = 3
-    assert panel.box is None and panel.region.text() == "Switch to the 2D view (z, y, x order) and zoom to the region first."
+    assert panel.box is None
+    assert panel.region.text() == "Switch to the 2D view (z, y, x order) and zoom to the region first."
     panel.run_button.click()
     assert panel.job.process is None and panel.status.text() == panel.region.text()
     assert "e74c3c" in panel.status.styleSheet()
@@ -203,7 +205,9 @@ def test_the_worker_serves_both_job_kinds(tmp_path: Path) -> None:
     for kind, arguments in jobs.items():
         job, result = tmp_path / f"{kind}.pkl", tmp_path / f"{kind}.out"
         job.write_bytes(pickle.dumps((kind, arguments)))
-        done = subprocess.run([sys.executable, "-m", "scripts.solver_worker", str(job), str(result)], cwd=ROOT, check=True)
+        done = subprocess.run(
+            [sys.executable, "-m", "scripts.solver_worker", str(job), str(result)], cwd=ROOT, check=True
+        )
         assert done.returncode == 0 and not (tmp_path / f"{kind}.out.part").exists()
         succeeded, outcomes[kind] = pickle.loads(result.read_bytes())
         assert succeeded
@@ -219,7 +223,8 @@ def test_the_worker_reports_errors_as_type_and_message(tmp_path: Path) -> None:
     flow = netflow.simulate(network, netflow.RheolParams(), solver="direct")
     job, result = tmp_path / "job.pkl", tmp_path / "result.pkl"
     far = np.array([1e4, 1e4, 1e4])
-    job.write_bytes(pickle.dumps(("oxygen", (network, flow, far, far + 100, SPACING, 80.0, greens.SoluteParams(), "cpu"))))
+    request = (network, flow, far, far + 100, SPACING, 80.0, greens.SoluteParams(), "cpu")
+    job.write_bytes(pickle.dumps(("oxygen", request)))
     subprocess.run([sys.executable, "-m", "scripts.solver_worker", str(job), str(result)], cwd=ROOT, check=True)
     succeeded, (kind, message) = pickle.loads(result.read_bytes())
     assert not succeeded and kind == "ValueError" and message == "no flowing segment lies inside the box"
@@ -260,7 +265,8 @@ def test_run_adds_three_layers_with_correct_placement_and_limits(solved) -> None
 
 
 def test_every_grid_point_is_registered_to_its_solver_coordinates(solved) -> None:
-    """The world position of each valid pixel equals the solver's own coordinates (axt, ayt, azt) plus the box minimum."""
+    """The world position of each valid pixel equals the solver's own coordinates (axt, ayt, azt) plus the box
+    minimum."""
     viewer, _, panel = solved
     tissue, result = viewer.layers[TISSUE], panel.result
     valid = np.argwhere(np.isfinite(tissue.data))
@@ -268,7 +274,8 @@ def test_every_grid_point_is_registered_to_its_solver_coordinates(solved) -> Non
     world = np.array([tissue.data_to_world(index) for index in valid])
     expected = np.column_stack([result.azt[valid[:, 0]], result.ayt[valid[:, 1]], result.axt[valid[:, 2]]]) + BOX_LOW
     assert np.allclose(world, expected, atol=1e-4)
-    assert np.allclose(tissue.data[tuple(valid.T)], result.po2.transpose(2, 1, 0)[tuple(valid.T)])  # (x, y, z) to (z, y, x)
+    # (x, y, z) to (z, y, x)
+    assert np.allclose(tissue.data[tuple(valid.T)], result.po2.transpose(2, 1, 0)[tuple(valid.T)])
 
 
 def test_the_mask_matches_the_displayed_vessel_geometry(solved) -> None:
@@ -303,11 +310,15 @@ def test_vessel_colors_follow_the_blood_po2_along_each_vessel(solved) -> None:
     assert np.allclose(np.unique(np.round(radius, 3)), [10.0, 15.0])
     middle = (vertices[:, :SIDES].mean(axis=1) + vertices[:, SIDES:].mean(axis=1)) / 2
     points = result.ax[:, ::-1] + BOX_LOW  # the solver's vessel points are the piece centers (zyx)
-    assert np.allclose(np.sort(np.linalg.norm(middle - BOX_LOW, axis=1)), np.sort(np.linalg.norm(points - BOX_LOW, axis=1)))
-    assert vertices[..., 2].min() == pytest.approx(20.0) and vertices[..., 2].max() == pytest.approx(220.0)  # clipped at the faces
+    assert np.allclose(
+        np.sort(np.linalg.norm(middle - BOX_LOW, axis=1)), np.sort(np.linalg.norm(points - BOX_LOW, axis=1))
+    )
+    # clipped at the faces
+    assert vertices[..., 2].min() == pytest.approx(20.0) and vertices[..., 2].max() == pytest.approx(220.0)
     outline = viewer.layers[BOX].data[0]
     assert len(outline) == 12 * VERTICES_PER_TUBE
-    assert np.allclose(outline.min(axis=0), BOX_LOW - 0.6, atol=1e-6) and np.allclose(outline.max(axis=0), BOX_HIGH + 0.6, atol=1e-6)
+    assert np.allclose(outline.min(axis=0), BOX_LOW - 0.6, atol=1e-6)
+    assert np.allclose(outline.max(axis=0), BOX_HIGH + 0.6, atol=1e-6)
 
 
 def test_summary_reports_a_converged_run(solved) -> None:
@@ -424,7 +435,8 @@ def test_oxygen_and_netflow_runs_exclude_each_other_and_a_new_flow_marks_oxygen_
     run_and_wait(panel)
     assert "OUTDATED" not in panel.summary.text()
     flow.run()
-    assert not panel.run_button.isEnabled() and panel.note.text() == "The NetFlow solver is running: wait for it or cancel it."
+    assert not panel.run_button.isEnabled()
+    assert panel.note.text() == "The NetFlow solver is running: wait for it or cancel it."
     assert panel.run_button.toolTip() == panel.note.text()
     panel.run_button.click()  # a disabled button does nothing
     assert panel.job.process is None
@@ -491,7 +503,8 @@ def test_nan_cells_are_transparent_in_2d_and_3d_renderings(make_viewer) -> None:
     assert 0.15 < red_3d.sum() / (red_3d.sum() + colored_3d.sum()) < 0.45 and abs(columns - 0.3125) < 1e-9
     viewer.layers[TISSUE].visible = False
     red_alone, colored_alone = render(viewer)
-    assert colored_alone.sum() == 0 and abs(red_alone.sum() - (red_3d.sum() + colored_3d.sum())) < 0.06 * red_alone.sum()
+    assert colored_alone.sum() == 0
+    assert abs(red_alone.sum() - (red_3d.sum() + colored_3d.sum())) < 0.06 * red_alone.sum()
 
 
 @pytest.mark.skipif(not REAL_TREE.exists(), reason="the real netflow_largest_tree files are not present")
@@ -651,7 +664,8 @@ def test_a_non_converged_result_stays_marked_on_screen(make_viewer) -> None:
     assert PO2_BAR in lines and lines[-1] == "OXYGEN NOT CONVERGED"
     negative = int((result.po2[np.isfinite(result.po2) & ~lumen_cells(panel)] < 0).sum())
     assert negative > 0 and np.nanmin(panel.layers[0].data) >= 0  # negative PO2 is not drawn as if it were 0
-    assert f"{negative} of the" in panel.summary.text() and "negative PO2, which is not physical" in panel.summary.text()
+    assert f"{negative} of the" in panel.summary.text()
+    assert "negative PO2, which is not physical" in panel.summary.text()
     style = panel.summary.styleSheet()
     assert "e67e22" in style and "bold" in style
     panel.run()
@@ -721,10 +735,13 @@ def test_the_estimate_follows_the_device_combo(make_viewer, monkeypatch) -> None
     """Every device in the combo gets its own estimate (a planted bug computed it for the gpu only)."""
     _, _, panel = make_viewer()
     devices = []
-    monkeypatch.setattr(oxygen_napari, "estimate_seconds", lambda start, end, points, device: devices.append(device) or 1.0)
+    monkeypatch.setattr(
+        oxygen_napari, "estimate_seconds", lambda start, end, points, device: devices.append(device) or 1.0
+    )
     for index in range(panel.device.count()):
         panel.device.setCurrentIndex(index)
-        assert devices[-1] == panel.device.currentText() and f"on the {panel.device.currentText()}" in panel.region.text()
+        assert devices[-1] == panel.device.currentText()
+        assert f"on the {panel.device.currentText()}" in panel.region.text()
     assert "cpu" in devices
     assert estimate_seconds(np.zeros((1, 3)), np.array([[100.0, 0, 0]]), 1000, "gpu") != estimate_seconds(
         np.zeros((1, 3)), np.array([[100.0, 0, 0]]), 1000, "cpu"
@@ -758,7 +775,8 @@ def test_many_solver_warnings_are_capped_in_the_tooltip(make_viewer, monkeypatch
     warnings = [f"*** Warning: {i} " + "x" * 400 for i in range(25)]
     panel.show_result((cut, boundary, dataclasses.replace(result, warnings=warnings), inside, seconds))
     lines = panel.summary.toolTip().splitlines()
-    assert len(lines) == 11 and all(len(line) <= 160 for line in lines[:10]) and lines[10] == "... and 15 more not shown"
+    assert len(lines) == 11 and all(len(line) <= 160 for line in lines[:10])
+    assert lines[10] == "... and 15 more not shown"
     assert lines[0].startswith("*** Warning: 0 ") and lines[0].endswith("...")
     assert "25 solver warning(s)" in panel.summary.text()
 
@@ -837,7 +855,8 @@ def test_a_rerun_puts_the_layers_where_the_old_ones_were(make_viewer) -> None:
     """The order among the user's layers is kept (a planted bug appended the oxygen layers at the end)."""
     viewer, _, panel = make_viewer()
     run_and_wait(panel)
-    viewer.layers.insert(viewer.layers.index(viewer.layers[VESSEL]), napari.layers.Points(np.zeros((1, 3)), name="mine"))
+    mine = napari.layers.Points(np.zeros((1, 3)), name="mine")
+    viewer.layers.insert(viewer.layers.index(viewer.layers[VESSEL]), mine)
     order = [layer.name for layer in viewer.layers]
     run_and_wait(panel)
     assert panel.status.text() == "" and [layer.name for layer in viewer.layers] == order
@@ -881,16 +900,32 @@ def test_spawn_leaks_neither_the_job_handle_nor_a_suspended_process_when_it_fail
     """A job that cannot be configured or joined is closed again, and the suspended child is killed and waited for."""
     closed, started = [], []
     real_close, real_popen = viewer_common._kernel32.CloseHandle, subprocess.Popen
-    monkeypatch.setattr(viewer_common._kernel32, "CloseHandle", lambda handle: closed.append(handle) or real_close(handle))
+    monkeypatch.setattr(
+        viewer_common._kernel32, "CloseHandle", lambda handle: closed.append(handle) or real_close(handle)
+    )
     monkeypatch.setattr(viewer_common._kernel32, failing, lambda *_: 0)
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: started.append(real_popen(*a, **k)) or started[-1])
     created = []
     real_create = viewer_common._kernel32.CreateJobObjectW
-    monkeypatch.setattr(viewer_common._kernel32, "CreateJobObjectW", lambda *a: created.append(real_create(*a)) or created[-1])
+    monkeypatch.setattr(
+        viewer_common._kernel32, "CreateJobObjectW", lambda *a: created.append(real_create(*a)) or created[-1]
+    )
     with pytest.raises(OSError):
         viewer_common.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
     assert created[0] in closed  # the job handle
     assert all(process.poll() is not None for process in started)  # killed and reaped, not left suspended
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+def test_spawn_kills_the_child_and_raises_when_it_cannot_be_resumed(monkeypatch) -> None:
+    """A failed NtResumeProcess (negative NTSTATUS) raises OSError and leaves no suspended child behind."""
+    started = []
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(viewer_common._ntdll, "NtResumeProcess", lambda handle: -1073741823)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: started.append(real_popen(*a, **k)) or started[-1])
+    with pytest.raises(OSError, match="NtResumeProcess failed with NTSTATUS 0xC0000001"):
+        viewer_common.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
+    assert len(started) == 1 and started[0].poll() is not None  # killed and reaped, not left suspended
 
 
 def test_an_unreadable_result_file_ends_the_run_with_an_error(make_viewer, monkeypatch) -> None:
@@ -921,7 +956,8 @@ def test_the_summary_describes_only_a_shown_tissue_layer(make_viewer) -> None:
 
 
 def test_the_exit_cleanup_does_not_keep_a_destroyed_panel_alive(make_viewer) -> None:
-    """The exit cleanup holds the runners weakly (an atexit hook per runner kept every panel until the interpreter exit)."""
+    """The exit cleanup holds the runners weakly (an atexit hook per runner kept every panel until the interpreter
+    exit)."""
     make_viewer()  # makes sure the Qt application exists
     owner = QWidget()
     run = viewer_common.SolverRun(owner, lambda seconds: None, lambda *_: None)
@@ -985,9 +1021,11 @@ def test_a_non_converged_map_always_shows_a_short_warning_line_in_the_corner(mak
 
 
 def test_empty_labels_take_no_space_and_text_never_resizes_the_dock(make_viewer) -> None:
-    """Note and status are hidden while empty, the panel's size hints do not depend on its text, and no line is clipped."""
+    """Note and status are hidden while empty, the panel's size hints do not depend on its text, and no line is
+    clipped."""
     _, _, panel = make_viewer()
-    assert panel.note.isHidden() and panel.status.isHidden() and panel.summary.isHidden() and not panel.region.isHidden()
+    assert panel.note.isHidden() and panel.status.isHidden() and panel.summary.isHidden()
+    assert not panel.region.isHidden()
     hints = (panel.minimumSizeHint(),)
     run_and_wait(panel)
     assert not panel.summary.isHidden() and panel.status.isHidden() and panel.note.isHidden()

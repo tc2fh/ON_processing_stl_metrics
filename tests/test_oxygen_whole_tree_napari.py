@@ -295,6 +295,7 @@ def make_panel(tmp_path: Path) -> Iterator[Callable[..., tuple[napari.Viewer, Ox
         viewers.append(viewer)
         panel = viewer.window.dock_widgets["Oxygen"]
         panel.tree_spacing.setValue(SPACING)
+        panel.tree_device.setCurrentText("cpu")  # the default is the GPU where usable: runs must not depend on it
         return viewer, panel
 
     yield make
@@ -316,6 +317,7 @@ def ran(tmp_path_factory: pytest.TempPathFactory) -> Path:
     viewer, _ = build_viewer([], [], folder / "Network.dat", folder / "RheolParams.dat", "direct", show=False)
     panel = viewer.window.dock_widgets["Oxygen"]
     panel.tree_spacing.setValue(SPACING)
+    panel.tree_device.setCurrentText("cpu")  # the default is the GPU where usable
     panel.tree_run_button.click()
     wait_until(lambda: panel.tree_job.process is None, timeout=180.0)
     assert (folder / TREE_FOLDER / PANEL_FILE).is_file(), panel.tree_status.text()
@@ -896,6 +898,9 @@ def test_the_device_choice_offers_the_gpu_only_when_the_grid_solver_can_use_it(m
         _, panel = make_panel()
         items = [panel.tree_device.itemText(i) for i in range(panel.tree_device.count())]
         assert items == (["gpu", "cpu"] if gpu else ["cpu"])
+        fresh = oxygen_napari.OxygenPanel(panel.viewer, panel.flow)  # make_panel selects the CPU for its runs
+        assert fresh.tree_device.currentText() == items[0]  # the GPU is the default where there is one
+        fresh.deleteLater()
         assert ("No GPU for the grid solver" in panel.tree_note.text()) is not gpu
         if not gpu:
             assert oxygen_napari.CPU_TIME in panel.tree_note.text() and "about" in oxygen_napari.CPU_TIME

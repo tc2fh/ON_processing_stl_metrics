@@ -149,7 +149,15 @@ class SoluteParams:
         try:
 
             def row(i: int, n: int) -> list[str]:
-                """Return the first n tokens of line i of this file."""
+                """Return the first n tokens of line i of this file.
+
+                Args:
+                    i: Index of the line.
+                    n: Number of tokens wanted.
+
+                Returns:
+                    The tokens.
+                """
                 return tokens(lines, i, n)
 
             tokens(lines, 0, 0, fgets=True)
@@ -401,7 +409,15 @@ def read_network(path: str | Path) -> tuple[Network, np.ndarray]:
     try:
 
         def row(i: int, n: int) -> list[str]:
-            """Return the first n tokens of line i of this file."""
+            """Return the first n tokens of line i of this file.
+
+            Args:
+                i: Index of the line.
+                n: Number of tokens wanted.
+
+            Returns:
+                The tokens.
+            """
             return tokens(lines, i, n)
 
         tokens(lines, 0, 0, fgets=True)

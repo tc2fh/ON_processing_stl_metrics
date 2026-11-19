@@ -47,7 +47,14 @@ _FLOAT = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?")
 _TOKEN = re.compile(r"[^ \t\n\v\f\r]+")
 _BAD_TEXT = re.compile(r"[\x00\x1a\r\n]")
 # The parameter names of VaryParams.dat in the order upstream tests them: name, kind, offset of the index digit.
-_VARIED = (("q0fac", 1, 0), ("solutefac", 2, 10), ("diff", 3, 5), ("intravascfac", 4, 13), ("tissparam", 5, 10), ("p50", 6, 0))
+_VARIED = (
+    ("q0fac", 1, 0),
+    ("solutefac", 2, 10),
+    ("diff", 3, 5),
+    ("intravascfac", 4, 13),
+    ("tissparam", 5, 10),
+    ("p50", 6, 0),
+)
 
 
 def to_int(token: str) -> int:
@@ -238,7 +245,9 @@ def integers(values: object, name: str) -> np.ndarray:
         array = np.asarray(values)
     except (TypeError, ValueError) as err:
         raise ValueError(f"{name} must hold whole numbers") from err
-    if array.dtype.kind not in "iuf" or (array.dtype.kind == "f" and not (np.isfinite(array) & (array == np.floor(array))).all()):
+    if array.dtype.kind not in "iuf" or (
+        array.dtype.kind == "f" and not (np.isfinite(array) & (array == np.floor(array))).all()
+    ):
         raise ValueError(f"{name} must hold whole numbers")
     if array.size and np.abs(array.astype(np.float64)).max() > _INT_MAX:
         raise ValueError(f"{name} must hold values that fit 32 bits")

@@ -164,7 +164,8 @@ def reference_exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         compiler = shutil.which("g++")
         if compiler is None:
             pytest.skip("g++ is not on PATH")
-        link = ["-static"] if sys.platform == "win32" else ["-lstdc++fs"]  # upstream's Linux branch: <experimental/filesystem>
+        # upstream's Linux branch: <experimental/filesystem>
+        link = ["-static"] if sys.platform == "win32" else ["-lstdc++fs"]
         command = [compiler, "-O2", "-w", "-std=c++17", "-o", str(exe), f"-I{UPSTREAM}", *sources, *link]
         subprocess.run(command, check=True, timeout=900)
     else:
@@ -466,7 +467,8 @@ def test_repeated_calls_are_identical_and_leave_no_state() -> None:
 
 
 def test_upstream_exit_becomes_an_exception_and_state_is_reset(tmp_path: Path) -> None:
-    """An abort inside upstream (here a bad range in a Numerical Recipes allocator, from a corrupt segment count) raises RuntimeError."""
+    """An abort inside upstream (here a bad range in a Numerical Recipes allocator, from a corrupt segment count)
+    raises RuntimeError."""
     net, po2 = _network()
     case = _write_case(tmp_path, net, po2)
     text = (case / "Network.dat").read_text()
@@ -798,7 +800,9 @@ def _odd_network(grid: tuple[int, int, int] = (9, 7, 5)) -> tuple[netflow.Networ
     return net, np.array([33.0, 87.5])
 
 
-def _domain_mask(net: netflow.Network, flowing: np.ndarray, start: np.ndarray, end: np.ndarray, axes: tuple) -> np.ndarray:
+def _domain_mask(
+    net: netflow.Network, flowing: np.ndarray, start: np.ndarray, end: np.ndarray, axes: tuple
+) -> np.ndarray:
     """Recompute the tissue domain like upstream's outboun (method 1) in float32: a grid point is outside if it lies
     beyond the slab of some direction a, b, c (a in 0..6, b and c in -6..6) that contains every flowing vessel
     enlarged by its radius and lb.
@@ -863,12 +867,18 @@ def test_every_result_field_matches_an_independent_computation(tmp_path: Path) -
     # vessel points: segment by segment in file order, int(length / maxl) + 1 sub-segment midpoints from start to end
     count = (length / f32(net.maxl)).astype(int) + 1
     assert np.array_equal(r.mainseg, np.concatenate([[i] * count[i] for i in range(nseg) if flowing[i]]))
-    midpoints = [start[i] + (end[i] - start[i]) * ((np.arange(count[i]) + 0.5) / count[i])[:, None] for i in range(nseg) if flowing[i]]
+    midpoints = [
+        start[i] + (end[i] - start[i]) * ((np.arange(count[i]) + 0.5) / count[i])[:, None]
+        for i in range(nseg)
+        if flowing[i]
+    ]
     assert np.allclose(r.ax, np.concatenate(midpoints), atol=1e-3)
     for name, values in (("pvseg", r.pv), ("pevseg", r.pev)):
         per_point = [values[r.mainseg == i].mean() for i in np.flatnonzero(flowing)]
         assert np.allclose(per_point, getattr(r, name)[flowing], rtol=1e-5), name
-    assert np.allclose([r.qv[r.mainseg == i].sum() for i in np.flatnonzero(flowing)], r.qvseg[flowing], rtol=1e-4, atol=1e-3)
+    assert np.allclose(
+        [r.qv[r.mainseg == i].sum() for i in np.flatnonzero(flowing)], r.qvseg[flowing], rtol=1e-4, atol=1e-3
+    )
     assert not np.array_equal(r.pev, r.pv)
     hill = params.cs * net.hd[r.mainseg] * (1 - 1 / (1 + (r.pv / params.p50) ** params.fn)) + params.alphab * r.pv
     normal = r.lowflow[r.mainseg] == 0
@@ -971,7 +981,15 @@ def _hand_written(case: Path) -> None:
 
 @pytest.mark.parametrize(
     "variant",
-    ["vary", "vary_other_post", "two_dimensional", "gauss_jordan", "lu_and_g0method2", "hand_written", "odd_hand_written"],
+    [
+        "vary",
+        "vary_other_post",
+        "two_dimensional",
+        "gauss_jordan",
+        "lu_and_g0method2",
+        "hand_written",
+        "odd_hand_written",
+    ],
 )
 def test_run_main_matches_the_original_on_more_cases(reference_exe: Path, tmp_path: Path, variant: str) -> None:
     """Every output file is byte-identical to the original program's: several runs (VaryParams.dat), PostGreens,
@@ -1013,7 +1031,9 @@ def test_run_main_matches_the_original_on_more_cases(reference_exe: Path, tmp_pa
         ours, theirs = ((c / "Current" / name).read_bytes() for c in (cases["py"], ref))
         if name == "summary.out" and "PostGreensParams.dat" in extra:
             # the original leaves the postgreens outputs (the last 2 columns) uninitialized when its body is empty
-            ours, theirs = ([" ".join(line.split()[:-2]) for line in text.splitlines()] for text in (ours.decode(), theirs.decode()))
+            ours, theirs = (
+                [" ".join(line.split()[:-2]) for line in text.splitlines()] for text in (ours.decode(), theirs.decode())
+            )
         assert ours == theirs, name
 
 
@@ -1381,7 +1401,8 @@ def test_repeated_gpu_runs_release_device_memory() -> None:
         greens.simulate(net, po2, device="gpu")
         with pytest.raises(ValueError):
             greens.simulate(dataclasses.replace(net, cnode=net.cnode + 5000.0), po2, device="gpu")
-    # a leaked run would add about 530 MiB (4 runs: 2 GiB); other programs on a shared GPU add a few hundred MiB of noise
+    # a leaked run would add about 530 MiB (4 runs: 2 GiB); other programs on a shared GPU add a few hundred MiB of
+    # noise
     assert used_mib() - before < 1000
 
 
@@ -1424,10 +1445,14 @@ def gpu_reference_exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         f'cl /nologo /O2 /Ob2 /DNDEBUG /EHsc /MD /std:c++17 /W0 /I"{UPSTREAM}" /I"{compat}" /I"{cuda}\\include" '
         f'/FI"{root / "pre.h"}" /c {quoted(gpu_cpp)} || exit /b 1'
     )
-    lines.append(f'cl /nologo /O2 /Ob2 /DNDEBUG /EHsc /MD /std:c++17 /W0 /I"{UPSTREAM}" /c {quoted(other)} || exit /b 1')
+    lines.append(
+        f'cl /nologo /O2 /Ob2 /DNDEBUG /EHsc /MD /std:c++17 /W0 /I"{UPSTREAM}" /c {quoted(other)} || exit /b 1'
+    )
     lines.append(f'link /nologo /OUT:ref_gpu.exe *.obj /LIBPATH:"{cuda}\\lib\\x64" cublas.lib cudart.lib')
     (root / "build.bat").write_text("\r\n".join(lines) + "\r\n")
-    done = subprocess.run(["cmd", "/c", str(root / "build.bat")], check=False, capture_output=True, text=True, timeout=1500)
+    done = subprocess.run(
+        ["cmd", "/c", str(root / "build.bat")], check=False, capture_output=True, text=True, timeout=1500
+    )
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-1000:]
     return root / "ref_gpu.exe"
 
@@ -1466,8 +1491,26 @@ def test_run_main_on_the_gpu_matches_the_original_program_byte_for_byte(
 def test_gpu_allocation_failure_is_a_clean_error_and_the_next_run_works() -> None:
     """A real CUDA out-of-memory error (another allocation leaves the free memory a few MiB above the run's estimate,
     so the up-front check passes and a later allocation fails) raises RuntimeError with the reason, and the next run
-    on the same device works. Needs CuPy; written for the 24 GB MIG slice of the cluster, where it also runs."""
+    on the same device works. Needs CuPy; written for the 24 GB MIG slice of the cluster, where it also runs; skipped
+    where the driver lets allocations exceed the free memory."""
     cupy = pytest.importorskip("cupy")
+    free, _ = cupy.cuda.runtime.memGetInfo()
+    hold = extra = None
+    try:  # only an out-of-memory error counts as an enforced limit; any other CUDA error fails the test
+        hold = cupy.cuda.Memory(max(free - 64 * 2**20, 1))
+        extra = cupy.cuda.Memory(2**30)
+    except cupy.cuda.memory.OutOfMemoryError:
+        pass
+    except cupy.cuda.runtime.CUDARuntimeError as error:
+        if "cudaErrorMemoryAllocation" not in str(error):
+            raise
+    enforced = extra is None
+    del hold, extra
+    if not enforced:
+        pytest.skip(
+            "this driver lets allocations exceed the free device memory (Windows shared memory fallback), "
+            "so no real out-of-memory error can be provoked"
+        )
     net, po2 = _dense(3000)
     nnv = len(greens.simulate(net, po2).pv)
     need = 8 * (nnv + 100) ** 2 + 72 * nnv + 76 * 6 * 6 * 3

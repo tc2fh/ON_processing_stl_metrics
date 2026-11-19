@@ -24,6 +24,7 @@ from pathlib import Path
 
 import napari
 import numpy as np
+from napari.components.overlays import ColorBarOverlay
 from qtpy.QtCore import QTimer
 from qtpy.QtWidgets import QWidget
 
@@ -32,7 +33,7 @@ SIDES = 8
 VERTICES_PER_TUBE = 2 * SIDES
 
 
-def colorbar_of(layer: napari.layers.Layer):
+def colorbar_of(layer: napari.layers.Layer) -> ColorBarOverlay:
     """Return the colorbar overlay of a layer (a Points layer has a face colorbar, the others one colorbar).
 
     Args:
@@ -104,6 +105,7 @@ if sys.platform == "win32":
     _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    _ntdll.NtResumeProcess.restype = ctypes.c_int32  # NTSTATUS: negative means failure
 
     class _BasicLimits(ctypes.Structure):
         """JOBOBJECT_BASIC_LIMIT_INFORMATION."""
@@ -154,7 +156,9 @@ def spawn(command: list[str], **popen_arguments) -> tuple[subprocess.Popen, int 
     try:
         limits = _ExtendedLimits()
         limits.BasicLimitInformation.LimitFlags = _JOB_KILL_ON_CLOSE
-        if not _kernel32.SetInformationJobObject(job, _JOB_EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)):
+        if not _kernel32.SetInformationJobObject(
+            job, _JOB_EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)
+        ):
             raise ctypes.WinError(ctypes.get_last_error())
         process = subprocess.Popen(
             command, creationflags=subprocess.CREATE_NO_WINDOW | _CREATE_SUSPENDED, **popen_arguments
@@ -163,7 +167,9 @@ def spawn(command: list[str], **popen_arguments) -> tuple[subprocess.Popen, int 
         try:
             if not handle or not _kernel32.AssignProcessToJobObject(job, handle):
                 raise ctypes.WinError(ctypes.get_last_error())
-            _ntdll.NtResumeProcess(handle)
+            status = _ntdll.NtResumeProcess(handle)
+            if status < 0:
+                raise OSError(f"NtResumeProcess failed with NTSTATUS 0x{status & 0xFFFFFFFF:08X}: the child cannot run")
         except OSError:
             process.kill()
             process.wait()
@@ -284,7 +290,7 @@ class SolverRun:
         with a one-line error at once.
 
         Args:
-            kind: Job kind understood by scripts.solver_worker, "netflow" or "oxygen".
+            kind: Job kind understood by scripts.solver_worker, "netflow", "oxygen" or "whole_tree".
             arguments: Picklable arguments of that kind.
 
         Returns:
@@ -391,7 +397,8 @@ class SolverRun:
             sweep()
 
     def release(self) -> None:
-        """Kill the process and delete its folder, waiting a few seconds for a dying process (owner or interpreter exit).
+        """Kill the process and delete its folder, waiting a few seconds for a dying process (owner or interpreter
+        exit).
 
         Returns:
             None.

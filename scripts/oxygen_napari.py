@@ -211,7 +211,9 @@ def segment_ends(network: netflow.Network) -> tuple[np.ndarray, np.ndarray]:
     return start, end
 
 
-def vessel_tubes(cut, result: greens.OxygenResult, low: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def vessel_tubes(
+    cut: netflow.Network, result: greens.OxygenResult, low: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build the tube mesh of the cut network colored by blood PO2 along each vessel.
 
     The solver cuts a segment into n equal pieces and reports one point (the piece center) per piece, so each

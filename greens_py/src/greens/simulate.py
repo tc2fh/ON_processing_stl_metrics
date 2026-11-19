@@ -370,7 +370,9 @@ def simulate(
     params = SoluteParams() if params is None else params
     resistance = Resistance() if resistance is None else resistance
     if not (isinstance(network, Network) and isinstance(params, SoluteParams) and isinstance(resistance, Resistance)):
-        raise ValueError("network must be a netflow.Network, params a SoluteParams and resistance a Resistance")  # noqa: TRY004
+        raise ValueError(  # noqa: TRY004
+            "network must be a netflow.Network, params a SoluteParams and resistance a Resistance"
+        )
     if not isinstance(echo, bool):
         raise ValueError(f"echo must be True or False, got {echo!r}")  # noqa: TRY004
     use_gpu = _device_number(device)
@@ -454,7 +456,9 @@ def run_main(workdir: str | Path, *, device: str | None = None, echo: bool = Tru
     _validate(arrays, boundary_po2)
     if not (workdir / "ContourParams.dat").exists():
         raise FileNotFoundError(f"no ContourParams.dat in {workdir}")
-    optional = [workdir / name if (workdir / name).exists() else None for name in ("VaryParams.dat", "PostGreensParams.dat")]
+    optional = [
+        workdir / name if (workdir / name).exists() else None for name in ("VaryParams.dat", "PostGreensParams.dat")
+    ]
     expected = _expected(
         arrays,
         params,

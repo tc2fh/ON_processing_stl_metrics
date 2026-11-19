@@ -152,8 +152,14 @@ class RheolParams:
             f"{bif}\tbifpar (bifurcation law)",
             f"{cpar}\tcpar",
             f"{visc}\tviscpar",
-            f"{int(self.nitmax)} {float(self.tol)!r} {float(self.omega)!r}\tnitmax, tol, omega - parameters for linear solver",
-            f"{int(self.nitmax1)} {float(self.qtol)!r} {float(self.hdtol)!r}\tnitmax1, qtol, hdtol - parameters for nonlinear solver",
+            (
+                f"{int(self.nitmax)} {float(self.tol)!r} {float(self.omega)!r}"
+                "\tnitmax, tol, omega - parameters for linear solver"
+            ),
+            (
+                f"{int(self.nitmax1)} {float(self.qtol)!r} {float(self.hdtol)!r}"
+                "\tnitmax1, qtol, hdtol - parameters for nonlinear solver"
+            ),
             f"{float(self.optw)!r} {float(self.optlam)!r}\toptw, optlam (W and lambda in modified viscosity law)",
             f"{float(self.constvisc)!r} {float(self.vplas)!r} {float(self.mcv)!r}\tconstvisc, vplas, mcv",
             f"{float(self.consthd)!r}\tconsthd, hematocrit used for constant hematocrit",

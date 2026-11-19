@@ -98,7 +98,9 @@ def test_tokens_checks_length_count_and_markers() -> None:
 # --- values written to files ------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("value", [True, np.True_, "1.5", None, [1.0, 2.0], float("nan"), float("inf"), 1e39, -1e39, 1e-50])
+@pytest.mark.parametrize(
+    "value", [True, np.True_, "1.5", None, [1.0, 2.0], float("nan"), float("inf"), 1e39, -1e39, 1e-50]
+)
 def test_real_rejects_what_cannot_be_read_back_as_a_float32(value: object) -> None:
     """Bool, text, arrays, non-finite values, values beyond the float32 range and values that underflow to 0."""
     with pytest.raises(ValueError, match="real number|finite|too small"):
@@ -115,7 +117,13 @@ def test_real_returns_the_float32_value_and_keeps_exact_zero() -> None:
 
 @pytest.mark.parametrize(
     "value",
-    [np.ma.masked_array([1.0, 2.0], mask=[False, True]), ["1", "2"], np.array([True, False]), [object()], [[1.0], [2.0, 3.0]]],
+    [
+        np.ma.masked_array([1.0, 2.0], mask=[False, True]),
+        ["1", "2"],
+        np.array([True, False]),
+        [object()],
+        [[1.0], [2.0, 3.0]],
+    ],
 )
 def test_float_array_rejects_masked_text_bool_and_ragged_input(value: object) -> None:
     """Masked arrays, numeric strings, booleans and ragged lists are not silently converted."""
@@ -145,7 +153,16 @@ def test_integer_accepts_whole_floats_and_numpy_integers() -> None:
 
 @pytest.mark.parametrize(
     "values",
-    [[1, 2.5], [2**31], [-(2**31)], [float("nan")], ["1"], [True, False], np.ma.masked_array([1, 2], mask=[0, 1]), None],
+    [
+        [1, 2.5],
+        [2**31],
+        [-(2**31)],
+        [float("nan")],
+        ["1"],
+        [True, False],
+        np.ma.masked_array([1, 2], mask=[0, 1]),
+        None,
+    ],
 )
 def test_integers_rejects_fractions_overflow_bool_text_and_masked(values: object) -> None:
     """Arrays of whole numbers within 32 bits only."""
@@ -592,4 +609,6 @@ def test_expected_lists_everything_the_extension_checks() -> None:
         "nmax", "g0method", "linmethod", "useGPU", "nresis", "permsolute", "diffsolute", "oxygen", "slsegdiv",
         "nsl1", "nsl2", "nvaryparams", "nruns", "vary_ints", "vary_values", "npostgreensout", "npostgreensparams",
     } <= set(got)  # fmt: skip
-    assert (got["mxx"], got["myy"], got["mzz"], got["nseg"], got["nnod"], got["nnodbc"], got["nresis"]) == (8, 8, 4, 6, 6, 2, 16)
+    assert (got["mxx"], got["myy"], got["mzz"], got["nseg"], got["nnod"], got["nnodbc"], got["nresis"]) == (
+        8, 8, 4, 6, 6, 2, 16,
+    )
