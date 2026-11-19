@@ -2030,6 +2030,7 @@ gpu = [
     { name = "cupy-cuda13x" },
 ]
 viewer = [
+    { name = "cupy-cuda13x" },
     { name = "h5py" },
     { name = "napari", extra = ["pyqt6"] },
 ]
@@ -2061,6 +2062,7 @@ dev = [
 ]
 gpu = [{ name = "cupy-cuda13x", specifier = ">=14.2.0" }]
 viewer = [
+    { name = "cupy-cuda13x", specifier = ">=14.2.0" },
     { name = "h5py", specifier = ">=3.12.0" },
     { name = "napari", extras = ["pyqt6"], specifier = ">=0.10.0" },
 ]
