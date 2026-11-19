@@ -307,3 +307,82 @@ Use for our solver [E, search agent and assistant]:
   must be sized by volume, not nearest-tip distance); artery or vein identity of the tree is not established; their
   sleeves are extra tissue while ours must be the same grid cells that already consume.
 - For a synthetic space-filling capillary network the relevant route is Smith et al. 2019 (section 4), not this group.
+
+## 11. Coupling a lumped capillary bed to a spatial field: sideways transport (search of 2026-11-19, requested by the owner)
+
+Tags: [V full text] opened and searched by keyword (not read cover to cover), [V abstract] abstract only, [R] recalled,
+[E] our own reading. Question: our compartments (section 10, `docs/capillary_territories_spec.md`) use ONE effective
+capillary tension per territory, so cells next to large vessels give oxygen to the compartment, which hands it to the
+rest of the territory with no flow limit (3.5 to 12% of the net capillary uptake), and tissue inside a territory is
+uniform by construction.
+
+Physiology: the exchange is real, but flow limited and local.
+- Secomb & Hsu 1994, Am J Physiol 267:H1214, doi:10.1152/ajpheart.1994.267.3.H1214 [V abstract]: resting hamster
+  muscle, Green's method: arterioles lose about 85% of the consumption by diffusion and capillaries ABSORB about 45% of
+  the consumption and carry it downstream.
+- Ellsworth & Pittman 1990, Am J Physiol 258:H1240, doi:10.1152/ajpheart.1990.258.4.H1240 [V abstract]: measured along
+  single capillaries, larger vessels crossing the path act as oxygen source or sink for capillary red cells.
+- Kuo & Pittman 1988, doi:10.1152/ajpheart.1988.254.2.H331 [V abstract]: about 84% of the oxygen leaving arterioles
+  went to nearby venules and capillaries. Swain & Pittman 1989, doi:10.1152/ajpheart.1989.256.1.H247 [V abstract]:
+  two thirds of the saturation fall in arterioles. Ellsworth, Popel, Pittman 1988, doi:10.1016/0026-2862(88)90089-1
+  [V abstract]: diffusive exchange among adjacent capillaries evens out end-capillary saturation.
+- Weerappuli, Pittman, Popel 1990, J Theor Biol 147:275, doi:10.1016/s0022-5193(05)80057-8 [V abstract]: a capillary
+  layer "a few hundred microns" thick is needed to carry the measured arteriolar efflux: uptake is limited by capillary
+  convective capacity and is local.
+- Sakadzic et al. 2014, Nat Commun 5:5734, doi:10.1038/ncomms6734 [V full text]: mouse cortex, arterioles give 50% of
+  the extracted oxygen at baseline; most of the rest leaves in the first 2 to 3 capillary branches; tissue-to-blood
+  efflux in high-order capillaries is called "likely" (inferred, not measured).
+- Sharan et al. 1989, doi:10.1007/BF02364271; Tsai, Johnson, Intaglietta 2003, Physiol Rev 83:933,
+  doi:10.1152/physrev.00034.2002 [V abstracts]: precapillary loss small in brain, large in resting muscle. Caveat:
+  Golub & Pittman 2008, doi:10.1152/ajpheart.01347.2007 [V abstract]: early arteriolar flux estimates were inflated by
+  a measurement artefact.
+
+How published models couple a homogenized capillary bed to a spatial field.
+- Arciero group (section 10): each capillary has its own Krogh tissue, not the spatial tissue; no arteriole-capillary
+  exchange at all [V full text]. Our shared-field coupling goes beyond what they published.
+- Fritz et al. 2022, doi:10.1002/cnm.3612, arXiv:2201.05392 [V full text, sections 3.2 and 4.4]: nearest-outlet zones;
+  blood source uniform over the zone at the concentration of the terminal compartment; capillary solute is a FIELD with
+  Darcy advection and a distributed venous sink, so each point is fed at the arterial value and drained at its own
+  value: flow limited point by point. Generic solute with linear decay, no hemoglobin; no validation against resolved
+  capillaries seen.
+- Capillary solute as an advected field: Su & Payne 2009, doi:10.1109/IEMBS.2009.5332469; Shipley & Chapman 2010,
+  doi:10.1007/s11538-010-9504-9; Chen, Buerk, Barbee, Jaron 2007, doi:10.1007/s10439-006-9236-z (oxygen, vessel pair in
+  capillary-perfused porous tissue: the capillary bed "facilitates the release of O2 from the vessel pair"); Kremheller
+  et al. 2019, doi:10.1002/cnm.3253 [V abstracts]; Kojic et al. 2017, doi:10.1016/j.cma.2017.06.019 [V full text].
+- Well-mixed capillary blood, as ours: Kojic 2017 section 3.1 [V full text], stated as valid only "when considering a
+  small tissue domain" where capillary convection is much faster than tissue transport; Erbertseder et al. 2012,
+  doi:10.1371/journal.pone.0031966 [V full text] (one upscaled node per precapillary arteriole, lung); Causin et al.
+  2016, doi:10.1007/s10237-015-0708-7 [V abstract] (retina, lumped capillary plexi).
+- Accuracy of a continuum capillary bed beside a resolved vessel: Hsu & Secomb 1992, doi:10.1115/1.2891376
+  [V abstract]: arteriolar efflux comparable to discrete capillaries, but the continuum overstates its growth with
+  perfusion. Beard & Bassingthwaighte 2001, doi:10.1114/1.1359450 [V abstract]: axially distributed (plug-flow) models
+  overstate gradients against full 3-D.
+- Uniform capillary beds understate hypoxia: Secomb et al. 2000, Microcirculation 7:237, PMID 10963629 [V abstract]:
+  rat cortex network minimum tissue tension 7 mmHg against 23 mmHg for a Krogh model of the same vessel density.
+  Goirand, Le Borgne, Lorthois 2021, doi:10.1038/s41467-021-27534-8 [V abstract]: transit-time heterogeneity creates
+  hypoxic regions earlier than mean-field models.
+- Flow-limited extraction formula: Jespersen & Ostergaard 2012, doi:10.1038/jcbfm.2011.153 [V full text] (reduces to
+  the Crone-Renkin exponential; "If oxygen is well stirred in the capillary and tissue, then the nonspatial
+  description ... is accurate"); Buxton & Frank 1997, doi:10.1097/00004647-199701000-00009 [V abstract].
+- Coarse grid cells are well mixed and overstate the high-tension tissue beside a source: Pastor-Alonso et al. 2024,
+  doi:10.1371/journal.pcbi.1011973 [V full text].
+- Resolved or generated capillaries: Celaya-Alcala et al. 2021, doi:10.1177/0271678X20927100 [V abstract] (mouse
+  cortex, 99% of tissue between 20 and 80 mmHg); Hartung et al. 2021, doi:10.1371/journal.pcbi.1008584 [V full text];
+  Koeppl, Vidotto, Wohlmuth 2020, doi:10.1002/cnm.3386 [V abstract] (surrogate capillaries grown from tree outlets).
+
+Correction strategies with a published precedent: (S1) one capillary blood balance per CELL fed at the tip value
+(Fritz 2022; Su & Payne 2009); (S2) its closed form, Renkin-Crone extraction per cell (Jespersen 2012); (S3) capillary
+blood oxygen as a field advected by a Darcy flow from the tips (Chen 2007 and others; needs a flow direction the
+imaging does not give); (S4) capillary tissue separate from the spatial field (Arciero); (S5) keep one tension and
+state Kojic's validity condition, which our territories fail when G greatly exceeds Q dC/dP; (S6) generated capillary
+networks (Koeppl 2020, Smith 2019). No precedent found for one-way exchange, for excluding periarteriolar cells, or
+for plug flow through shells ordered by distance from the tip.
+
+Optic nerve numbers [V abstracts]: oxygen tension measured in the VITREOUS 0.5 mm over the pig optic disc: 24.1 +/-
+11.6 mmHg (Stefansson et al. 1999, IOVS 40:2756, PMID 10509677), 20 (la Cour et al. 2000, doi:10.1136/bjo.84.9.1045),
+22 (Kiilgaard et al. 2004, doi:10.1136/bjo.2003.021857), 27 (Pedersen et al. 2005, doi:10.1007/s00417-003-0817-3).
+Inside the cat prelaminar optic nerve head: profiles "between 0 and 40 mmHg, with the mean being between 10 and 20
+mmHg" (Ahmed, Linsenmeier, Dunn 1994, doi:10.1006/exer.1994.1131). Measured capillary densities exist but were not
+read: Diaz et al. 2010, doi:10.1167/iovs.09-3667 (rat); Balaratnasingam et al. 2014, doi:10.1016/j.exer.2014.02.008
+(human and four species). Not found: optic nerve oxygen extraction or venous tension; any validation of a per-territory
+lumped compartment against resolved capillaries for oxygen.
