@@ -1,7 +1,9 @@
 """Tests of the whole-tree runner and comparison tool (`scripts.oxygen_whole_tree`) on a small synthetic tree (CPU).
 
-The tree is a binary tree of seven thin vessels whose nodes span exactly 300 um per axis, so that with a margin of
-40 um the grid is 8 x 8 x 8 cells at 50 um and 16 x 16 x 16 at 25 um over the same box.
+The tree is a binary tree of seven thin vessels plus one dead-end stub (no flow) whose nodes span exactly 300 um per
+axis, so that with a margin of 40 um the grid is 8 x 8 x 8 cells at 50 um and 16 x 16 x 16 at 25 um over the same
+box. Numbers that `compare` reports are checked against a recomputation from the saved arrays, on the real runs and on
+fabricated pairs of runs with known mixed-sign differences and different consuming cells.
 """
 
 from __future__ import annotations
@@ -15,19 +17,29 @@ import numpy as np
 import pytest
 
 from scripts import oxygen_whole_tree as owt
+from scripts.oxygen_defaults import CAPILLARY_PARAMS
 from tests.test_oxygen_field import make_vessels
 
 POINTS = [(50, 200, 200), (150, 200, 200), (250, 300, 100), (250, 100, 300), (350, 350, 50), (350, 250, 150),
-          (350, 50, 350), (350, 150, 250)]  # fmt: skip
-SEGMENTS = [[0, 1], [1, 2], [1, 3], [2, 4], [2, 5], [3, 6], [3, 7]]
-OPTIONS = ["--device", "cpu", "--margin", "40", "--tissue-distance", "80"]
+          (350, 50, 350), (350, 150, 250), (80, 230, 200)]  # fmt: skip
+SEGMENTS = [[0, 1], [1, 2], [1, 3], [2, 4], [2, 5], [3, 6], [3, 7], [0, 8]]  # the last one is the dead-end stub
+DIAMETERS = [20, 16, 16, 10, 10, 10, 10, 10]
+BASE = ["--device", "cpu", "--margin", "40"]
+OPTIONS = [*BASE, "--tissue-distance", "80"]
 
 
 @pytest.fixture(scope="module")
 def tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Folder with Network.dat and RheolParams.dat of the synthetic tree (inflow 2.4 nl/min, outlets at 20 mmHg)."""
+    """Folder with Network.dat and RheolParams.dat of the synthetic tree (inflow 2.4 nl/min, outlets at 20 mmHg).
+
+    Args:
+        tmp_path_factory: Pytest factory of temporary folders.
+
+    Returns:
+        The folder.
+    """
     folder = tmp_path_factory.mktemp("tree")
-    net, _ = make_vessels(POINTS, SEGMENTS, [20, 16, 16, 10, 10, 10, 10], [2.4, 1.4, 1.0, 0.7, 0.7, 0.5, 0.5])
+    net, _ = make_vessels(POINTS, SEGMENTS, DIAMETERS, [2.4, 1.4, 1.0, 0.7, 0.7, 0.5, 0.5, 0.0])
     net = dataclasses.replace(
         net, bcnodname=np.array([1, 5, 6, 7, 8]), bctyp=np.array([2, 0, 0, 0, 0]),
         bcprfl=np.array([2.4, 20, 20, 20, 20.0]), bchd=np.full(5, 0.4),
@@ -39,7 +51,15 @@ def tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 @pytest.fixture(scope="module")
 def runs(tree: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    """Outputs of three runs: 50 um, 25 um (same box), and 50 um with capillaries."""
+    """Outputs of three runs: 50 um, 25 um (same box, float32), and 50 um with capillaries.
+
+    Args:
+        tree: The tree folder.
+        tmp_path_factory: Pytest factory of temporary folders.
+
+    Returns:
+        The OUT.npz paths by name "h", "h2" and "cap".
+    """
     out = tmp_path_factory.mktemp("out")
     paths = {name: out / f"{name}.npz" for name in ("h", "h2", "cap")}
     base = ["--tree", str(tree), *OPTIONS]
@@ -49,8 +69,82 @@ def runs(tree: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path
     return paths
 
 
+def cli(tree: Path, out: Path, *extra: str) -> dict:
+    """Run the command line at 50 um on the synthetic tree with the options BASE (extra ones come last) and load it.
+
+    Args:
+        tree: The tree folder.
+        out: OUT.npz path.
+        *extra: Further command line arguments (they override the earlier ones).
+
+    Returns:
+        What `load` returns for the run.
+    """
+    owt.main([str(out), "--tree", str(tree), "--spacing", "50", *BASE, *extra])
+    return owt.load(out)
+
+
+def fabricate(source: Path, target: Path, **changes: np.ndarray) -> Path:
+    """Write a copy of a saved run with some arrays replaced (the JSON is copied unchanged).
+
+    Args:
+        source: OUT.npz of the run to copy.
+        target: OUT.npz to write.
+        **changes: Arrays to replace by name.
+
+    Returns:
+        The target path.
+    """
+    data = owt.load(source)
+    summary = data.pop("summary")
+    np.savez_compressed(target, **{**data, **changes})
+    target.with_suffix(".json").write_text(json.dumps(summary), encoding="utf-8")
+    return target
+
+
+def patch_solve(monkeypatch: pytest.MonkeyPatch, **changes: object) -> None:
+    """Make the runner's `solve` return the real result with some fields replaced.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+        **changes: FieldResult fields to replace.
+
+    Returns:
+        None.
+    """
+    real = owt.solve
+    monkeypatch.setattr(owt, "solve", lambda *a, **k: dataclasses.replace(real(*a, **k), **changes))
+
+
+def test_tissue_stats_on_crafted_values() -> None:
+    """Every statistic equals a hand calculation on ten values (the fractions below 1 and 10 mmHg count cells at 0.5
+    and 1.5 mmHg correctly), unselected cells are ignored, and an empty selection gives None.
+
+    Returns:
+        None.
+    """
+    po2 = np.array([0.5, 1.5, 2.5, 9.5, 10.5, 20, 30, 40, 100, 1000, 0.1], dtype=np.float32)
+    mask = np.ones(11, bool)
+    mask[-1] = False
+    t = owt.tissue_stats(po2, mask, 50.0)
+    assert t["count"] == 10 and t["volume_mm3"] == pytest.approx(10 * 1.25e-4)
+    assert t["mean"] == pytest.approx(121.45) and t["median"] == pytest.approx(15.25)
+    assert t["p5"] == pytest.approx(0.95)  # 0.5 + 0.45 * (1.5 - 0.5)
+    assert t["fraction_below_1"] == 0.1 and t["fraction_below_10"] == 0.4
+    empty = owt.tissue_stats(po2, np.zeros(11, bool), 50.0)
+    assert empty["count"] == 0 and empty["volume_mm3"] == 0 and empty["mean"] is None and empty["p5"] is None
+
+
 def test_round_trip_and_json_statistics_equal_a_recomputation(runs: dict[str, Path]) -> None:
-    """The loaded arrays have the saved dtypes and shapes, and every JSON tissue number equals a recomputation."""
+    """The loaded arrays have the saved dtypes and shapes, non-flowing segments carry NaN flow and blood tension, and
+    every JSON tissue number equals a recomputation.
+
+    Args:
+        runs: The saved runs.
+
+    Returns:
+        None.
+    """
     d = owt.load(runs["h"])
     s = d["summary"]
     assert d["po2"].dtype == np.float32 and d["po2"].shape == (8, 8, 8) == tuple(s["grid_shape"])
@@ -58,7 +152,10 @@ def test_round_trip_and_json_statistics_equal_a_recomputation(runs: dict[str, Pa
     assert "territory" not in d  # None without capillaries is not saved
     for name in ("origin", "piece_segment", "piece_po2", "segment_po2", "segment_diameter", "segment_flow"):
         assert name in d
-    assert np.array_equal(d["segment_diameter"], [20, 16, 16, 10, 10, 10, 10])
+    assert np.array_equal(d["segment_diameter"], DIAMETERS)
+    assert np.isnan(d["segment_flow"][7]) and np.isnan(d["segment_po2"][7])  # the stub carries no flow
+    assert np.isfinite(d["segment_flow"][:7]).all() and (d["segment_flow"][:7] > 0).all()
+    assert np.isfinite(d["segment_po2"][:7]).all()
     assert s["converged"] and s["options"]["spacing"] == 50.0 and s["solute_params"]["tissparam"][0] == 3.75e-4
     assert s["capillary_params"] is None and set(s["tissue"]) == {"all"}
     values = d["po2"][d["tissue"]].astype(np.float64)
@@ -76,8 +173,15 @@ def test_round_trip_and_json_statistics_equal_a_recomputation(runs: dict[str, Pa
 
 
 def test_capillary_run_saves_the_tip_arrays_and_the_split_statistics(runs: dict[str, Path]) -> None:
-    """With --capillary the territory and tip arrays are saved, the parameters recorded, and territory plus band cover
-    the consuming cells."""
+    """With --capillary the territory and tip arrays are saved, the parameters recorded, territory plus band cover the
+    consuming cells, and the extraction uses the venous outflow (which differs from the outflow here).
+
+    Args:
+        runs: The saved runs.
+
+    Returns:
+        None.
+    """
     d = owt.load(runs["cap"])
     s = d["summary"]
     assert len(d["tip_node"]) == 4 and d["tip_uptake"].shape == (4,) and d["territory"].shape == d["po2"].shape
@@ -89,31 +193,263 @@ def test_capillary_run_saves_the_tip_arrays_and_the_split_statistics(runs: dict[
     in_territory = d["tissue"] & (d["territory"] >= 0)
     assert t["territory"]["count"] == int(in_territory.sum())
     assert t["territory"]["mean"] == pytest.approx(d["po2"][in_territory].astype(np.float64).mean(), rel=1e-12)
+    extraction = (s["inflow"] - s["venous_outflow"]) / s["inflow"]
+    assert s["extraction"] == pytest.approx(extraction, rel=1e-12)
+    assert abs(extraction - (s["inflow"] - s["outflow"]) / s["inflow"]) > 1e-3
 
 
-def test_capillary_overrides_need_capillary(tree: Path, tmp_path: Path) -> None:
-    """A capillary parameter without --capillary is an error, and a bad tissue distance too."""
+def test_every_option_reaches_the_solver_and_the_json(runs: dict[str, Path], tree: Path, tmp_path: Path) -> None:
+    """--m0, --km, --inlet-po2, --tissue-distance (a number and none) and the capillary overrides are recorded in the
+    JSON and change a result number in the expected direction.
+
+    Args:
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+
+    Returns:
+        None.
+    """
+    base = owt.load(runs["h"])["summary"]
+    low_m0 = cli(tree, tmp_path / "a.npz", "--tissue-distance", "80", "--m0", "1.5e-4")["summary"]
+    assert low_m0["solute_params"]["tissparam"][:2] == [1.5e-4, 10.5] and low_m0["consumption"] < base["consumption"]
+    high_km = cli(tree, tmp_path / "b.npz", "--tissue-distance", "80", "--km", "20")["summary"]
+    assert high_km["solute_params"]["tissparam"][:2] == [3.75e-4, 20.0] and high_km["consumption"] < base["consumption"]
+    low_inlet = cli(tree, tmp_path / "c.npz", "--tissue-distance", "80", "--inlet-po2", "50")["summary"]
+    assert low_inlet["options"]["inlet_po2"] == 50.0 and low_inlet["inflow"] < base["inflow"]
+    everywhere = cli(tree, tmp_path / "d.npz", "--tissue-distance", "none")
+    assert everywhere["summary"]["options"]["tissue_distance"] is None
+    assert everywhere["summary"]["tissue"]["all"]["count"] == 8**3 > base["tissue"]["all"]["count"]
+    assert base["options"]["tissue_distance"] == 80.0
+
+    capillary = cli(
+        tree, tmp_path / "e.npz", "--tissue-distance", "80", "--capillary", "--perfusion", "30", "--length-density",
+        "200", "--shape", "balls", "--sizing", "anatomy",
+    )["summary"]  # fmt: skip
+    expected = dataclasses.replace(
+        CAPILLARY_PARAMS, perfusion=30.0, length_density=200.0, shape="balls", sizing="anatomy"
+    )
+    assert capillary["capillary_params"] == dataclasses.asdict(expected)
+    assert capillary["capillary_uptake"] != owt.load(runs["cap"])["summary"]["capillary_uptake"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--tissue-distance", "nan"], "tissue-distance"),
+        (["--tissue-distance", "-5"], "tissue-distance"),
+        (["--tissue-distance", "far"], "could not convert"),
+        (["--spacing", "0"], "spacing"),
+        (["--spacing", "-25"], "spacing"),
+        (["--margin", "-1"], "margin"),
+        (["--perfusion", "30"], "need --capillary"),
+        (["--tree", "NOTHING"], "tree folder"),
+        (["--box-like", "NOTHING.npz"], "box-like"),
+        (["--box-like", "RUN", "--spacing", "30"], "does not divide"),
+    ],
+)
+def test_bad_options_give_a_one_line_error_and_write_nothing(
+    extra: list[str], message: str, runs: dict[str, Path], tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """Each bad option exits with code 2 and a message naming it, and no output file is written.
+
+    Args:
+        extra: The offending arguments (NOTHING and RUN are replaced by a missing path and a saved run).
+        message: Text the error must contain.
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+        capsys: Pytest capture fixture.
+
+    Returns:
+        None.
+    """
+    extra = [a.replace("NOTHING", str(tmp_path / "nothing")).replace("RUN", str(runs["h"])) for a in extra]
+    with pytest.raises(SystemExit) as stop:
+        owt.main([str(tmp_path / "x.npz"), "--tree", str(tree), *OPTIONS, *extra])
+    assert stop.value.code == 2 and message in capsys.readouterr().err
+    assert not (tmp_path / "x.npz").exists()
+
+
+def test_output_path_must_be_npz_and_its_folder_is_created(
+    tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """A path that does not end in .npz is rejected before any work; a new nested folder is created for a good one.
+
+    Args:
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+        capsys: Pytest capture fixture.
+
+    Returns:
+        None.
+    """
     with pytest.raises(SystemExit):
-        owt.main([str(tmp_path / "x.npz"), "--tree", str(tree), "--perfusion", "30", *OPTIONS])
-    with pytest.raises(SystemExit):
-        owt.main([str(tmp_path / "x.npz"), "--tree", str(tree), "--tissue-distance", "far", "--device", "cpu"])
-    with pytest.raises(SystemExit):
-        owt.main([])
+        owt.main([str(tmp_path / "bad.json"), "--tree", str(tree), "--spacing", "50", *OPTIONS])
+    assert ".npz" in capsys.readouterr().err
+    cli(tree, tmp_path / "new" / "folder" / "good.npz", "--tissue-distance", "80")
+    assert (tmp_path / "new" / "folder" / "good.json").is_file()
+
+
+def test_a_run_that_did_not_converge_is_flagged_exits_nonzero_and_writes_strict_json(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, runs: dict[str, Path]
+) -> None:
+    """With converged False the files are written, NOT CONVERGED is printed, the exit code is 1, NaN and infinity
+    become null in the JSON, and `compare` marks that side.
+
+    Args:
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+        runs: The saved runs.
+
+    Returns:
+        None.
+    """
+    patch_solve(monkeypatch, converged=False, overshoot=float("nan"), clamped=float("inf"))
+    out = tmp_path / "bad.npz"
+    with pytest.raises(SystemExit) as stop:
+        owt.main([str(out), "--tree", str(tree), "--spacing", "50", *OPTIONS])
+    assert stop.value.code == 1 and "NOT CONVERGED" in capsys.readouterr().out
+    assert out.is_file()
+
+    def forbid(constant: str) -> None:
+        raise AssertionError(f"{constant} in the JSON")
+
+    summary = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"), parse_constant=forbid)
+    assert summary["converged"] is False and summary["overshoot"] is None and summary["clamped"] is None
+    r = owt.compare(out, runs["h"])
+    text = capsys.readouterr().out
+    first, second = text.splitlines()[:2]
+    assert r["converged"] == (False, True) and f"A {out}  NOT CONVERGED" in first and "NOT CONVERGED" not in second
+    assert "False" in text and "True" in text
 
 
 def test_compare_a_result_with_itself_gives_zeros(runs: dict[str, Path], capsys: pytest.CaptureFixture) -> None:
-    """Every difference is zero, the totals and statistics match side by side, and a table is printed."""
+    """Every difference is zero, the totals and statistics match side by side, and the table prints booleans.
+
+    Args:
+        runs: The saved runs.
+        capsys: Pytest capture fixture.
+
+    Returns:
+        None.
+    """
     r = owt.compare(runs["h"], runs["h"])
     assert r["segments"]["flow_weighted_mean_abs"] == 0 and r["segments"]["worst_difference"] == 0
+    assert r["segments"]["count"] == 7 and r["converged"] == (True, True)
     assert r["cells"]["kind"] == "same" and r["cells"]["count"] > 0
     assert r["cells"]["max_abs"] == 0 and r["cells"]["mean_signed"] == 0
     assert all(x == y for x, y in r["totals"].values()) and set(r["tissue"]) == {"all"}
     assert all(x == y for x, y in r["tissue"]["all"].values())
-    assert "flow-weighted mean" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "flow-weighted mean" in out and "NOT CONVERGED" not in out
+    assert any(line.startswith("converged") and line.split()[1:] == ["True", "True"] for line in out.splitlines())
+
+
+def test_compare_segment_numbers_match_a_recomputation_with_signs_and_weights(
+    runs: dict[str, Path], tmp_path: Path
+) -> None:
+    """Known blood tension differences: the flow-weighted mean |B - A| (not the plain mean), the worst segment (the
+    largest |difference|, reported with its sign, diameter and flow) and the sign convention B - A in both orders.
+
+    Args:
+        runs: The saved runs.
+        tmp_path: Temporary folder.
+
+    Returns:
+        None.
+    """
+    a = owt.load(runs["h"])
+    shift = np.array([0.1, -0.2, 0.3, -0.4, 0.5, -3.0, 0.7, 0.0])
+    b_path = fabricate(runs["h"], tmp_path / "b.npz", segment_po2=a["segment_po2"] + shift)
+    delta, flow = shift[:7], a["segment_flow"][:7]
+    r = owt.compare(runs["h"], b_path)["segments"]
+    assert r["count"] == 7 and r["worst_segment"] == 5 and r["worst_difference"] == pytest.approx(-3.0)
+    assert r["flow_weighted_mean_abs"] == pytest.approx((flow * np.abs(delta)).sum() / flow.sum(), rel=1e-12)
+    assert r["flow_weighted_mean_abs"] != pytest.approx(np.abs(delta).mean(), rel=1e-3)
+    assert r["worst_diameter"] == 10.0 and r["worst_flow"] == pytest.approx(a["segment_flow"][5])
+    back = owt.compare(b_path, runs["h"])["segments"]  # the weights are those of A
+    weights = owt.load(b_path)["segment_flow"][:7]
+    assert back["worst_difference"] == pytest.approx(3.0)
+    assert back["flow_weighted_mean_abs"] == pytest.approx((weights * np.abs(delta)).sum() / weights.sum(), rel=1e-12)
+    real = owt.compare(runs["h"], runs["cap"])["segments"]
+    cap = owt.load(runs["cap"])
+    d = (cap["segment_po2"] - a["segment_po2"])[:7]
+    assert real["worst_segment"] == int(np.argmax(np.abs(d)))
+    assert real["worst_difference"] == pytest.approx(d[real["worst_segment"]])
+    assert real["flow_weighted_mean_abs"] == pytest.approx((flow * np.abs(d)).sum() / flow.sum(), rel=1e-12)
+    reverse = owt.compare(runs["cap"], runs["h"])["segments"]
+    assert reverse["worst_difference"] == pytest.approx(-real["worst_difference"])
+
+
+def test_compare_same_grid_uses_the_common_consuming_cells_with_mixed_signs(
+    runs: dict[str, Path], tmp_path: Path
+) -> None:
+    """Differences of +3 and -1 mmHg on cells of which A and B each lose different consuming cells (with absurd values
+    there): count, mean |diff|, rms, max and the signed mean all equal a recomputation on the common cells.
+
+    Args:
+        runs: The saved runs.
+        tmp_path: Temporary folder.
+
+    Returns:
+        None.
+    """
+    a = owt.load(runs["h"])
+    flat = np.arange(a["po2"].size).reshape(a["po2"].shape)
+    ranks = np.cumsum(a["tissue"].ravel()).reshape(a["po2"].shape)  # 1, 2, 3 ... on the consuming cells
+    tissue_a = a["tissue"] & (ranks % 7 != 0)
+    tissue_b = a["tissue"] & (ranks % 5 != 0)
+    b_po2 = (a["po2"] + np.where(flat % 2 == 0, 3.0, -1.0)).astype(np.float32)
+    b_po2 = np.where(a["tissue"] & ~tissue_b, np.float32(1000.0), b_po2)
+    a_po2 = np.where(a["tissue"] & ~tissue_a, np.float32(-5000.0), a["po2"])
+    pa = fabricate(runs["h"], tmp_path / "a.npz", po2=a_po2, tissue=tissue_a)
+    pb = fabricate(runs["h"], tmp_path / "b.npz", po2=b_po2, tissue=tissue_b)
+    c = owt.compare(pa, pb)["cells"]
+    common = tissue_a & tissue_b
+    d = b_po2[common].astype(np.float64) - a_po2[common]
+    assert c["kind"] == "same" and c["count"] == int(common.sum())
+    assert c["count"] < int(tissue_a.sum()) and c["count"] < int(tissue_b.sum())
+    assert c["mean_abs"] == pytest.approx(np.abs(d).mean(), rel=1e-12)
+    assert c["max_abs"] == pytest.approx(np.abs(d).max())
+    assert c["rms"] == pytest.approx(np.sqrt((d * d).mean()), rel=1e-12)
+    assert c["mean_signed"] == pytest.approx(d.mean(), rel=1e-12)
+    assert 1.5 < c["mean_abs"] < 2.5 and 0.5 < c["mean_signed"] < 1.5 and c["rms"] > c["mean_abs"] + 0.1
+
+
+def test_compare_with_no_common_consuming_cell_reports_zero_cells(
+    runs: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """When B has no consuming cell, the cell comparison has count 0 and None statistics, and nothing crashes.
+
+    Args:
+        runs: The saved runs.
+        tmp_path: Temporary folder.
+        capsys: Pytest capture fixture.
+
+    Returns:
+        None.
+    """
+    none = np.zeros_like(owt.load(runs["h"])["tissue"])
+    empty = fabricate(runs["h"], tmp_path / "empty.npz", tissue=none)
+    cells = owt.compare(runs["h"], empty)["cells"]
+    assert cells == {"kind": "same", "count": 0, "mean_abs": None, "rms": None, "max_abs": None, "mean_signed": None}
+    assert "0 common consuming cells" in capsys.readouterr().out
+    assert owt.compare(runs["h"], fabricate(runs["h2"], tmp_path / "e2.npz", tissue=np.zeros_like(
+        owt.load(runs["h2"])["tissue"])))["cells"]["count"] == 0  # blocks with no fine consuming cell
 
 
 def test_compare_same_grid_with_and_without_capillaries(runs: dict[str, Path]) -> None:
-    """Same-shape grids are compared cell by cell on the common consuming cells; only common stat groups are listed."""
+    """Same-shape grids are compared cell by cell on the common consuming cells; only common stat groups are listed.
+
+    Args:
+        runs: The saved runs.
+
+    Returns:
+        None.
+    """
     r = owt.compare(runs["h"], runs["cap"])
     a, b = owt.load(runs["h"]), owt.load(runs["cap"])
     common = a["tissue"] & b["tissue"]
@@ -125,7 +461,14 @@ def test_compare_same_grid_with_and_without_capillaries(runs: dict[str, Path]) -
 
 def test_compare_half_spacing_reports_the_block_means(runs: dict[str, Path]) -> None:
     """25 um against 50 um over the same box: the coarse cell is compared with the mean of its 8 fine cells, on the
-    coarse cells whose 8 children all consume."""
+    coarse cells whose 8 children all consume.
+
+    Args:
+        runs: The saved runs.
+
+    Returns:
+        None.
+    """
     r = owt.compare(runs["h"], runs["h2"])
     a, b = owt.load(runs["h"]), owt.load(runs["h2"])
     assert b["po2"].shape == (16, 16, 16) and r["cells"]["kind"] == "blocks"
@@ -144,25 +487,70 @@ def test_compare_half_spacing_reports_the_block_means(runs: dict[str, Path]) -> 
 
 
 def test_compare_of_different_grids_skips_the_cells(runs: dict[str, Path], tree: Path, tmp_path: Path) -> None:
-    """A run with another margin has neither the shape nor a 2:1 relation: no cell comparison, segments compared."""
-    other = tmp_path / "o.npz"
-    owt.main([str(other), "--tree", str(tree), "--spacing", "50", "--device", "cpu", "--margin", "90",
-              "--tissue-distance", "80"])  # fmt: skip
-    r = owt.compare(runs["h"], other)
+    """A run with another margin has neither the shape nor a 2:1 relation: no cell comparison, segments compared.
+
+    Args:
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+
+    Returns:
+        None.
+    """
+    cli(tree, tmp_path / "o.npz", "--margin", "90", "--tissue-distance", "80")
+    r = owt.compare(runs["h"], tmp_path / "o.npz")
     assert r["cells"] is None and r["segments"]["count"] == 7
 
 
-def test_box_like_gives_exactly_double_cells_and_blocks_and_output_path_is_checked(
-    runs: dict[str, Path], tree: Path, tmp_path: Path
+def test_compare_rejects_unusable_pairs(
+    runs: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
+    """Different trees, no common flowing segment, a finer A, a missing file and solve options next to --compare are
+    reported as clear errors.
+
+    Args:
+        runs: The saved runs.
+        tmp_path: Temporary folder.
+        capsys: Pytest capture fixture.
+
+    Returns:
+        None.
+    """
+    a = owt.load(runs["h"])
+    other = fabricate(runs["h"], tmp_path / "other.npz", segment_diameter=a["segment_diameter"] + 1.0)
+    with pytest.raises(ValueError, match="different trees"):
+        owt.compare(runs["h"], other)
+    dead = fabricate(runs["h"], tmp_path / "dead.npz", segment_po2=np.full_like(a["segment_po2"], np.nan))
+    with pytest.raises(ValueError, match="no segment carries flow"):
+        owt.compare(runs["h"], dead)
+    with pytest.raises(ValueError, match="A is the finer run"):
+        owt.compare(runs["h2"], runs["h"])
+    for argv, text in (
+        (["--compare", str(tmp_path / "missing.npz"), str(runs["h"])], "missing.npz"),
+        (["--compare", str(runs["h"]), str(runs["h"]), "--spacing", "25"], "takes no other options"),
+        (["--compare", str(runs["h"]), str(other)], "different trees"),
+    ):
+        with pytest.raises(SystemExit) as stop:
+            owt.main(argv)
+        assert stop.value.code == 2 and text in capsys.readouterr().err
+
+
+def test_box_like_gives_exactly_double_cells_and_blocks(runs: dict[str, Path], tree: Path, tmp_path: Path) -> None:
     """--box-like reuses the box of a saved run (even with another margin), so a half-spacing run has exactly twice
-    the shape per axis and `compare` reports "blocks"; the output folder is created and a non-.npz path is rejected."""
-    out = tmp_path / "new" / "folder" / "fine.npz"
-    args = ["--tree", str(tree), "--device", "cpu", "--margin", "999", "--tissue-distance", "80"]
-    owt.main([str(out), "--spacing", "25", "--box-like", str(runs["h"]), *args])
+    the shape per axis and `compare` reports "blocks".
+
+    Args:
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+
+    Returns:
+        None.
+    """
+    out = tmp_path / "fine.npz"
+    owt.main([str(out), "--tree", str(tree), "--spacing", "25", "--box-like", str(runs["h"]), *OPTIONS[:2],
+              "--margin", "999", "--tissue-distance", "80"])  # fmt: skip
     fine, coarse = owt.load(out), owt.load(runs["h"])
     assert fine["po2"].shape == tuple(2 * n for n in coarse["po2"].shape)
     assert np.array_equal(fine["origin"], coarse["origin"]) and fine["summary"]["box"] == coarse["summary"]["box"]
     assert owt.compare(runs["h"], out)["cells"]["kind"] == "blocks"
-    with pytest.raises(ValueError, match="npz"):
-        owt.main([str(tmp_path / "bad.json"), "--spacing", "50", *args])
