@@ -31,12 +31,11 @@ Deliberate differences from the Green's function method (GreensV4_GPU):
   7. With `capillary` every outflow tip of the flow graph gets a lumped capillary compartment coupled to a territory
      of cells (capillary.py): the territory cells consume oxygen like the near-vessel band, the compartment takes
      oxygen from the blood arriving at the tip and gives it to its cells, and the oxygen balance becomes vessel
-     uptake + capillary uptake = consumption. The uptake U of a compartment depends on the territory mean Pbar of
-     the cell tensions; it is linearized at the last outer iteration, U = U0 - A (Pbar - Pbar0), which puts G w_c on
-     the diagonal, w_c (U0 + A Pbar0) into the right-hand side and the symmetric positive semi-definite low-rank term
-     -(G - A) w_c Pbar into the matrix-free operator (an explicit update of the effective capillary tension converges
-     with the factor 1 - A / G, 0.97 on the real tree). The fixed point is the model of capillary.py; the change of
-     the effective capillary tension of the compartments that hold cells counts as a blood change.
+     uptake + capillary uptake = consumption. Every cell of a territory has its own capillary blood balance with its
+     own tissue tension (`capillary.exchange`); the cell uptake U_c is linearized at the last outer iteration,
+     U_c = U0_c - A_c (P_c - P0_c), which puts A_c on the diagonal and U0_c + A_c P0_c into the right-hand side (no
+     coupling between cells, the matrix stays symmetric positive definite). The fixed point is the model of
+     capillary.py; the change of the venous tension of the tips that hold cells counts as a blood change.
 Segments with q = 0 or that are not flowing carry no oxygen and exchange none.
 """
 
@@ -142,10 +141,14 @@ class FieldResult:
         tip_volume: Territory volume V_i (um3).
         tip_cells: Number of cells the territory holds (fewer than round(V_i / h^3) where the grid clips it).
         tip_po2_in: Blood tension entering the compartment (mmHg).
-        tip_po2_venous: Venous tension leaving the compartment (mmHg).
-        tip_uptake: Oxygen uptake of the compartment (cm3 O2 / s).
+        tip_po2_venous: Venous tension of the compartment, the tension of the content mix of its cells' outflows
+            (mmHg).
+        tip_uptake: Oxygen uptake of the compartment, the sum over its cells (cm3 O2 / s).
         territory: Index of the tip whose territory holds each cell, -1 outside every territory, shape of po2 (the
             lowest index where balls overlap; display only); None without `capillary`.
+        capillary_source: Oxygen the capillary blood gives to every cell (cm3 O2 / s per cell, summed over the
+            territories of a cell where balls overlap; negative where the cell loads its blood, 0 outside the
+            territories), shape of po2; None without `capillary`. Its sum is `capillary_uptake`.
     """
 
     po2: np.ndarray
@@ -190,6 +193,7 @@ class FieldResult:
     tip_po2_venous: np.ndarray = field(default_factory=lambda: np.zeros(0))
     tip_uptake: np.ndarray = field(default_factory=lambda: np.zeros(0))
     territory: np.ndarray | None = None
+    capillary_source: np.ndarray | None = None
 
 
 def solve(
@@ -341,30 +345,27 @@ def solve(
     scale = 1.0 / (d_alpha * h)  # divides every conductance: the operator has unit face weights
     # coupling operator W^T G W (scaled); its row sums (lumped diagonal) go into the diagonal seen by multigrid;
     # G is set at the start of every outer iteration (it depends on the screening length of the tissue)
-    g_e, lumped, slack = None, None, None
+    g_e, lumped = None, None
     cap_uptake = 0.0
     if terr is not None:
-        # territory operator T (tip x cell, the weights w_c): Pbar = T P. The capillary source of cell c is
-        # G w_c (Pstar - P_c) with Pstar = Pbar + U(Pbar) / G. U is linearized at the last iteration,
-        # U = U0 - A (Pbar - Pbar0) (A = -dU/dPbar in [0, G]), which gives the diagonal G w_c, the right-hand side
-        # w_c (U0 + A Pbar0) and the symmetric positive semi-definite coupling -(G - A) w_c Pbar inside `extra`; the
-        # fixed point is the model, and an explicit update of Pstar would converge with the factor 1 - A / G per
-        # iteration, which is 0.97 on the real tree where blood flow carries far less oxygen per mmHg than G.
-        ntip = len(terr.node)
-        t_mat = sparse.csr_matrix(
-            (xp.asarray(terr.weight), (xp.asarray(terr.tip), xp.asarray(terr.cell))), shape=(ntip, ncell)
-        )
-        t_mat_t = t_mat.T.tocsr()
-        cap_g = xp.asarray(terr.conductance)
-        cap_diag = (t_mat_t @ cap_g * scale).reshape(shape)
-        pbar0, u0, slope = np.full(ntip, float(inlet_po2)), np.zeros(ntip), terr.conductance.copy()
+        # capillary source of the cell of every (tip, cell) pair: U_c(P_c) from `exchange`, linearized at the last
+        # iteration, U_c = U0_c - A_c (P_c - P0_c) with A_c = -dU_c/dP_c in [0, g_c]: A_c on the diagonal and
+        # U0_c + A_c P0_c on the right-hand side, both diagonal. Start: the cells pulled to the inlet tension.
+        ntip, c_cell = len(terr.node), xp.asarray(terr.cell)
+        p0_c = np.full(len(terr.cell), float(inlet_po2))
+        u0_c, slope_c = np.zeros(len(terr.cell)), terr.conductance[terr.tip] / terr.held[terr.tip]
+        tip_out_old = np.full(ntip, float(inlet_po2))
 
     def extra(v: xp.ndarray) -> xp.ndarray:
-        """Coupling operator minus its lumped diagonal, applied to a grid array v."""
-        out = (w_mat_t @ (g_e * (w_mat @ v.reshape(-1))) * scale).reshape(shape) - lumped * v
-        if terr is not None:
-            out = out - (t_mat_t @ (slack * (t_mat @ v.reshape(-1))) * scale).reshape(shape)
-        return out
+        """Coupling operator minus its lumped diagonal, applied to a grid array v.
+
+        Args:
+            v: Tissue tension field, grid shape.
+
+        Returns:
+            The operator applied to v (scaled, U/mmHg over D alpha h), grid shape.
+        """
+        return (w_mat_t @ (g_e * (w_mat @ v.reshape(-1))) * scale).reshape(shape) - lumped * v
 
     m0, km = params.tissparam[0], params.tissparam[1]
     mg = Multigrid(xp, active, **(multigrid or {}))
@@ -388,9 +389,9 @@ def solve(
         diag = tissue * (m0 / (xp.maximum(p, 0.0) + km) * h * h / d_alpha) + lumped
         rhs = (w_mat_t @ (g_e * xp.asarray(pe)[p_e]) * scale).reshape(shape)
         if terr is not None:
-            diag = diag + cap_diag
-            rhs = rhs + (t_mat_t @ xp.asarray(u0 + slope * pbar0) * scale).reshape(shape)
-            slack = cap_g - xp.asarray(slope)
+            diag = diag + (xp.bincount(c_cell, weights=xp.asarray(slope_c), minlength=ncell) * scale).reshape(shape)
+            source = xp.bincount(c_cell, weights=xp.asarray(u0_c + slope_c * p0_c), minlength=ncell)
+            rhs = rhs + (source * scale).reshape(shape)
         mg.set_diag(diag)
         p_new, n_lin, res_lin = mg.solve(rhs, p, linear_rtol, linear_maxit, extra)
         clamped = float(xp.where(active, xp.maximum(-p_new, 0.0), 0.0).max())
@@ -405,14 +406,14 @@ def solve(
         d_tissue = float(xp.abs(p_new - p).max())
         d_blood = float(np.abs(p_ex - pe).max())
         if terr is not None:
-            pbar = t_mat @ p_new.reshape(-1)
-            pbar = np.asarray(pbar.get() if device == "gpu" else pbar)
-            tip_in, tip_out, tip_u, pstar_new, slope_new = exchange(terr, bp, f_out, pbar)
+            p_c = p_new.reshape(-1)[c_cell]
+            p_host = np.asarray(p_c.get() if device == "gpu" else p_c)
+            tip_in, tip_out, tip_u, u_c, slope_new = exchange(terr, bp, f_out, p_host)
             cap_uptake = float(tip_u.sum())
-            has_g = terr.conductance > 0.0
-            pstar_old = np.where(has_g, pbar0 + u0 / np.where(has_g, terr.conductance, 1.0), inlet_po2)
-            if has_g.any():  # a compartment without cells exchanges nothing and does not enter the test
-                d_blood = max(d_blood, float(np.abs(pstar_new - pstar_old)[has_g].max()))
+            has_cells = terr.held > 0  # a compartment without cells exchanges nothing and does not enter the test
+            if has_cells.any():
+                d_blood = max(d_blood, float(np.abs(tip_out - tip_out_old)[has_cells].max()))
+            tip_out_old = tip_out
         consumption = float((tissue * m0 * p_new / (p_new + km)).sum()) * cell_volume
         uptake = float((f_in - f_out).sum())
         balance = abs(uptake + cap_uptake - consumption) / max(consumption, 1.0e-300)
@@ -422,7 +423,7 @@ def solve(
         p = p_new
         pe = pe + relax * (p_ex - pe)
         if terr is not None:
-            pbar0, u0, slope = pbar0 + relax * (pbar - pbar0), u0 + relax * (tip_u - u0), slope_new
+            p0_c, u0_c, slope_c = p0_c + relax * (p_host - p0_c), u0_c + relax * (u_c - u0_c), slope_new
         if (
             max(d_tissue, d_blood, clamped) < tol * params.pref
             and res_lin <= 2.0 * linear_rtol
@@ -595,6 +596,9 @@ def solve(
                 "tip_po2_venous": tip_out,
                 "tip_uptake": tip_u * UNIT_TO_CM3_PER_S,
                 "territory": terr.owner,
+                "capillary_source": (np.bincount(terr.cell, weights=u_c, minlength=ncell) * UNIT_TO_CM3_PER_S).reshape(
+                    shape
+                ),
             }
         ),
     )

@@ -5,24 +5,25 @@ compartment is attached to every outflow tip and coupled to a territory of grid 
 compartment goes into a venous sink that is not modelled.
 
   - `CapillaryParams`: the parameters and `conductance`, the exchange conductance per capillary length k_L.
-  - `territories`: the tips, their territory cells with weights (non-overlapping "grown" regions or overlapping
-    "balls") and the conductance G_i of every compartment, built once per solve.
-  - `exchange`: the blood balance of all compartments for given territory-mean tensions, one vectorized call.
+  - `territories`: the tips, their territory cells (non-overlapping "grown" regions or overlapping "balls", equal
+    weights within a territory) and the conductance G_i of every compartment, built once per solve.
+  - `exchange`: the blood balance of every (tip, cell) pair for given cell tensions, one vectorized call.
 
 Tip i has flow Q_i (sum of the incoming segment flows), discharge hematocrit H_i and the blood tension P_in,i of the
-flux-weighted mix of its incoming segments (the mixing rule of `BloodPass`). The compartment obeys
-    Q_i dC(P_b, H_i)/ds = -G_i (P_b - Pbar_i),  s in [0, 1],  P_b(0) = P_in,i,   Pbar_i = sum_c w_c P_c,
+flux-weighted mix of its incoming segments (the mixing rule of `BloodPass`).
+Cell c of the territory (weight w_c, equal within a territory) receives the share q_c = Q_i w_c of the tip's blood
+at the tension P_in,i with the conductance share g_c = G_i w_c and exchanges with its own tissue tension P_c only:
+    q_c dC(P_b, H_i)/ds = -g_c (P_b - P_c),  s in [0, 1],  P_b(0) = P_in,i,
 integrated by `BloodPass.relax_pieces` (EXCHANGE_PIECES equal pieces, each the exact exponential step, so oxygen is
-conserved to rounding), with the oxygen uptake U_i = Q_i (C(P_in,i) - C(P_out,i)) and the venous tension P_out,i.
-Cell c of the territory receives G_i w_c (Pstar_i - P_c) with the effective capillary tension
-Pstar_i = Pbar_i + U_i / G_i, which sums over the territory to exactly U_i;
-the solver linearizes U_i in Pbar_i at the last iteration (solver.py), which has the same fixed point.
+conserved to rounding). The cell takes U_c = q_c (C(P_in,i) - C(P_out,c)) from its blood, negative where the cell is
+above the incoming blood (it loads its blood; that oxygen leaves to the vein). A clipped territory keeps its full flow
+and conductance on the cells it holds. The venous blood of the tip is the content mix of its cells' outflows. The
+solver linearizes U_c per cell at the last iteration (a diagonal term, solver.py), which has the same fixed point.
 
 G_i = k_L rho_L V_i: the conductance per capillary length times the capillary length rho_L V_i of the territory (V_i
 its volume). With `sizing="anatomy"`, V_i = N_i L_C / rho_L and this is k_L N_i L_C (N_i = Q_i / Q_C capillaries of
 length L_C); with `sizing="perfusion"` (V_i = Q_i / perfusion) the length is the one that the density implies for the
-volume, so only k_L rho_L and V_i matter, as the spec states. A territory that the grid clips keeps its G_i (all
-capillaries still carry the blood) on its remaining cells.
+volume, so only k_L rho_L and V_i matter, as the spec states.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from greens import Resistance
+from scipy.interpolate import CubicSpline
 
 from .blood import BloodPass
 from .physics import FLOW_TO_UM3_PER_S, wall_resistance
@@ -42,11 +44,12 @@ from .physics import FLOW_TO_UM3_PER_S, wall_resistance
 GROW_START = 1.25
 GROW_STEP = 1.5
 # Pieces of the capillary integration (equal pieces, each the exact exponential step of BloodPass). Measured against
-# scipy's ODE solution for P_in 20 to 75, Pbar 0 to 60 mmHg and G / (Q dC/dP) 0.5 to 30: worst uptake error 19 percent
+# scipy's ODE solution for P_in 20 to 75, P_cell 0 to 60 mmHg and G / (Q dC/dP) 0.5 to 30: worst uptake error 19 percent
 # with 1 piece, 0.73 with 8, 0.20 with 16, 0.053 with 32 percent.
 EXCHANGE_PIECES = 16
-# Step (mmHg) of the difference quotient that gives the slope of the capillary uptake against the territory mean.
-EXCHANGE_STEP = 0.01
+# Tension nodes per tip of the table that `exchange` interpolates to the cells (equally spaced over the range of the
+# cell tensions of the iteration; the spline error against direct balances is tested).
+EXCHANGE_NODES = 257
 # A warning is issued for territories of fewer cells than this (a ball of 8 cells is a 2 x 2 x 2 block).
 MIN_TERRITORY_CELLS = 8
 
@@ -142,10 +145,11 @@ class Territories:
         held: Number of cells it holds (fewer when the grid has no more free cell, or the ball is clipped by it; 0 for
             a tip outside the grid).
         conductance: G_i (U/mmHg); 0 where the territory holds no cell.
-        tip, cell, weight: One entry per (tip, cell) pair: tip index, flat cell index and weight w_c (the weights of
-            a tip sum to 1).
+        tip, cell: One entry per (tip, cell) pair: tip index and flat cell index. Every cell of a territory has the
+            weight w_c = 1 / held.
         owner: Lowest tip index of each cell, -1 outside every territory; int32, grid shape (display only: balls
             may overlap).
+        inside: True for a tip whose node lies inside the grid (the others get no cell), shape (ntip,).
     """
 
     node: np.ndarray
@@ -158,7 +162,6 @@ class Territories:
     conductance: np.ndarray
     tip: np.ndarray
     cell: np.ndarray
-    weight: np.ndarray
     owner: np.ndarray
     inside: np.ndarray
 
@@ -242,8 +245,8 @@ def territories(
             (((origin[a] + (axes[a] + 0.5) * h - pos[i, a]) ** 2).reshape(np.roll([-1, 1, 1], a)))
             for a in range(3)
         )
-        inside = [(axes[a] >= 0) & (axes[a] <= last[a]) for a in range(3)]
-        ok = inside[0][:, None, None] & inside[1][None, :, None] & inside[2][None, None, :]
+        in_grid = [(axes[a] >= 0) & (axes[a] <= last[a]) for a in range(3)]
+        ok = in_grid[0][:, None, None] & in_grid[1][None, :, None] & in_grid[2][None, None, :]
         flat = (axes[0][:, None, None] * ny + axes[1][None, :, None]) * nz + axes[2][None, None, :]
         flat = np.where(ok, flat, -1)
         return d2.ravel(), flat.ravel(), np.where(ok, lumen[np.maximum(flat, 0)], False).ravel()
@@ -298,54 +301,68 @@ def territories(
                 break
             radius = np.where(settled, radius, np.minimum(radius * GROW_STEP, see_all))
     held = np.bincount(tip, minlength=ntip)
-    weight = 1.0 / held[tip]
     owner = np.full(int(np.prod(shape)), -1, dtype=np.int32)
     owner[cell[::-1]] = tip[::-1]  # the lowest tip index is written last
     g = params.conductance(resistance, d_alpha) * rho * volume
     return Territories(
-        node, flow, hd, count, volume, wanted, held, np.where(held > 0, g, 0.0), tip, cell, weight,
+        node, flow, hd, count, volume, wanted, held, np.where(held > 0, g, 0.0), tip, cell,
         owner.reshape(shape), inside,
     )
 
 
 def exchange(
-    terr: Territories, bp: BloodPass, f_out: np.ndarray, pbar: np.ndarray
+    terr: Territories, bp: BloodPass, f_out: np.ndarray, p_cell: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Blood balance of every capillary compartment against the territory-mean tissue tension.
+    """Per-cell capillary blood balance of every (tip, cell) pair.
+
+    The cell of weight w_c in the territory of tip i receives the share q_c = Q_i w_c of the tip's blood (tension
+    P_in,i, hematocrit H_i) with the conductance share g_c = G_i w_c and exchanges with its own tissue tension P_c
+    only: q_c dC/ds = -g_c (P_b - P_c), integrated in EXCHANGE_PIECES exact pieces (`BloodPass.relax_pieces`). Its
+    uptake is U_c = q_c (C(P_in,i) - C(P_out,c)); it is negative where the cell is above the incoming blood (the cell
+    loads its blood), and its size is bounded by the blood that reaches the cell. The venous blood of the tip is the
+    mix of its cells' outflows, content C(P_in,i) - sum_c U_c / Q_i. All cells of a tip share q_c, g_c, P_in and H, so
+    U_c is one smooth function of P_c per tip: it is solved on EXCHANGE_NODES equally spaced tensions per tip (about
+    350 x 257 balances per call, 0.93 s on the real tree, instead of one direct pass over its 897,384 pairs, 22 s)
+    and interpolated by a cubic spline to the cells (the value and its derivative, the slope A_c = -dU_c/dP_c
+    clipped to [0, g_c]). Oxygen is conserved to rounding: the cell uptakes sum to the tip uptake and the venous
+    content is derived from that sum.
+
+    Accuracy (tested against direct balances): the error is below 6.9e-5 of q_c (C(80) - C(0)) for cell tensions 0
+    to 80 mmHg and G / (q_c dC/dP) 0.3 to 40, almost all of it in the nearly linear part below the content kink at
+    0.1 P50 (own measurement 4.6e-5); above 12 mmHg it is 2e-10 (linear interpolation: 8e-6). Two limits: the error
+    is relative to the full content range, so for a tip whose own inlet is hypoxic (0.5 to 5 mmHg) it can reach 13%
+    of what its blood carries; and the table range is global (lowest to highest cell tension over all cells of all
+    tips), so one extreme cell coarsens every tip's table.
 
     Args:
         terr: The territories.
         bp: The blood pass whose last run produced `f_out`.
         f_out: Oxygen flux leaving every blood piece in that run (U), shape (npiece,).
-        pbar: Territory-mean tissue tension Pbar_i of every tip (mmHg); ignored (the inlet tension is used) for a tip
-            without cells.
+        p_cell: Tissue tension of the cell of every (tip, cell) pair (mmHg), shape (npair,).
 
     Returns:
-        (p_in, p_out, uptake, pstar, slope), each of shape (ntip,): the tension entering the compartment (mmHg), the
-        venous tension leaving it (mmHg), the oxygen uptake U_i = Q_i (C(P_in) - C(P_out)) (U), the effective
-        capillary tension Pstar_i = Pbar_i + U_i / G_i (mmHg; the inlet tension where G_i = 0) and the slope
-        A_i = -dU_i/dPbar_i in U/mmHg (a difference quotient over EXCHANGE_STEP, clipped to [0, G_i]; the solver
-        linearizes the uptake with it).
+        (p_in, p_out, uptake, u_cell, slope): the tension entering every tip (mmHg), its venous tension (mmHg; the
+        entering tension for a tip without cells) and its uptake sum U_c (U), each of shape (ntip,); and for every
+        pair the cell uptake U_c (U) and the slope A_c (U/mmHg), each of shape (npair,).
     """
     last = bp.first + bp.pieces - 1  # last piece of every segment
     flux = np.bincount(bp.node_to, weights=f_out[last], minlength=bp.nnode)[terr.node]
-    p_in = bp.blood.po2(flux / terr.flow, terr.hd)
-    pbar = np.where(terr.held > 0, pbar, p_in)
-    g, blood = terr.conductance, bp.blood
-
-    def uptake_at(p_cell: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Venous tension and uptake for the territory mean p_cell.
-
-        Args:
-            p_cell: Territory-mean tissue tension of every tip (mmHg), shape (ntip,).
-
-        Returns:
-            (venous tension (mmHg), uptake (U)), each of shape (ntip,).
-        """
-        p_out = bp.relax_pieces(terr.flow, terr.hd, p_in, g, p_cell, EXCHANGE_PIECES)
-        return p_out, terr.flow * (blood.content(p_in, terr.hd) - blood.content(p_out, terr.hd))
-
-    p_out, uptake = uptake_at(pbar)
-    slope = np.clip((uptake - uptake_at(pbar + EXCHANGE_STEP)[1]) / EXCHANGE_STEP, 0.0, g)
-    pstar = np.where(g > 0.0, pbar + uptake / np.where(g > 0.0, g, 1.0), p_in)
-    return p_in, p_out, uptake, pstar, slope
+    blood, ntip = bp.blood, len(terr.node)
+    p_in = blood.po2(flux / terr.flow, terr.hd)
+    share = 1.0 / np.maximum(terr.held, 1)  # w_c of the cells of every tip
+    lo, hi = (p_cell.min() - 0.5, p_cell.max() + 0.5) if len(p_cell) else (0.0, 1.0)
+    nodes = np.linspace(lo, hi, EXCHANGE_NODES)
+    grid = np.tile(nodes, ntip)  # tension nodes, tip-major
+    on_tip = np.repeat(np.arange(ntip), EXCHANGE_NODES)
+    q_c, hd, p_0 = (terr.flow * share)[on_tip], terr.hd[on_tip], p_in[on_tip]
+    p_out = bp.relax_pieces(q_c, hd, p_0, (terr.conductance * share)[on_tip], grid, EXCHANGE_PIECES)
+    table = (q_c * (blood.content(p_0, hd) - blood.content(p_out, hd))).reshape(ntip, EXCHANGE_NODES)
+    coef = CubicSpline(nodes, table.T, axis=0).c  # (4, nodes - 1, ntip)
+    k = np.clip(np.searchsorted(nodes, p_cell, side="right") - 1, 0, EXCHANGE_NODES - 2)
+    c0, c1, c2, c3 = coef[:, k, terr.tip]
+    dx = p_cell - nodes[k]
+    u_cell = ((c0 * dx + c1) * dx + c2) * dx + c3
+    slope = np.clip(-((3.0 * c0 * dx + 2.0 * c1) * dx + c2), 0.0, terr.conductance[terr.tip] * share[terr.tip])
+    uptake = np.bincount(terr.tip, weights=u_cell, minlength=ntip)
+    mix = blood.po2(blood.content(p_in, terr.hd) - uptake / terr.flow, terr.hd)
+    return p_in, np.where(terr.held > 0, mix, p_in), uptake, u_cell, slope

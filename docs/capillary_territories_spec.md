@@ -1,10 +1,14 @@
 # Spec: lumped capillary territories per vessel tip (grid solver)
 
-Status: built 2026-11-18 (`oxygen_field/capillary.py`, `solve(..., capillary=...)`, tests `tests/test_oxygen_capillary.py`), reviewed and fixed, committed bfef84a with ONE capillary balance per territory.
-Owner decision of 2026-11-19: replace it by the per-cell blood balance of Model items 4 and 5 below (rebuild in
-progress). Standing deviations from the first text: G_i = k_L rho_L V_i (implied capillary length 452 um with
-perfusion sizing); 16 pieces per balance; a tip outside the grid gets no territory.
-Sources: `docs/oxygen_literature_notes.md` sections 4 and 10 (Arciero group, Fritz 2022), `docs/oxygen_modeling_notes.md`.
+Status: built 2026-11-18 (`oxygen_field/capillary.py`, `solve(..., capillary=...)`, tests
+`tests/test_oxygen_capillary.py`), reviewed and fixed, committed bfef84a with ONE capillary balance per territory.
+Owner decision of 2026-11-19: replaced by the per-cell blood balance of Model items 4 and 5 below (built 2026-11-19,
+awaiting review; the per-cell uptake is solved on a 257-node table per tip and cubic-spline interpolated to the cells,
+max error 6.9e-5 of q_c times the content range, almost all of it below the content kink; a diagonal linearization per
+cell; `FieldResult.capillary_source`). Standing deviations from the first text: G_i = k_L rho_L V_i (implied capillary
+length 452 um with perfusion sizing); 16 pieces per balance; a tip outside the grid gets no territory.
+Sources: `docs/oxygen_literature_notes.md` sections 4 and 10 (Arciero group, Fritz 2022),
+`docs/oxygen_modeling_notes.md`.
 
 ## Why
 Grid solver, whole tree, owner parameters, tissue within 150 um of a vessel wall (2026-11-18): blood inflow is
@@ -34,7 +38,8 @@ For tip i with flow Q_i, discharge hematocrit H_i and blood tension P_in,i (from
    until every tip holds round(V_i / cell volume) cells or the grid has no free cell within reach. Every cell of a
    territory has the same weight. Alternative shape `"balls"`: the ball around the tip whose non-lumen cells have
    volume V_i; balls may overlap and their exchange terms add. Measured on the real tree at 14 ml/100 ml/min with the
-   solver (50 um cells): the grown territories hold 112.2 mm3, the balls cover 83.7 mm3, which is why "grown" is the default. A tip whose node lies outside the grid gets no
+   solver (50 um cells): the grown territories hold 112.2 mm3, the balls cover 83.7 mm3, which is why "grown" is the
+   default. A tip whose node lies outside the grid gets no
    territory in either shape (no cell, conductance 0, its blood leaves unchanged) and is named in the clipped warning.
 3. Exchange conductance of the compartment, G_i = k_L * N_i * L_C (cm3 O2/s/mmHg): L_C is the capillary length and
    k_L the conductance per capillary length between capillary blood and the mean of its tissue sleeve. k_L combines in

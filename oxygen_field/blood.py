@@ -129,7 +129,14 @@ class BloodPass:
         blood, d, slope_in = self.blood, p_in - p_cell, self.blood.slope(p_in, hd)
 
         def relaxation(x: np.ndarray) -> np.ndarray:
-            """z at the trial tension x."""
+            """z at the trial tension x.
+
+            Args:
+                x: Trial tension leaving the piece (mmHg), shape (n,).
+
+            Returns:
+                G / (Q S) with the secant slope S over [x, P_in], shape (n,).
+            """
             dp = p_in - x
             small = np.abs(dp) < 1.0e-3
             simpson = (slope_in + 4.0 * blood.slope(0.5 * (p_in + x), hd) + blood.slope(x, hd)) / 6.0
@@ -137,7 +144,14 @@ class BloodPass:
             return g / (q * np.where(small, simpson, secant))
 
         def phi(x: np.ndarray) -> np.ndarray:
-            """Residual of the relaxation equation at the trial tension x."""
+            """Residual of the relaxation equation at the trial tension x.
+
+            Args:
+                x: Trial tension leaving the piece (mmHg), shape (n,).
+
+            Returns:
+                x - P_cell - (P_in - P_cell) exp(-z(x)), shape (n,).
+            """
             return x - p_cell - d * np.exp(-relaxation(x))
 
         a, b = np.minimum(p_in, p_cell), np.maximum(p_in, p_cell)

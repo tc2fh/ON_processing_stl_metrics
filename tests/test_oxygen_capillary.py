@@ -172,7 +172,11 @@ def test_parameters_reject_unknown_strings_and_bad_numbers() -> None:
 @pytest.mark.parametrize("density", [160.0, 300.0, 500.0, 1.0e4])
 def test_conductance_matches_a_resolved_krogh_cylinder(density: float) -> None:
     """k_L = 1 / (K + sleeve resistance): the sleeve resistance of the closed form against a boundary value problem
-    for D alpha (P'' + P'/r) = M with P(a) = 0 and P'(b) = 0, averaged over the sleeve area on 20,000 points."""
+    for D alpha (P'' + P'/r) = M with P(a) = 0 and P'(b) = 0, averaged over the sleeve area on 20,000 points.
+
+    Args:
+        density: Capillary length density (mm/mm3).
+    """
     prm = CapillaryParams(length_density=density)
     a, b = prm.diameter / 2.0, 1.0 / np.sqrt(np.pi * density * 1.0e-6)
     m = 1.0e-3
@@ -205,7 +209,11 @@ def test_territories_grown_match_the_literal_order_rule_with_and_without_a_bound
 ) -> None:
     """The spec's order rule implemented literally on the whole grid (brute force) gives the same cells for every tip
     as `territories`, whatever the starting search radius: a tiny one (many growth rounds) and a huge one (no bound)
-    give the identical territories, so the bound only saves work. Tips on cell centers make exact distance ties."""
+    give the identical territories, so the bound only saves work. Tips on cell centers make exact distance ties.
+
+    Args:
+        monkeypatch: pytest fixture.
+    """
     for seed in range(4):
         pos, wanted, lumen = random_tips(seed)
         if seed == 3:
@@ -218,15 +226,14 @@ def test_territories_grown_match_the_literal_order_rule_with_and_without_a_bound
         assert (terr.held == wanted).all()
 
 
-def test_grown_territories_do_not_overlap_have_unit_weights_and_exclude_lumen() -> None:
-    """Every cell belongs to at most one tip, each territory holds its cell count, its weights sum to 1, no lumen
-    cell is taken and the display array names the owner."""
+def test_grown_territories_do_not_overlap_have_their_cell_count_and_exclude_lumen() -> None:
+    """Every cell belongs to at most one tip, each territory holds its cell count, no lumen cell
+    is taken and the display array names the owner."""
     pos, wanted, lumen = random_tips(1)
     terr = build(CapillaryParams(), pos, wanted, lumen, SHAPE)
     assert len(np.unique(terr.cell)) == len(terr.cell) and (terr.held == wanted).all()
     assert not lumen.ravel()[terr.cell].any()
-    assert np.allclose(np.bincount(terr.tip, weights=terr.weight), 1.0)
-    assert np.allclose(terr.weight, 1.0 / terr.held[terr.tip])  # equal weights
+    assert (np.bincount(terr.tip) == terr.held).all()
     assert (terr.owner.ravel()[terr.cell] == terr.tip).all() and (terr.owner >= 0).sum() == len(terr.cell)
 
 
@@ -242,8 +249,7 @@ def test_balls_hold_the_nearest_cells_may_overlap_and_exclude_lumen() -> None:
         outside = np.setdiff1d(np.flatnonzero(~lumen.ravel()), cells)
         assert d2[i, cells].max() <= d2[i, outside].min()
     assert len(np.unique(terr.cell)) < len(terr.cell)
-    assert np.allclose(np.bincount(terr.tip, weights=terr.weight), 1.0)
-    assert np.allclose(terr.weight, 1.0 / terr.held[terr.tip])
+    assert (np.bincount(terr.tip) == terr.held).all()
     shared = np.intersect1d(*per_tip(terr)[:2])
     assert len(shared) > 0 and (terr.owner.ravel()[shared] == 0).all()
 
@@ -304,7 +310,10 @@ def test_one_compartment_in_a_closed_box_matches_the_one_dimensional_capillary_e
     scipy gives the uptake U(P_t), and uptake = consumption M0 P_t / (P_t + Km) V fixes P_t (brentq). The solver
     must give that tension in every cell, that uptake and that venous tension, and conserve oxygen. Two regimes:
     blood that equilibrates with the tissue (G / (Q dC/dP) of order 1000) and blood that does not (order 1; the
-    clipped territory keeps its full G, a tissue tension just below the blood).
+    clipped territory keeps its full G, a tissue tension just below the blood). With uniform tissue every cell has
+    the same balance, so the per-cell model gives the per-territory answer of commit bfef84a (checked by running both):
+    equilibrated P_t 33.54732 mmHg, capillary uptake 2.056338e-9 cm3/s, 14 outer iterations; short of equilibrium
+    P_t 72.83007, uptake 2.359745e-9, venous 73.4316 (entering 75), 6 iterations; identical to 7 digits.
 
     Args:
         flow: Blood flow into the tip (nl/min).
@@ -343,7 +352,7 @@ def test_one_compartment_in_a_closed_box_matches_the_one_dimensional_capillary_e
     assert r.tip_po2_venous[0] == pytest.approx(p_out, abs=2e-3 * 75.0) and 0.1 < p_t < 74.0
     assert regime != "short" or 1.0e-3 * q * blood.slope(75.0, hd) < g < 3.0 * q * blood.slope(75.0, hd)
     assert p_t - 1e-3 <= r.tip_po2_venous[0] <= r.tip_po2_in[0]  # the blood is above the tissue here
-    assert r.consumption == pytest.approx(r.uptake + r.capillary_uptake, rel=1e-6)
+    assert r.consumption == pytest.approx(r.uptake + r.capillary_uptake, rel=1e-6, abs=0.0)
     assert abs(r.uptake) < 1e-6 * r.capillary_uptake
     assert r.venous_outflow == pytest.approx(r.outflow - r.capillary_uptake)
 
@@ -369,8 +378,14 @@ def branching_tree(seed: int) -> tuple:
 @pytest.mark.parametrize("seed", [0, 1])
 def test_oxygen_is_conserved_on_a_random_branching_network(shape: str, seed: int) -> None:
     """Vessel uptake + capillary uptake = consumption to 1e-6 relative, inflow - venous outflow equals the uptakes,
-    the tip uptakes add up, the venous tension lies between the tension entering the tip and the territory mean
-    (grown territories; the tissue may be above or below the blood), tissue tension is nowhere negative."""
+    the tip uptakes and the per-cell sources add up, the venous tension lies between the lowest cell tension (or the
+    entering tension if lower) and the highest (grown territories; the tissue may be above or below the blood), and
+    is below the entering tension when no cell of the territory is above it; tissue tension is nowhere negative.
+
+    Args:
+        shape: Territory shape.
+        seed: Random seed of the network.
+    """
     net, fr = branching_tree(seed)
     r = solve(
         net, fr, NERVE, spacing=25.0, box=((0.0,) * 3, (400.0,) * 3), device="cpu", inlet_po2=75.0, tol=1e-7,
@@ -378,15 +393,21 @@ def test_oxygen_is_conserved_on_a_random_branching_network(shape: str, seed: int
         capillary=CapillaryParams(shape=shape, perfusion=40.0, length_density=300.0),
     )  # fmt: skip
     assert r.converged and len(r.tip_node) == 4 and r.capillary_uptake > 0.0
-    assert r.consumption == pytest.approx(r.uptake + r.capillary_uptake, rel=1e-6)
-    assert r.inflow - r.venous_outflow == pytest.approx(r.uptake + r.capillary_uptake - r.junction_source, rel=1e-6)
-    assert r.tip_uptake.sum() == pytest.approx(r.capillary_uptake, rel=1e-12)
+    assert r.consumption == pytest.approx(r.uptake + r.capillary_uptake, rel=1e-6, abs=0.0)
+    balance = r.uptake + r.capillary_uptake - r.junction_source
+    assert r.inflow - r.venous_outflow == pytest.approx(balance, rel=1e-6, abs=0.0)
+    assert r.tip_uptake.sum() == pytest.approx(r.capillary_uptake, rel=1e-12, abs=0.0)
     assert (r.tip_po2_venous > 0.0).all() and np.nanmin(r.po2) >= 0.0 and (r.territory >= 0).sum() > 0
     assert not any("fewer than" in w for w in r.warnings)  # every territory holds at least 8 cells
+    assert r.capillary_source.sum() == pytest.approx(r.capillary_uptake, rel=1e-12, abs=0.0)
+    assert (r.capillary_source[r.territory < 0] == 0.0).all()
     if shape == "grown":
-        mean = np.array([r.po2[r.territory == i].mean() for i in range(4)])
-        lo, hi = np.minimum(r.tip_po2_in, mean), np.maximum(r.tip_po2_in, mean)
+        low = np.array([r.po2[r.territory == i].min() for i in range(4)])
+        high = np.array([r.po2[r.territory == i].max() for i in range(4)])
+        lo, hi = np.minimum(r.tip_po2_in, low), np.maximum(r.tip_po2_in, high)
         assert ((r.tip_po2_venous >= lo - 1e-9) & (r.tip_po2_venous <= hi + 1e-9)).all()
+        below = high < r.tip_po2_in
+        assert (r.tip_po2_venous[below] <= r.tip_po2_in[below] + 1e-9).all()
 
 
 def test_no_capillary_is_the_default_and_adds_nothing() -> None:
@@ -427,34 +448,57 @@ def test_tip_sums_are_conserved_with_different_hematocrits_and_a_tip_fed_by_two_
         balance_tol=1e-7, linear_rtol=1e-10, capillary=CapillaryParams(perfusion=40.0),
     )  # fmt: skip
     assert r.converged and r.tip_node.tolist() == [4, 5]
+    assert r.capillary_source.sum() == pytest.approx(r.capillary_uptake, rel=1e-12, abs=0.0)
     q = np.abs(net.q)
     hd = np.array([(q[[3, 4]] * net.hd[[3, 4]]).sum() / q[[3, 4]].sum(), net.hd[5]])
     flow_nl = np.array([q[3] + q[4], q[5]])
     assert np.allclose(r.tip_flow, flow_nl) and np.allclose(hd, [0.86 / 2.2, 0.4])
     blood, qs = Blood(NERVE), flow_nl * FLOW_TO_UM3_PER_S
-    assert (qs * blood.content(r.tip_po2_in, hd)).sum() * 1e-12 == pytest.approx(r.outflow, rel=1e-9)
-    assert (qs * blood.content(r.tip_po2_venous, hd)).sum() * 1e-12 == pytest.approx(r.venous_outflow, rel=1e-9)
+    assert (qs * blood.content(r.tip_po2_in, hd)).sum() * 1e-12 == pytest.approx(r.outflow, rel=1e-9, abs=0.0)
+    venous = (qs * blood.content(r.tip_po2_venous, hd)).sum() * 1e-12
+    assert venous == pytest.approx(r.venous_outflow, rel=1e-9, abs=0.0)
     assert (r.tip_po2_in < 74.0).all() and (r.tip_po2_venous < r.tip_po2_in).all()
-    assert r.inflow - r.venous_outflow == pytest.approx(r.uptake + r.capillary_uptake - r.junction_source, rel=1e-6)
+    # direct balances from each tip's own hematocrit, flow share and conductance share on the cells of its territory
+    k_l = CapillaryParams().conductance(Resistance(), NERVE.diff * 1.0e8)
+    bp = BloodPass(blood, np.array([0]), np.array([1]), np.array([1.0]), np.array([0.4]), np.array([1]), 75.0)
+    for i in range(2):
+        cells = r.territory == i
+        n = int(cells.sum())
+        assert n == r.tip_cells[i]
+        p_out = bp.relax_pieces(
+            np.full(n, qs[i] / n), np.full(n, hd[i]), np.full(n, r.tip_po2_in[i]),
+            np.full(n, k_l * 300.0e-6 * r.tip_volume[i] / n), r.po2[cells], cap.EXCHANGE_PIECES,
+        )  # fmt: skip
+        direct = qs[i] / n * (blood.content(r.tip_po2_in[i], hd[i]) - blood.content(p_out, hd[i]))
+        scale = qs[i] / n * float(blood.content(80.0, hd[i]) - blood.content(0.0, hd[i]))
+        assert np.abs(r.capillary_source[cells] * 1e12 - direct).max() < 1e-4 * scale
+        assert r.tip_uptake[i] * 1e12 == pytest.approx(direct.sum(), rel=1e-3)
+    balance = r.uptake + r.capillary_uptake - r.junction_source
+    assert r.inflow - r.venous_outflow == pytest.approx(balance, rel=1e-6, abs=0.0)
 
 
 @pytest.mark.parametrize("shape", ["grown", "balls"])
-def test_a_tip_outside_the_grid_has_no_territory_does_not_block_convergence_and_is_named(shape: str) -> None:
-    """One vessel whose tip lies outside the explicit box: in both shapes the tip gets no cell, its blood leaves
-    unchanged (venous = entering tension, no capillary uptake), the run converges, the warning names the tip outside
-    the grid; with a second tip inside the box the outside one still takes nothing and the other holds its cells.
+@pytest.mark.parametrize("far", [(0.0, 0.0, 300.0), (0.0, 0.0, -300.0), (300.0, 0.0, 50.0), (-300.0, 0.0, 50.0)])
+def test_a_tip_outside_the_grid_has_no_territory_does_not_block_convergence_and_is_named(
+    shape: str, far: tuple
+) -> None:
+    """One vessel whose tip lies outside the explicit box (above or below the z faces, beyond or before the x
+    faces): in both shapes the tip gets no cell, its blood leaves unchanged (venous = entering tension, no capillary
+    uptake), the run converges, the warning names the tip outside the grid; with a second tip inside the box the
+    outside one still takes nothing and the other holds its cells.
 
     Args:
         shape: Territory shape.
+        far: Coordinates of the tip outside the box (um).
     """
-    net, fr = make_vessels([[0.0, 0.0, 0.0], [0.0, 0.0, 300.0]], [[0, 1]], 8.0, 0.5)
+    net, fr = make_vessels([[0.0, 0.0, 0.0], list(far)], [[0, 1]], 8.0, 0.5)
     kw = {"spacing": H, "box": ((-125.0,) * 2 + (-50.0,), (125.0,) * 2 + (150.0,)), "device": "cpu", "params": NERVE}
     r = solve(net, fr, capillary=CapillaryParams(shape=shape, perfusion=14.0), **kw)
     assert r.converged and r.tip_cells.tolist() == [0] and (r.territory == -1).all()
     assert r.tip_po2_venous[0] == r.tip_po2_in[0] and r.capillary_uptake == 0.0
     assert any("outside the grid" in w for w in r.warnings)
     net, fr = make_vessels(
-        [[0.0, 0.0, 0.0], [0.0, 0.0, 100.0], [0.0, 0.0, 300.0], [60.0, 0.0, 120.0]], [[0, 1], [1, 2], [1, 3]], 8.0,
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 100.0], list(far), [60.0, 0.0, 120.0]], [[0, 1], [1, 2], [1, 3]], 8.0,
         [1.0, 0.5, 0.5],
     )
     r = solve(net, fr, capillary=CapillaryParams(shape=shape, perfusion=14.0), **kw)
@@ -503,50 +547,133 @@ def test_capillary_integration_matches_the_ode_over_the_real_range() -> None:
     assert worst < 5.0e-3
 
 
-@pytest.mark.parametrize("z", [0.3, 1.0, 5.0, 25.0])
-def test_exchange_uptake_and_slope_match_the_ode(z: float) -> None:
-    """`exchange` against scipy: the uptake within 0.5 percent, the slope A = -dU/dPbar (checked against a central
-    difference of the ODE uptake, 3 percent) inside (0, G), the effective tension Pbar + U / G, the venous tension
-    between Pbar and P_in.
+def pair_setup(z: float, n_cells: int = 6) -> tuple:
+    """One tip (20 nl/min, hematocrit 0.4, 6 cells) whose blood reaches it at 40 mmHg, and the per-cell shares.
 
     Args:
-        z: G / (Q dC/dP) at the entering tension.
+        z: g_c / (q_c dC/dP) at the entering tension (the same for every cell of the tip).
+        n_cells: Cells of the territory.
+
+    Returns:
+        (Territories, BloodPass, f_out, reference function of the cell tension giving the ODE uptake (U), q_c, g_c).
     """
     bp, pos = star(np.array([[300.0, 200.0, 100.0]]), [20.0])
-    terr = cap.territories(
-        CapillaryParams(), bp, pos, Resistance(), D_ALPHA, np.zeros(10**6, bool), np.zeros(3), (100, 100, 100), H
-    )
-    blood, p_tip, pbar = bp.blood, 40.0, 12.0
-    terr.conductance[:] = z * terr.flow * float(blood.slope(p_tip, 0.4))
+    lumen = np.zeros(10**6, bool)
+    terr = cap.territories(CapillaryParams(), bp, pos, Resistance(), D_ALPHA, lumen, np.zeros(3), (100, 100, 100), H)
+    terr.tip, terr.cell = terr.tip[:n_cells], terr.cell[:n_cells]
+    terr.held[:] = n_cells
+    blood, p_tip = bp.blood, 40.0
+    q_c = terr.flow[0] / n_cells
+    g_c = z * q_c * float(blood.slope(p_tip, 0.4))
+    terr.conductance[:] = g_c * n_cells
     f_out = np.array([terr.flow[0] * float(blood.content(p_tip, 0.4))])
-    p_in, p_out, uptake, pstar, slope = cap.exchange(terr, bp, f_out, np.array([pbar]))
-    assert p_in[0] == pytest.approx(p_tip, abs=1e-9)
 
-    def reference(p_cell: float) -> float:
-        """Uptake of scipy's ODE solution.
+    def reference(p_c: float) -> float:
+        """Uptake of one cell from scipy's ODE solution.
 
         Args:
-            p_cell: Tissue tension (mmHg).
+            p_c: Tissue tension of the cell (mmHg).
 
         Returns:
             Uptake (U).
         """
         sol = solve_ivp(
-            lambda _, p: -terr.conductance[0] * (p - p_cell) / (terr.flow[0] * blood.slope(p, 0.4)), [0.0, 1.0],
-            [p_tip], rtol=1e-11, atol=1e-12, method="LSODA",
+            lambda _, p: -g_c * (p - p_c) / (q_c * blood.slope(p, 0.4)), [0.0, 1.0], [p_tip], rtol=1e-11, atol=1e-12,
+            method="LSODA",
         )
-        return terr.flow[0] * float(blood.content(p_tip, 0.4) - blood.content(sol.y[0, -1], 0.4))
+        return q_c * float(blood.content(p_tip, 0.4) - blood.content(sol.y[0, -1], 0.4))
 
-    assert uptake[0] == pytest.approx(reference(pbar), rel=5e-3)
-    assert slope[0] == pytest.approx(-(reference(pbar + 0.5) - reference(pbar - 0.5)), rel=3e-2)
-    assert 0.0 < slope[0] < terr.conductance[0]
-    assert pstar[0] == pytest.approx(pbar + uptake[0] / terr.conductance[0]) and pbar - 1e-9 <= p_out[0] < p_tip
+    return terr, bp, f_out, reference, q_c, g_c
 
 
-def test_the_change_of_the_effective_capillary_tension_blocks_convergence(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The outer iteration's stopping test includes the effective capillary tension: with `exchange` wrapped to
-    report a tension that alternates by 1 mmHg (a change that never dies out) the run does not converge, without the
-    wrapper it does.
+@pytest.mark.parametrize("z", [0.3, 1.0, 5.0, 25.0])
+def test_exchange_per_cell_matches_the_ode_including_a_cell_hotter_than_the_inlet(z: float) -> None:
+    """`exchange` against scipy for every cell of a tip, tissue tensions from 2 to 70 mmHg (inlet 40, so the two
+    hottest cells load their blood): cell uptake within 5e-4 of q_c times the content range, slope A_c = -dU_c/dP_c
+    against a central difference of the ODE (3 percent, in [0, g_c]), tip uptake the sum of the cells, venous content
+    the entering content minus the uptake per flow.
+
+    Args:
+        z: g_c / (q_c dC/dP) at the entering tension.
+    """
+    terr, bp, f_out, reference, q_c, g_c = pair_setup(z)
+    blood = bp.blood
+    p_cell = np.array([2.0, 12.0, 25.0, 39.0, 55.0, 70.0])
+    p_in, p_out, uptake, u_cell, slope = cap.exchange(terr, bp, f_out, p_cell)
+    assert p_in[0] == pytest.approx(40.0, abs=1e-9)
+    scale = q_c * float(blood.content(40.0, 0.4) - blood.content(2.0, 0.4))
+    for c, p_c in enumerate(p_cell):
+        assert u_cell[c] == pytest.approx(reference(p_c), abs=5e-4 * scale)
+        assert slope[c] == pytest.approx(-(reference(p_c + 0.3) - reference(p_c - 0.3)) / 0.6, rel=3e-2)
+        assert 0.0 < slope[c] <= g_c
+    assert (u_cell[:4] > 0).all() and (u_cell[4:] < 0).all()
+    assert uptake[0] == pytest.approx(u_cell.sum())
+    content = blood.content(p_in[0], 0.4) - uptake[0] / terr.flow[0]
+    assert blood.content(p_out[0], 0.4) == pytest.approx(content, rel=1e-9, abs=0.0)
+
+
+def test_a_hot_cell_does_not_change_the_other_cells_and_loads_a_bounded_amount() -> None:
+    """No sideways transport: lifting the tissue tension of ONE cell far above the inlet leaves the other cells'
+    uptakes unchanged (to the interpolation accuracy), and the hot cell's negative uptake is bounded by q_c times the
+    content difference between its tension and the inlet tension (its blood cannot take up more)."""
+    terr, bp, f_out, _, q_c, _ = pair_setup(2.0)
+    blood = bp.blood
+    p_cell = np.array([10.0, 15.0, 20.0, 25.0, 30.0, 35.0])
+    base = cap.exchange(terr, bp, f_out, p_cell)[3]
+    hot = p_cell.copy()
+    hot[2] = 150.0
+    u = cap.exchange(terr, bp, f_out, hot)[3]
+    scale = q_c * float(blood.content(40.0, 0.4) - blood.content(10.0, 0.4))
+    assert np.abs(np.delete(u, 2) - np.delete(base, 2)).max() < 1e-4 * scale
+    bound = q_c * float(blood.content(40.0, 0.4) - blood.content(150.0, 0.4))
+    assert bound <= u[2] < 0.0
+
+
+def direct_uptake(bp: BloodPass, q_c: float, g_c: float, p_cell: np.ndarray) -> np.ndarray:
+    """Direct 16-piece balances (inlet 40 mmHg, hematocrit 0.4) of cells with the shares q_c and g_c.
+
+    Args:
+        bp: The blood pass (for `relax_pieces` and the blood curve).
+        q_c: Flow share of every cell (um3/s).
+        g_c: Conductance share of every cell (U/mmHg).
+        p_cell: Tissue tension of every cell (mmHg), shape (n,).
+
+    Returns:
+        The uptake of every cell (U), shape (n,).
+    """
+    n = len(p_cell)
+    p_out = bp.relax_pieces(
+        np.full(n, q_c), np.full(n, 0.4), np.full(n, 40.0), np.full(n, g_c), p_cell, cap.EXCHANGE_PIECES
+    )
+    return q_c * (bp.blood.content(40.0, 0.4) - bp.blood.content(p_out, 0.4))
+
+
+@pytest.mark.parametrize("z", [0.3, 5.0, 40.0])
+def test_the_table_interpolation_matches_direct_balances(z: float) -> None:
+    """The cell uptake interpolated from the per-tip table against direct `relax_pieces` balances of 400 random cells
+    (the table range is pinned to 0 to 80 mmHg by two of them), relative to q_c (C(80) - C(0)), for G / (q_c dC/dP)
+    of 0.3 to 40: over the whole range 0 to 80 below 1e-4 (measured worst of the cubic spline 4.6e-5, linear
+    interpolation 8.0e-5; the error sits in the nearly linear part below the content kink at 0.1 P50, and the
+    reviewer's wider scan gave 6.9e-5); for tensions 12 to 70 mmHg below 1e-7 (spline 2e-10, linear interpolation
+    8e-6, which this bound rejects).
+
+    Args:
+        z: G / (q_c dC/dP) at the entering tension.
+    """
+    terr, bp, f_out, _, q_c, g_c = pair_setup(z, n_cells=400)
+    scale = q_c * float(bp.blood.content(80.0, 0.4) - bp.blood.content(0.0, 0.4))
+    rng = np.random.default_rng(0)
+    for lo, hi, bound in ((0.0, 80.0, 1e-4), (12.0, 70.0, 1e-7)):
+        p_cell = rng.uniform(lo, hi, 400)
+        p_cell[:2] = (lo, hi)
+        u = cap.exchange(terr, bp, f_out, p_cell)[3]
+        assert np.abs(u - direct_uptake(bp, q_c, g_c, p_cell)).max() < bound * scale
+
+
+def test_the_change_of_the_venous_tension_blocks_convergence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The outer iteration's stopping test includes the venous tension of the tips: with `exchange` wrapped to
+    report a venous tension that alternates by 1 mmHg (a change that never dies out) the run does not converge,
+    without the wrapper it does.
 
     Args:
         monkeypatch: pytest fixture.
@@ -559,17 +686,17 @@ def test_the_change_of_the_effective_capillary_tension_blocks_convergence(monkey
     original, calls = solver_module.exchange, []
 
     def shifted(*args: object) -> tuple:
-        """`exchange` with an effective tension that alternates by 1 mmHg between calls.
+        """`exchange` with a venous tension that alternates by 1 mmHg between calls.
 
         Args:
             *args: Arguments of `exchange`.
 
         Returns:
-            The five results of `exchange`, the fourth shifted.
+            The five results of `exchange`, the second (venous tension) shifted.
         """
         out = list(original(*args))
         calls.append(1)
-        out[3] = out[3] + (1.0 if len(calls) % 2 else -1.0)
+        out[1] = out[1] + (1.0 if len(calls) % 2 else -1.0)
         return tuple(out)
 
     monkeypatch.setattr(solver_module, "exchange", shifted)
@@ -589,6 +716,10 @@ def test_relaxation_gives_the_same_field_and_territory_cells_consume() -> None:
     assert a.converged and b.converged
     assert np.allclose(a.po2, b.po2, rtol=1e-4, atol=1e-4, equal_nan=True)
     assert a.capillary_uptake == pytest.approx(b.capillary_uptake, rel=1e-4)
+    top = np.abs(a.capillary_source).max()
+    assert np.abs(a.capillary_source - b.capillary_source).max() < 1e-4 * top
+    for res in (a, b):  # the field is built from the last uptake, not from the (relaxed, lagged) linearization point
+        assert res.capillary_source.sum() == pytest.approx(res.capillary_uptake, rel=1e-12, abs=0.0)
     band = solve(net, fr, **kw).tissue
     assert a.tissue[a.territory >= 0].all() and (a.tissue & ~band).sum() > 0 and a.tissue.sum() > band.sum()
 
