@@ -1,0 +1,622 @@
+"""Tests of the lumped capillary territories of the grid oxygen solver (`oxygen_field.capillary`, spec
+docs/capillary_territories_spec.md).
+
+  - parameters: unknown strings and non-positive numbers raise;
+  - k_L: against a finely resolved Krogh cylinder (scipy.integrate.solve_bvp, independent of the closed form) and its
+    limits;
+  - territories: against brute-force implementations of the spec's order rule ("grown", including exact ties) and of
+    the ball rule, that the bounded search radius does not change the result (forced to very small and very large
+    starting radii), no overlap of grown regions, lumen cells excluded, overlap of balls, anatomy sizing, clipping
+    by the grid edge;
+  - the compartment in the solver: one compartment in a closed box with uniform tissue against the 1-D capillary
+    equation integrated with scipy (ladder item 2, equilibrated and short of equilibrium), oxygen conservation on a
+    random branching network for both shapes, a network with different hematocrits and a tip fed by two segments with
+    sums computed independently in the test, venous tension bounds, tips without cells (outside the grid) in both
+    shapes, the multi-piece capillary integration and the uptake slope against scipy, relax < 1, `capillary=None`
+    unchanged, GPU against CPU.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from greens import Resistance, SoluteParams
+from scipy.integrate import solve_bvp, solve_ivp
+from scipy.optimize import brentq
+
+from oxygen_field import CapillaryParams, solve
+from oxygen_field import capillary as cap
+from oxygen_field.blood import BloodPass
+from oxygen_field.physics import FLOW_TO_UM3_PER_S, Blood, wall_resistance
+from tests.test_oxygen_field import make_vessels
+
+D_ALPHA = SoluteParams().diff * 1.0e8
+H = 50.0
+NERVE = SoluteParams(p50=26.7, fn=2.7, diff=6e-10, tissparam=(1.5e-4, 10.5, 0.0))
+
+
+def star(tip_pos: np.ndarray, flow_nl: np.ndarray) -> tuple[BloodPass, np.ndarray]:
+    """Blood pass of one inflow node feeding every tip through its own segment (nodes: 0 inflow, 1.. the tips).
+
+    Args:
+        tip_pos: Tip coordinates (um), shape (ntip, 3).
+        flow_nl: Flow into every tip (nl/min), shape (ntip,).
+
+    Returns:
+        (BloodPass, node coordinates of shape (ntip + 1, 3)).
+    """
+    n = len(flow_nl)
+    pos = np.vstack([np.zeros(3), tip_pos])
+    bp = BloodPass(
+        Blood(SoluteParams()), np.zeros(n, int), np.arange(1, n + 1), np.asarray(flow_nl, float) * FLOW_TO_UM3_PER_S,
+        np.full(n, 0.4), np.ones(n, int), 75.0,
+    )  # fmt: skip
+    return bp, pos
+
+
+def build(
+    params: CapillaryParams, tip_pos: np.ndarray, cells_wanted: np.ndarray, lumen: np.ndarray, shape: tuple
+) -> cap.Territories:
+    """Territories of tips with flows that give the wanted cell counts under perfusion sizing at 14 ml/100 ml/min.
+
+    Args:
+        params: Capillary parameters.
+        tip_pos: Tip coordinates (um), shape (ntip, 3).
+        cells_wanted: Cells every territory should hold, shape (ntip,).
+        lumen: Lumen mask of the grid.
+        shape: Grid shape (origin 0, cell size H).
+
+    Returns:
+        The Territories.
+    """
+    bp, pos = star(tip_pos, cells_wanted * H**3 * 0.14 * 1.0e-6)  # um3 -> nl at 0.14 per min
+    return cap.territories(params, bp, pos, Resistance(), D_ALPHA, lumen.ravel(), np.zeros(3), shape, H)
+
+
+def centers(shape: tuple) -> np.ndarray:
+    """Cell centers of the grid with origin 0.
+
+    Args:
+        shape: Grid shape.
+
+    Returns:
+        Centers (um) in flat cell order, shape (ncell, 3).
+    """
+    return (np.indices(shape).reshape(3, -1).T + 0.5) * H
+
+
+def brute_distances(pos: np.ndarray, shape: tuple) -> np.ndarray:
+    """Squared distance of every tip to every cell center with the summation order of the implementation.
+
+    Args:
+        pos: Tip coordinates (um), shape (ntip, 3).
+        shape: Grid shape.
+
+    Returns:
+        Squared distances (um2), shape (ntip, ncell).
+    """
+    c = centers(shape)
+    return np.stack([(c[:, 0] - p[0]) ** 2 + (c[:, 1] - p[1]) ** 2 + (c[:, 2] - p[2]) ** 2 for p in pos])
+
+
+def brute_grown(pos: np.ndarray, wanted: np.ndarray, lumen: np.ndarray, shape: tuple) -> list[list[int]]:
+    """The spec's definition taken literally: all pairs of the whole grid in the order (distance, tip, cell).
+
+    Args:
+        pos: Tip coordinates (um), shape (ntip, 3).
+        wanted: Cells every tip should hold, shape (ntip,).
+        lumen: Lumen mask of the grid.
+        shape: Grid shape.
+
+    Returns:
+        The sorted flat cell indices of every tip.
+    """
+    d2 = brute_distances(pos, shape)
+    ntip = len(d2)
+    free = np.flatnonzero(~lumen.ravel())
+    t, c = np.meshgrid(np.arange(ntip), free, indexing="ij")
+    t, c, d = t.ravel(), c.ravel(), d2[t.ravel(), c.ravel()]
+    room, used, out = wanted.tolist(), set(), [[] for _ in range(ntip)]
+    for i in np.lexsort((c, t, d)):
+        if room[t[i]] and c[i] not in used:
+            used.add(c[i])
+            room[t[i]] -= 1
+            out[t[i]].append(int(c[i]))
+    return [sorted(o) for o in out]
+
+
+def per_tip(terr: cap.Territories) -> list[list[int]]:
+    """Sorted cells of every tip.
+
+    Args:
+        terr: The territories.
+
+    Returns:
+        One sorted list of flat cell indices per tip.
+    """
+    return [sorted(terr.cell[terr.tip == i].tolist()) for i in range(len(terr.node))]
+
+
+SHAPE = (12, 10, 9)
+
+
+def random_tips(seed: int, n: int = 5) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Tip positions inside the grid, wanted cell counts and a lumen mask with a wall of lumen cells.
+
+    Args:
+        seed: Random seed.
+        n: Number of tips.
+
+    Returns:
+        (positions (um) of shape (n, 3), wanted cells of shape (n,), lumen mask of shape SHAPE).
+    """
+    rng = np.random.default_rng(seed)
+    pos = rng.uniform(0.3, 0.7, (n, 3)) * np.array(SHAPE) * H
+    lumen = np.zeros(SHAPE, bool)
+    lumen[5, :, 2:7] = True
+    return pos, rng.integers(30, 80, n), lumen
+
+
+def test_parameters_reject_unknown_strings_and_bad_numbers() -> None:
+    """Unknown sizing or shape and non-positive numbers raise."""
+    with pytest.raises(ValueError, match="sizing"):
+        CapillaryParams(sizing="volume")
+    with pytest.raises(ValueError, match="shape"):
+        CapillaryParams(shape="ball")
+    with pytest.raises(ValueError, match="length_density"):
+        CapillaryParams(length_density=0.0)
+    with pytest.raises(ValueError, match="no tissue"):
+        CapillaryParams(length_density=1.0e5).conductance(Resistance(), D_ALPHA)
+
+
+@pytest.mark.parametrize("density", [160.0, 300.0, 500.0, 1.0e4])
+def test_conductance_matches_a_resolved_krogh_cylinder(density: float) -> None:
+    """k_L = 1 / (K + sleeve resistance): the sleeve resistance of the closed form against a boundary value problem
+    for D alpha (P'' + P'/r) = M with P(a) = 0 and P'(b) = 0, averaged over the sleeve area on 20,000 points."""
+    prm = CapillaryParams(length_density=density)
+    a, b = prm.diameter / 2.0, 1.0 / np.sqrt(np.pi * density * 1.0e-6)
+    m = 1.0e-3
+
+    def rhs(r: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Right-hand side of the radial system for y = (P, r P').
+
+        Args:
+            r: Radii (um), shape (n,).
+            y: (P, r P'), shape (2, n).
+
+        Returns:
+            Derivatives, shape (2, n).
+        """
+        return np.vstack([y[1] / r, r * m / D_ALPHA])
+
+    r = np.linspace(a, b, 400)
+    sol = solve_bvp(rhs, lambda ya, yb: np.array([ya[0], yb[1]]), r, np.zeros((2, len(r))), tol=1e-7)
+    assert sol.success
+    rr = np.linspace(a, b, 20001)
+    mean = np.trapezoid(sol.sol(rr)[0] * 2.0 * rr, rr) / (b**2 - a**2)
+    sleeve = -mean / (np.pi * (b**2 - a**2) * m)
+    wall = float(wall_resistance(Resistance(), np.array([6.0]))[0])
+    assert wall == pytest.approx(1.74)
+    assert prm.conductance(Resistance(), D_ALPHA) == pytest.approx(1.0 / (wall + sleeve), rel=2e-7)
+
+
+def test_territories_grown_match_the_literal_order_rule_with_and_without_a_bounded_radius(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The spec's order rule implemented literally on the whole grid (brute force) gives the same cells for every tip
+    as `territories`, whatever the starting search radius: a tiny one (many growth rounds) and a huge one (no bound)
+    give the identical territories, so the bound only saves work. Tips on cell centers make exact distance ties."""
+    for seed in range(4):
+        pos, wanted, lumen = random_tips(seed)
+        if seed == 3:
+            pos = np.floor(pos / H) * H + H / 2  # exact ties between equidistant cells and tips
+        expected = brute_grown(pos, wanted, lumen, SHAPE)
+        for start in (cap.GROW_START, 0.02, 1.0e3):
+            monkeypatch.setattr(cap, "GROW_START", start)
+            terr = build(CapillaryParams(), pos, wanted, lumen, SHAPE)
+            assert per_tip(terr) == expected
+        assert (terr.held == wanted).all()
+
+
+def test_grown_territories_do_not_overlap_have_unit_weights_and_exclude_lumen() -> None:
+    """Every cell belongs to at most one tip, each territory holds its cell count, its weights sum to 1, no lumen
+    cell is taken and the display array names the owner."""
+    pos, wanted, lumen = random_tips(1)
+    terr = build(CapillaryParams(), pos, wanted, lumen, SHAPE)
+    assert len(np.unique(terr.cell)) == len(terr.cell) and (terr.held == wanted).all()
+    assert not lumen.ravel()[terr.cell].any()
+    assert np.allclose(np.bincount(terr.tip, weights=terr.weight), 1.0)
+    assert np.allclose(terr.weight, 1.0 / terr.held[terr.tip])  # equal weights
+    assert (terr.owner.ravel()[terr.cell] == terr.tip).all() and (terr.owner >= 0).sum() == len(terr.cell)
+
+
+def test_balls_hold_the_nearest_cells_may_overlap_and_exclude_lumen() -> None:
+    """A ball is the n nearest non-lumen cells of its tip (checked against distances: no outside cell is nearer than
+    an inside one); neighbouring balls overlap; lumen cells are excluded; the display owner is the lowest index."""
+    pos, wanted, lumen = random_tips(2)
+    pos[1] = pos[0] + [30.0, 20.0, -10.0]  # two tips close together
+    terr = build(CapillaryParams(shape="balls"), pos, wanted, lumen, SHAPE)
+    d2 = brute_distances(pos, SHAPE)
+    for i, cells in enumerate(per_tip(terr)):
+        assert len(cells) == wanted[i] and not lumen.ravel()[cells].any()
+        outside = np.setdiff1d(np.flatnonzero(~lumen.ravel()), cells)
+        assert d2[i, cells].max() <= d2[i, outside].min()
+    assert len(np.unique(terr.cell)) < len(terr.cell)
+    assert np.allclose(np.bincount(terr.tip, weights=terr.weight), 1.0)
+    assert np.allclose(terr.weight, 1.0 / terr.held[terr.tip])
+    shared = np.intersect1d(*per_tip(terr)[:2])
+    assert len(shared) > 0 and (terr.owner.ravel()[shared] == 0).all()
+
+
+def test_sizing_by_anatomy_and_by_perfusion() -> None:
+    """Perfusion sizing: V = Q / perfusion; anatomy sizing: V = (Q / Q_C) L_C / rho_L; the number of capillaries is
+    Q / Q_C; G = k_L rho_L V."""
+    bp, pos = star(np.array([[300.0, 200.0, 100.0]]), [20.0])
+    args = (bp, pos, Resistance(), D_ALPHA, np.zeros(10**6, bool), np.zeros(3), (100, 100, 100), H)
+    by_flow = cap.territories(CapillaryParams(perfusion=14.0), *args)
+    by_anatomy = cap.territories(CapillaryParams(sizing="anatomy", length=0.5, length_density=250.0), *args)
+    assert by_flow.volume[0] == pytest.approx(20.0 * 1.0e6 / 0.14)
+    assert by_flow.count[0] == pytest.approx(20.0 / 0.211)
+    assert by_anatomy.volume[0] == pytest.approx(20.0 / 0.211 * 500.0 / (250.0e-6))
+    k_l = CapillaryParams().conductance(Resistance(), D_ALPHA)
+    assert by_flow.conductance[0] == pytest.approx(k_l * 300.0e-6 * by_flow.volume[0])
+    # the cell count is the rounded volume in cells (20.55 cells: 21, not 20)
+    bp, pos = star(np.array([[300.0, 200.0, 100.0]]), [20.55 * H**3 * 0.14e-6])
+    assert cap.territories(CapillaryParams(), bp, pos, *args[2:]).wanted[0] == 21
+
+
+def test_territory_clipped_by_the_grid_is_reported() -> None:
+    """A ball at the grid corner holds fewer cells than it needs; a grown territory too when the grid has no more
+    free cell; the solver warns and counts the lost volume."""
+    net, fr = make_vessels([[-120.0, -120.0, -120.0], [-120.0, -120.0, -70.0]], [[0, 1]], 8.0, 0.5)
+    kw = {"spacing": H, "box": ((-125.0,) * 3, (125.0,) * 3), "device": "cpu", "params": NERVE}
+    ball = solve(net, fr, capillary=CapillaryParams(shape="balls", perfusion=3.0), **kw)
+    assert ball.tip_cells[0] < ball.tip_volume[0] / H**3 and any("clipped" in w for w in ball.warnings)
+    grown = solve(net, fr, capillary=CapillaryParams(perfusion=0.3), **kw)
+    assert grown.tip_cells[0] == 125 and any("clipped" in w for w in grown.warnings)
+
+
+def box_problem(flow: float = 2.0) -> tuple[tuple, dict]:
+    """One thin vessel without wall exchange (table value 1e9 at 2 um) feeding one tip in a closed 6 x 6 x 4 box of
+    50 um cells; the 6 um capillary resistance of the table stays 1.74.
+
+    Args:
+        flow: Blood flow (nl/min).
+
+    Returns:
+        ((Network, FlowResult), keyword arguments of `solve`).
+    """
+    net, fr = make_vessels([[0.0, 0.0, 0.0], [0.0, 0.0, 100.0]], [[0, 1]], 2.0, flow)
+    kw = {
+        "params": NERVE, "resistance": Resistance(diameter=(2.0, 6.0), resistance=(1.0e9, 1.74)), "spacing": H,
+        "box": ((-150.0, -150.0, -50.0), (150.0, 150.0, 150.0)), "device": "cpu", "inlet_po2": 75.0, "tol": 1e-7,
+        "balance_tol": 1e-7, "linear_rtol": 1e-10,
+    }  # fmt: skip
+    return (net, fr), kw
+
+
+@pytest.mark.parametrize(("flow", "perfusion", "regime"), [(2.0, 0.15, "equilibrated"), (200.0, 500.0, "short")])
+def test_one_compartment_in_a_closed_box_matches_the_one_dimensional_capillary_equation(
+    flow: float, perfusion: float, regime: str
+) -> None:
+    """Ladder item 2. The territory is the whole box (its volume is far larger than the box, so it is clipped), the
+    tissue is uniform, so its tension P_t is one number: the capillary equation Q dC/ds = -G (P_b - P_t) integrated with
+    scipy gives the uptake U(P_t), and uptake = consumption M0 P_t / (P_t + Km) V fixes P_t (brentq). The solver
+    must give that tension in every cell, that uptake and that venous tension, and conserve oxygen. Two regimes:
+    blood that equilibrates with the tissue (G / (Q dC/dP) of order 1000) and blood that does not (order 1; the
+    clipped territory keeps its full G, a tissue tension just below the blood).
+
+    Args:
+        flow: Blood flow into the tip (nl/min).
+        perfusion: Perfusion that sizes the (clipped) territory, ml/100 ml/min.
+        regime: Name of the regime (for the report only).
+    """
+    (net, fr), kw = box_problem(flow)
+    prm = CapillaryParams(perfusion=perfusion)
+    r = solve(net, fr, capillary=prm, **kw)
+    assert r.converged and r.mass_balance_error < 1e-6 and len(r.tip_node) == 1 and r.tip_cells[0] == 144
+    k_l = prm.conductance(kw["resistance"], kw["params"].diff * 1.0e8)
+    g = k_l * prm.length_density * 1.0e-6 * r.tip_volume[0]
+    q, hd, blood = flow * FLOW_TO_UM3_PER_S, 0.4, Blood(kw["params"])
+    volume = 144 * H**3 - np.pi * 1.0**2 * 100.0  # the 2 um vessel displaces a little tissue
+    m0, km = kw["params"].tissparam[:2]
+
+    def uptake(p_t: float) -> tuple[float, float]:
+        """Uptake (U) and venous tension (mmHg) of the capillary equation for the tissue tension p_t.
+
+        Args:
+            p_t: Uniform tissue tension (mmHg).
+
+        Returns:
+            (uptake, venous tension).
+        """
+        sol = solve_ivp(
+            lambda _, p: -g * (p - p_t) / (q * blood.slope(p, hd)), [0.0, 1.0], [75.0], rtol=1e-11, atol=1e-11
+        )
+        return q * float(blood.content(75.0, hd) - blood.content(sol.y[0, -1], hd)), float(sol.y[0, -1])
+
+    p_t = brentq(lambda p: uptake(p)[0] - m0 * p / (p + km) * volume, 1.0, 75.0, xtol=1e-12)
+    u, p_out = uptake(p_t)
+    inside = ~r.lumen
+    assert np.abs(r.po2[inside] - p_t).max() < 2e-3 * p_t
+    assert r.capillary_uptake * 1e12 == pytest.approx(u, rel=2e-3)
+    assert r.tip_po2_venous[0] == pytest.approx(p_out, abs=2e-3 * 75.0) and 0.1 < p_t < 74.0
+    assert regime != "short" or 1.0e-3 * q * blood.slope(75.0, hd) < g < 3.0 * q * blood.slope(75.0, hd)
+    assert p_t - 1e-3 <= r.tip_po2_venous[0] <= r.tip_po2_in[0]  # the blood is above the tissue here
+    assert r.consumption == pytest.approx(r.uptake + r.capillary_uptake, rel=1e-6)
+    assert abs(r.uptake) < 1e-6 * r.capillary_uptake
+    assert r.venous_outflow == pytest.approx(r.outflow - r.capillary_uptake)
+
+
+def branching_tree(seed: int) -> tuple:
+    """Binary tree with four tips: random node positions in a 400 um box, thin and resolved segments, flows that
+    split at the nodes, one hematocrit.
+
+    Args:
+        seed: Random seed of the node positions.
+
+    Returns:
+        (Network, FlowResult).
+    """
+    rng = np.random.default_rng(seed)
+    pts = rng.uniform(40.0, 360.0, (8, 3))
+    segs = [[0, 1], [1, 2], [1, 3], [2, 4], [2, 5], [3, 6], [3, 7]]
+    flow = np.array([2.4, 1.4, 1.0, 0.7, 0.7, 0.5, 0.5])
+    return make_vessels(pts, segs, [12.0, 28.0, 8.0, 6.0, 8.0, 6.0, 10.0], flow)
+
+
+@pytest.mark.parametrize("shape", ["grown", "balls"])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_oxygen_is_conserved_on_a_random_branching_network(shape: str, seed: int) -> None:
+    """Vessel uptake + capillary uptake = consumption to 1e-6 relative, inflow - venous outflow equals the uptakes,
+    the tip uptakes add up, the venous tension lies between the tension entering the tip and the territory mean
+    (grown territories; the tissue may be above or below the blood), tissue tension is nowhere negative."""
+    net, fr = branching_tree(seed)
+    r = solve(
+        net, fr, NERVE, spacing=25.0, box=((0.0,) * 3, (400.0,) * 3), device="cpu", inlet_po2=75.0, tol=1e-7,
+        balance_tol=1e-7, linear_rtol=1e-10, tissue_distance=60.0,
+        capillary=CapillaryParams(shape=shape, perfusion=40.0, length_density=300.0),
+    )  # fmt: skip
+    assert r.converged and len(r.tip_node) == 4 and r.capillary_uptake > 0.0
+    assert r.consumption == pytest.approx(r.uptake + r.capillary_uptake, rel=1e-6)
+    assert r.inflow - r.venous_outflow == pytest.approx(r.uptake + r.capillary_uptake - r.junction_source, rel=1e-6)
+    assert r.tip_uptake.sum() == pytest.approx(r.capillary_uptake, rel=1e-12)
+    assert (r.tip_po2_venous > 0.0).all() and np.nanmin(r.po2) >= 0.0 and (r.territory >= 0).sum() > 0
+    assert not any("fewer than" in w for w in r.warnings)  # every territory holds at least 8 cells
+    if shape == "grown":
+        mean = np.array([r.po2[r.territory == i].mean() for i in range(4)])
+        lo, hi = np.minimum(r.tip_po2_in, mean), np.maximum(r.tip_po2_in, mean)
+        assert ((r.tip_po2_venous >= lo - 1e-9) & (r.tip_po2_venous <= hi + 1e-9)).all()
+
+
+def test_no_capillary_is_the_default_and_adds_nothing() -> None:
+    """`capillary=None` gives the result of omitting it, the new fields are empty and the balance is the old one."""
+    net, fr = branching_tree(0)
+    kw = {"spacing": 25.0, "box": ((0.0,) * 3, (400.0,) * 3), "device": "cpu", "params": NERVE}
+    a, b = solve(net, fr, **kw), solve(net, fr, capillary=None, **kw)
+    assert np.array_equal(a.po2, b.po2, equal_nan=True) and a.uptake == b.uptake
+    assert a.capillary_uptake == 0.0 and a.venous_outflow == a.outflow and len(a.tip_node) == 0 and a.territory is None
+    assert a.mass_balance_error == pytest.approx(abs(a.uptake - a.consumption) / a.consumption)
+
+
+def diamond() -> tuple:
+    """Network with different hematocrits where tip node 4 is fed by two segments (flows 1.2 and 1.0 nl/min, hematocrit
+    0.3 and 0.5) and tip node 5 by one; the thin segments take up oxygen on the way, so no tip sees the inlet tension.
+
+    Returns:
+        (Network, FlowResult).
+    """
+    pts = np.array(
+        [[60, 60, 60], [150, 150, 150], [250, 120, 180], [140, 260, 200], [300, 300, 300], [100, 200, 330]], float
+    )
+    segs = [[0, 1], [1, 2], [1, 3], [2, 4], [3, 4], [1, 5]]
+    return make_vessels(
+        pts, segs, [14.0, 10.0, 8.0, 10.0, 8.0, 8.0], [3.0, 1.2, 1.0, 1.2, 1.0, 0.8],
+        [1.18 / 3.0, 0.3, 0.5, 0.3, 0.5, 0.4],
+    )
+
+
+def test_tip_sums_are_conserved_with_different_hematocrits_and_a_tip_fed_by_two_segments() -> None:
+    """Sums computed in the test from the network's own flows and hematocrits: sum Q_i C(P_in,i, H_i) is the oxygen
+    leaving the network, sum Q_i C(P_venous,i, H_i) is `venous_outflow`; tip flows are those of the network (nl/min),
+    the tip fed by two segments has their flow-weighted hematocrit, and blood has lost oxygen before it reaches the
+    tips (no tip sees the inlet tension)."""
+    net, fr = diamond()
+    r = solve(
+        net, fr, NERVE, spacing=25.0, box=((0.0,) * 3, (400.0,) * 3), device="cpu", inlet_po2=75.0, tol=1e-7,
+        balance_tol=1e-7, linear_rtol=1e-10, capillary=CapillaryParams(perfusion=40.0),
+    )  # fmt: skip
+    assert r.converged and r.tip_node.tolist() == [4, 5]
+    q = np.abs(net.q)
+    hd = np.array([(q[[3, 4]] * net.hd[[3, 4]]).sum() / q[[3, 4]].sum(), net.hd[5]])
+    flow_nl = np.array([q[3] + q[4], q[5]])
+    assert np.allclose(r.tip_flow, flow_nl) and np.allclose(hd, [0.86 / 2.2, 0.4])
+    blood, qs = Blood(NERVE), flow_nl * FLOW_TO_UM3_PER_S
+    assert (qs * blood.content(r.tip_po2_in, hd)).sum() * 1e-12 == pytest.approx(r.outflow, rel=1e-9)
+    assert (qs * blood.content(r.tip_po2_venous, hd)).sum() * 1e-12 == pytest.approx(r.venous_outflow, rel=1e-9)
+    assert (r.tip_po2_in < 74.0).all() and (r.tip_po2_venous < r.tip_po2_in).all()
+    assert r.inflow - r.venous_outflow == pytest.approx(r.uptake + r.capillary_uptake - r.junction_source, rel=1e-6)
+
+
+@pytest.mark.parametrize("shape", ["grown", "balls"])
+def test_a_tip_outside_the_grid_has_no_territory_does_not_block_convergence_and_is_named(shape: str) -> None:
+    """One vessel whose tip lies outside the explicit box: in both shapes the tip gets no cell, its blood leaves
+    unchanged (venous = entering tension, no capillary uptake), the run converges, the warning names the tip outside
+    the grid; with a second tip inside the box the outside one still takes nothing and the other holds its cells.
+
+    Args:
+        shape: Territory shape.
+    """
+    net, fr = make_vessels([[0.0, 0.0, 0.0], [0.0, 0.0, 300.0]], [[0, 1]], 8.0, 0.5)
+    kw = {"spacing": H, "box": ((-125.0,) * 2 + (-50.0,), (125.0,) * 2 + (150.0,)), "device": "cpu", "params": NERVE}
+    r = solve(net, fr, capillary=CapillaryParams(shape=shape, perfusion=14.0), **kw)
+    assert r.converged and r.tip_cells.tolist() == [0] and (r.territory == -1).all()
+    assert r.tip_po2_venous[0] == r.tip_po2_in[0] and r.capillary_uptake == 0.0
+    assert any("outside the grid" in w for w in r.warnings)
+    net, fr = make_vessels(
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 100.0], [0.0, 0.0, 300.0], [60.0, 0.0, 120.0]], [[0, 1], [1, 2], [1, 3]], 8.0,
+        [1.0, 0.5, 0.5],
+    )
+    r = solve(net, fr, capillary=CapillaryParams(shape=shape, perfusion=14.0), **kw)
+    assert r.converged and r.tip_node.tolist() == [2, 3] and r.tip_cells[0] == 0 and r.tip_cells[1] > 8
+    assert r.tip_po2_venous[0] == r.tip_po2_in[0] and r.tip_uptake[0] == 0.0 and r.tip_uptake[1] > 0.0
+
+
+def piece_case(z: float, p_in: float, p_cell: float) -> tuple[BloodPass, np.ndarray, float, float]:
+    """One tip (flow 1e5 um3/s, hematocrit 0.45) with the conductance z times Q dC/dP at the entering tension.
+
+    Args:
+        z: G / (Q dC/dP) at the entering tension.
+        p_in: Entering tension (mmHg).
+        p_cell: Tissue tension (mmHg).
+
+    Returns:
+        (BloodPass, conductance array, reference uptake (U) from scipy's ODE solution, flow Q (um3/s)).
+    """
+    blood = Blood(NERVE)
+    bp = BloodPass(blood, np.array([0]), np.array([1]), np.array([1.0e5]), np.array([0.45]), np.array([1]), 75.0)
+    g = z * 1.0e5 * float(blood.slope(p_in, 0.45))
+    sol = solve_ivp(
+        lambda _, p: -g * (p - p_cell) / (1.0e5 * blood.slope(p, 0.45)), [0.0, 1.0], [p_in], rtol=1e-11, atol=1e-12,
+        method="LSODA",
+    )
+    return bp, np.array([g]), 1.0e5 * float(blood.content(p_in, 0.45) - blood.content(sol.y[0, -1], 0.45)), 1.0e5
+
+
+def test_capillary_integration_matches_the_ode_over_the_real_range() -> None:
+    """The multi-piece balance (`BloodPass.relax_pieces` with EXCHANGE_PIECES pieces) gives the uptake of scipy's
+    solution of Q dC/ds = -G (P - Pbar) within 0.5 percent for P_in 20 to 75, Pbar 0 to 60 and G / (Q dC/dP) 0.5 to 30
+    (measured worst case 0.20 percent; one piece is off by up to 19 percent), and one piece is `_relax` itself."""
+    blood, worst = Blood(NERVE), 0.0
+    hd = np.array([0.45])
+    for p_in in (20.0, 35.0, 50.0, 75.0):
+        for p_cell in (0.0, 10.0, 30.0, 60.0):
+            for z in (0.5, 2.0, 8.0, 15.0, 30.0):
+                if p_cell >= p_in:
+                    continue
+                bp, g, ref, q = piece_case(z, p_in, p_cell)
+                args = (np.array([q]), hd, np.array([p_in]), g, np.array([p_cell]))
+                u_out = blood.content(bp.relax_pieces(*args, cap.EXCHANGE_PIECES)[0], 0.45)
+                u = q * float(blood.content(p_in, 0.45) - u_out)
+                worst = max(worst, abs(u / ref - 1.0))
+                assert bp.relax_pieces(*args, 1)[0] == bp._relax(*args)[0][0]
+    assert worst < 5.0e-3
+
+
+@pytest.mark.parametrize("z", [0.3, 1.0, 5.0, 25.0])
+def test_exchange_uptake_and_slope_match_the_ode(z: float) -> None:
+    """`exchange` against scipy: the uptake within 0.5 percent, the slope A = -dU/dPbar (checked against a central
+    difference of the ODE uptake, 3 percent) inside (0, G), the effective tension Pbar + U / G, the venous tension
+    between Pbar and P_in.
+
+    Args:
+        z: G / (Q dC/dP) at the entering tension.
+    """
+    bp, pos = star(np.array([[300.0, 200.0, 100.0]]), [20.0])
+    terr = cap.territories(
+        CapillaryParams(), bp, pos, Resistance(), D_ALPHA, np.zeros(10**6, bool), np.zeros(3), (100, 100, 100), H
+    )
+    blood, p_tip, pbar = bp.blood, 40.0, 12.0
+    terr.conductance[:] = z * terr.flow * float(blood.slope(p_tip, 0.4))
+    f_out = np.array([terr.flow[0] * float(blood.content(p_tip, 0.4))])
+    p_in, p_out, uptake, pstar, slope = cap.exchange(terr, bp, f_out, np.array([pbar]))
+    assert p_in[0] == pytest.approx(p_tip, abs=1e-9)
+
+    def reference(p_cell: float) -> float:
+        """Uptake of scipy's ODE solution.
+
+        Args:
+            p_cell: Tissue tension (mmHg).
+
+        Returns:
+            Uptake (U).
+        """
+        sol = solve_ivp(
+            lambda _, p: -terr.conductance[0] * (p - p_cell) / (terr.flow[0] * blood.slope(p, 0.4)), [0.0, 1.0],
+            [p_tip], rtol=1e-11, atol=1e-12, method="LSODA",
+        )
+        return terr.flow[0] * float(blood.content(p_tip, 0.4) - blood.content(sol.y[0, -1], 0.4))
+
+    assert uptake[0] == pytest.approx(reference(pbar), rel=5e-3)
+    assert slope[0] == pytest.approx(-(reference(pbar + 0.5) - reference(pbar - 0.5)), rel=3e-2)
+    assert 0.0 < slope[0] < terr.conductance[0]
+    assert pstar[0] == pytest.approx(pbar + uptake[0] / terr.conductance[0]) and pbar - 1e-9 <= p_out[0] < p_tip
+
+
+def test_the_change_of_the_effective_capillary_tension_blocks_convergence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The outer iteration's stopping test includes the effective capillary tension: with `exchange` wrapped to
+    report a tension that alternates by 1 mmHg (a change that never dies out) the run does not converge, without the
+    wrapper it does.
+
+    Args:
+        monkeypatch: pytest fixture.
+    """
+    import oxygen_field.solver as solver_module
+
+    (net, fr), kw = box_problem(200.0)
+    prm = CapillaryParams(perfusion=500.0)
+    assert solve(net, fr, capillary=prm, **kw).converged
+    original, calls = solver_module.exchange, []
+
+    def shifted(*args: object) -> tuple:
+        """`exchange` with an effective tension that alternates by 1 mmHg between calls.
+
+        Args:
+            *args: Arguments of `exchange`.
+
+        Returns:
+            The five results of `exchange`, the fourth shifted.
+        """
+        out = list(original(*args))
+        calls.append(1)
+        out[3] = out[3] + (1.0 if len(calls) % 2 else -1.0)
+        return tuple(out)
+
+    monkeypatch.setattr(solver_module, "exchange", shifted)
+    assert not solve(net, fr, capillary=prm, max_outer=40, **kw).converged
+
+
+def test_relaxation_gives_the_same_field_and_territory_cells_consume() -> None:
+    """`relax` 0.6 reaches the same solution as `relax` 1 (the linearization point is relaxed, not the model); every
+    territory cell consumes oxygen even outside the near-vessel band, and the band alone consumes less."""
+    net, fr = branching_tree(0)
+    kw = {
+        "spacing": 25.0, "box": ((0.0,) * 3, (400.0,) * 3), "device": "cpu", "params": NERVE, "tol": 1e-7,
+        "balance_tol": 1e-7, "linear_rtol": 1e-10, "tissue_distance": 40.0,
+    }  # fmt: skip
+    prm = CapillaryParams(perfusion=40.0)
+    a, b = solve(net, fr, capillary=prm, **kw), solve(net, fr, capillary=prm, relax=0.6, max_outer=400, **kw)
+    assert a.converged and b.converged
+    assert np.allclose(a.po2, b.po2, rtol=1e-4, atol=1e-4, equal_nan=True)
+    assert a.capillary_uptake == pytest.approx(b.capillary_uptake, rel=1e-4)
+    band = solve(net, fr, **kw).tissue
+    assert a.tissue[a.territory >= 0].all() and (a.tissue & ~band).sum() > 0 and a.tissue.sum() > band.sum()
+
+
+def test_gpu_matches_cpu() -> None:
+    """The capillary coupling on the GPU (CuPy) gives the CPU result on a small case (skipped without a working
+    CuPy)."""
+    cupy = pytest.importorskip("cupy")
+    try:
+        cupy.asarray([1.0]).sum().item()
+    except Exception as exc:  # noqa: BLE001 - any CuPy/CUDA setup problem means no GPU here
+        pytest.skip(f"CuPy is not usable: {exc}")
+    net, fr = branching_tree(1)
+    kw = {"spacing": 25.0, "box": ((0.0,) * 3, (400.0,) * 3), "params": NERVE, "tissue_distance": 60.0}
+    prm = CapillaryParams(perfusion=40.0)
+    cpu, gpu = solve(net, fr, device="cpu", capillary=prm, **kw), solve(net, fr, device="gpu", capillary=prm, **kw)
+    assert cpu.converged and gpu.converged
+    assert np.allclose(cpu.po2, gpu.po2, rtol=1e-4, atol=1e-4, equal_nan=True)
+    assert gpu.capillary_uptake == pytest.approx(cpu.capillary_uptake, rel=1e-4)
+    assert np.array_equal(cpu.territory, gpu.territory)
+
+
+def test_territories_of_fewer_than_eight_cells_are_warned_about() -> None:
+    """A tip with so little flow that its territory holds 3 cells at 50 um raises the warning (the cells held are
+    counted)."""
+    net, fr = make_vessels([[0.0, 0.0, 0.0], [0.0, 0.0, 100.0]], [[0, 1]], 8.0, 0.05)
+    r = solve(
+        net, fr, NERVE, spacing=H, box=((-125.0,) * 2 + (-50.0,), (125.0,) * 2 + (150.0,)), device="cpu",
+        capillary=CapillaryParams(),
+    )
+    assert r.tip_cells.tolist() == [3] and any("fewer than 8 cells" in w for w in r.warnings)

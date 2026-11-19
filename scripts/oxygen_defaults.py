@@ -8,6 +8,8 @@ import dataclasses
 
 import greens
 
+from oxygen_field import CapillaryParams
+
 # Human optic nerve parameters: the package defaults with the human hemoglobin curve (P50 26.7 mmHg, Hill exponent 2.7),
 # tissue D*alpha 6e-10 cm3 O2/cm/s/mmHg, and the maximum consumption 3.75e-4 cm3 O2/cm3/s with the Michaelis constant
 # kept at 10.5 mmHg. The actual uptake of myelinated nerve is 2.5e-4 cm3 O2/cm3/s; the maximum is 1.5 times that
@@ -17,3 +19,10 @@ NERVE_PARAMS = dataclasses.replace(greens.SoluteParams(), p50=26.7, fn=2.7, diff
 INLET_PO2 = 75.0
 # Range of the maximum consumption in cm3 O2/cm3/s for sensitivity runs: actual uptake 1.5e-4 to 5e-4 times 1.5.
 CONSUMPTION_RANGE = (2.25e-4, 7.5e-4)
+
+# Lumped capillary territories at the outflow tips of the solved tree (docs/capillary_territories_spec.md): capillary
+# flow 0.211 nl/min and diameter 6 um (Arciero group, retina), length density 300 mm/mm3 (range 160 for human white
+# matter, Kubikova 2018, to 500 for retina), territories sized by the measured perfusion of sheep optic nerve (14
+# ml/100 ml/min) as non-overlapping grown regions; the capillary length 0.5 mm only matters with sizing "anatomy" (a
+# placeholder without source).
+CAPILLARY_PARAMS = CapillaryParams()

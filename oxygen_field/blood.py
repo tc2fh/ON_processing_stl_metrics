@@ -159,6 +159,30 @@ class BloodPass:
             last = upper
         return x, relaxation(x)
 
+    def relax_pieces(
+        self, q: np.ndarray, hd: np.ndarray, p_in: np.ndarray, g: np.ndarray, p_cell: np.ndarray, pieces: int
+    ) -> np.ndarray:
+        """Tension leaving a vessel of total conductance g that exchanges with a fixed tissue tension, integrated in
+        `pieces` equal pieces of conductance g / pieces (the exact exponential step of `_relax` in each). Oxygen is
+        conserved exactly: the uptake Q (C(P_in) - C(P_out)) is the sum of the piece fluxes. The error against the
+        differential equation falls like 1 / pieces.
+
+        Args:
+            q: Volume flow (um3/s), shape (n,).
+            hd: Hematocrit, shape (n,).
+            p_in: Tension entering (mmHg), shape (n,).
+            g: Total conductance (U/mmHg), shape (n,).
+            p_cell: Tissue tension (mmHg), shape (n,).
+            pieces: Number of equal pieces, at least 1.
+
+        Returns:
+            Tension leaving the last piece (mmHg), shape (n,).
+        """
+        p = p_in
+        for _ in range(pieces):
+            p, _ = self._relax(q, hd, p, g / pieces, p_cell)
+        return p
+
     def run(self, g: np.ndarray, p_cell: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Pass the blood through the network once.
 
