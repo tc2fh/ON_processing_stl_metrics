@@ -85,6 +85,13 @@ to be lifted.
 | Capillary supply | Go: lumped capillary territories per vessel tip. Spec first, for the owner's review: `docs/capillary_territories_spec.md`. |
 | Capillary territories (four decisions, page `.lavish/capillary-decisions.html`) | Size from measured perfusion (14 ml/100 ml/min; anatomy sizing once as sensitivity). Non-overlapping grown regions (overlapping balls once for comparison). Consuming tissue = 150 um band united with the territories. Capillary inlet = each tip's own solved blood tension. |
 
+## Decisions taken on 2026-11-19 (project owner, page `.lavish/capillary-coupling-decisions.html`, answered in chat)
+
+| Topic | Decision |
+|---|---|
+| Capillary coupling | Per-cell capillary blood balance now (each territory cell gets its share of the tip's blood and exchanges only with that; spec Model items 4 and 5), and a short spec for an advected capillary field to decide on later. Reason: one capillary value per territory moved oxygen sideways with no flow limit (literature notes section 11). |
+| Next work, in this order | Whole-field results in the viewer and the 25 um whole-tree run on the cluster (with the Km 1.6 sensitivity run) in parallel; then the lead's line-by-line read of the older Green's bindings and panel code; then scoping of the nerve region mapping with options. |
+
 ## Roadmap items stated by the project owner
 
 1. Nerve region, step 1: find a way to map out the region of the nerve (likely not trivial) and record and compare

@@ -1,6 +1,9 @@
 # Spec: lumped capillary territories per vessel tip (grid solver)
 
-Status: decisions taken by the project owner on 2026-11-18 (last section); built on 2026-11-18 in `oxygen_field/capillary.py` and `solve(..., capillary=...)`, tests in `tests/test_oxygen_capillary.py`; fixes after the adversarial review done, awaiting re-review. Deviations from the text below: (1) G_i = k_L rho_L V_i (equal to k_L N_i L_C for sizing "anatomy"; for sizing "perfusion" the capillary length implied on the real tree is 452 um per capillary, 300 mm/mm3 x 112.2 mm3 / 74,426 capillaries, against the placeholder 500 um); (2) the uptake is linearized in the territory mean at the last iterate (matrix-free low-rank term) instead of an explicit update of Pstar_i, which converges with the factor 1 - A/G (0.97 on the real tree); (3) the compartment is integrated in 16 equal exact pieces (one piece is off by up to 19 percent against the ODE of item 4, 16 pieces by 0.2 percent); (4) a tip outside the grid has no territory.
+Status: built 2026-11-18 (`oxygen_field/capillary.py`, `solve(..., capillary=...)`, tests `tests/test_oxygen_capillary.py`), reviewed and fixed, committed bfef84a with ONE capillary balance per territory.
+Owner decision of 2026-11-19: replace it by the per-cell blood balance of Model items 4 and 5 below (rebuild in
+progress). Standing deviations from the first text: G_i = k_L rho_L V_i (implied capillary length 452 um with
+perfusion sizing); 16 pieces per balance; a tip outside the grid gets no territory.
 Sources: `docs/oxygen_literature_notes.md` sections 4 and 10 (Arciero group, Fritz 2022), `docs/oxygen_modeling_notes.md`.
 
 ## Why
@@ -39,14 +42,24 @@ For tip i with flow Q_i, discharge hematocrit H_i and blood tension P_in,i (from
    Krogh sleeve resistance 1/(2 pi D alpha) * f(R_t / r_c) between the wall and the sleeve mean, with sleeve radius
    R_t = 1/sqrt(pi * rho_L) from the capillary length density rho_L. The writer derives f and verifies it against a
    finely resolved Krogh cylinder.
-4. Capillary blood: one-dimensional balance along the capillary against the weighted mean tissue tension of the
-   territory, Pbar_i = sum w_c P_c:   Q_i * dC(P_b, H_i)/ds = -G_i * (P_b - Pbar_i),  s from 0 to 1,  P_b(0) = P_in,i,
-   integrated with the blood pass's exact exponential step (same oxygen conservation). Result: uptake
-   U_i = Q_i * (C(P_in,i) - C(P_out,i)) and venous tension P_out,i.
-5. Tissue source: cell c of territory i receives G_i * w_c * (Pstar_i - P_c) with Pstar_i = Pbar_i + U_i / G_i (the
-   effective capillary tension). Summed over the territory this is exactly U_i, so oxygen is conserved to rounding.
-   In the linear system it adds G_i * w_c to the diagonal and G_i * w_c * Pstar_i to the right-hand side: it keeps the
-   matrix symmetric positive definite. Pstar_i is updated in the existing outer iteration, like the blood values.
+4. Capillary blood, PER CELL (owner decision of 2026-11-19, replacing one balance per territory): cell c of territory
+   i receives the share q_c = Q_i * w_c of the tip's blood at the tip's tension P_in,i and hematocrit H_i, with the
+   share g_c = G_i * w_c of the conductance, and exchanges only with its own tissue tension P_c:
+   q_c * dC(P_b, H_i)/ds = -g_c * (P_b - P_c),  s from 0 to 1,  P_b(0) = P_in,i, integrated with
+   `BloodPass.relax_pieces` (16 exact pieces). The cell's blood leaves at P_out,c and has given
+   U_c = q_c * (C(P_in,i) - C(P_out,c)), which may be negative (a cell above the incoming blood loads its own blood;
+   that oxygen leaves to the vein). The exchange of a cell is thereby capped by the blood reaching it. The venous
+   blood of tip i is the mix of its cells' outflows: content sum w_c C(P_out,c), tension from that content; the
+   compartment uptake is U_i = sum U_c. With shape "balls" a cell in several territories has one such term per
+   territory. This is the perfusion-zone coupling of Fritz et al. 2022 (each point fed at the terminal value and
+   drained at its own value) with the Crone-Renkin plug-flow form inside the cell (literature notes section 11).
+5. Tissue source: cell c receives U_c. In the linear system U_c is linearized at the last iterate,
+   U_c = U0_c - A_c (P_c - P0_c) with A_c = -dU_c/dP_c in [0, g_c]: A_c on the diagonal and U0_c + A_c P0_c on the
+   right-hand side. The term is diagonal (no coupling between cells), so the matrix stays symmetric positive definite;
+   the fixed point is the model above and oxygen is conserved to rounding (sum of the cell sources = sum U_c).
+   No effective capillary tension per territory exists any more; the earlier shared-tension coupling moved oxygen
+   sideways through the compartment without a flow limit (3.5 to 12% of the net capillary uptake, 99.8% of it given
+   by cells within 50 um of a vessel wall) and was removed.
 6. Consuming tissue = (cells within `tissue_distance` of a vessel wall) or (cells of any territory), lumens excluded.
 
 Only two combinations of the unknown capillary numbers matter: k_L * rho_L (conductance per tissue volume) and the
@@ -100,3 +113,8 @@ No optic nerve capillary density or capillary length was found in the literature
 2. Territory shape: non-overlapping grown regions by default; one comparison run with overlapping balls.
 3. Consuming tissue: the near-vessel band united with the territories.
 4. Blood entering the capillaries: each tip's own blood tension from the blood pass.
+
+## Decision (project owner, 2026-11-19, page `.lavish/capillary-coupling-decisions.html`)
+Capillary coupling: per-cell blood balance now (Model items 4 and 5), and a short spec for an advected capillary field
+(capillary blood oxygen carried cell to cell by a Darcy flow from the tips) to decide on later:
+`docs/capillary_advected_field_spec.md`.
