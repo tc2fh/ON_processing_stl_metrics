@@ -260,6 +260,7 @@ def test_run_adds_three_layers_with_correct_placement_and_limits(solved) -> None
     assert tissue.colormap.name == viewer.layers[VESSEL].colormap.name and tissue.colorbar.visible
     vessels = viewer.layers[VESSEL]
     assert tuple(vessels.contrast_limits) == (0.0, INLET_PO2) and vessels.metadata["colorbar"] == PO2_BAR
+    assert tissue.metadata["inlet"] == vessels.metadata["inlet"] == float(INLET_PO2)
     assert not vessels.colorbar.visible  # one shared bar, on the tissue layer
     assert tuple(vessels.units) == ("um",) * 3 and viewer.layers[BOX].colorbar.visible is False
 

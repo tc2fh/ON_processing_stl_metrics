@@ -30,7 +30,6 @@ from scripts.oxygen_napari import (
     NOT_CONVERGED,
     PO2_BAR,
     SOURCE_BAR,
-    TREE_BAR,
     TREE_FOLDER,
     OxygenPanel,
 )
@@ -387,7 +386,8 @@ def test_loading_a_result_shows_the_layers_with_names_shapes_and_values(make_pan
         == tuple(vessels.contrast_limits)
         == tuple(tips.face_contrast_limits)
     )
-    assert tissue.metadata["colorbar"] == vessels.metadata["colorbar"] == tips.metadata["colorbar"] == TREE_BAR
+    assert tissue.metadata["colorbar"] == vessels.metadata["colorbar"] == tips.metadata["colorbar"] == PO2_BAR
+    assert tissue.metadata["inlet"] == vessels.metadata["inlet"] == tips.metadata["inlet"] == 75.0
     assert tissue.projection_mode.value == "none" and tissue.rendering == "mip"
     assert np.array_equal(labels.data, (expected["territory"] + 1).transpose(2, 1, 0)) and labels.data.min() == 0
     assert labels.data.max() == len(expected["tip_node"]) > 0
@@ -823,8 +823,46 @@ def test_a_vessels_only_summary_has_no_capillary_lines(make_panel, results) -> N
     assert "capillaries: perfusion" not in text and "venous PO2" not in text and "inlet PO2 75 mmHg" in text
 
 
-def test_the_box_group_and_the_whole_tree_group_have_their_own_colorbars(make_panel, results) -> None:
-    """Box inlet 100 next to a tree result at 75: two bars with their own labels and limits, each drawn once.
+def box_and_tree(
+    make_panel: Callable[..., tuple[napari.Viewer, OxygenPanel]], results: dict[str, Path], box_inlet: float
+) -> tuple[napari.Viewer, OxygenPanel, list[napari.layers.Layer]]:
+    """Show a box result at the given inlet and then the capillary tree result (inlet 75).
+
+    Args:
+        make_panel: Fixture building viewers.
+        results: Fixture with the saved results.
+        box_inlet: Inlet PO2 of the box solve, mmHg.
+
+    Returns:
+        (viewer, panel, the five PO2 layers: box tissue, box vessels, tree tissue, tree vessels, tree tips).
+    """
+    viewer, panel = make_panel()
+    frame_view(viewer)
+    panel.device.setCurrentText("cpu")
+    panel.consumption.setValue(LOW_CONSUMPTION)
+    panel.spacing.setValue(SPACING)
+    panel.inlet.setValue(box_inlet)
+    run_and_wait(panel)
+    panel.open_result(results["capillary"])
+    tree_tissue, tree_vessel, _, _, tips = panel.tree_layers
+    return viewer, panel, [*panel.layers[:2], tree_tissue, tree_vessel, tips]
+
+
+def po2_limits(layer: napari.layers.Layer) -> tuple[float, float]:
+    """Read the colour limits of a PO2 layer, whatever its type.
+
+    Args:
+        layer: Image, Surface or Points layer.
+
+    Returns:
+        (low, high) in mmHg.
+    """
+    return tuple(layer.face_contrast_limits if isinstance(layer, napari.layers.Points) else layer.contrast_limits)
+
+
+def test_all_po2_layers_share_one_colorbar_and_the_highest_inlet(make_panel, results) -> None:
+    """Box inlet 100 next to a tree result at 75: all five layers 0-100, one bar drawn by the first visible layer,
+    limits following the set of layers (removal, a higher tree inlet) but not the visibility.
 
     Args:
         make_panel: Fixture building viewers.
@@ -833,34 +871,116 @@ def test_the_box_group_and_the_whole_tree_group_have_their_own_colorbars(make_pa
     Returns:
         None.
     """
-    viewer, panel = make_panel()
-    frame_view(viewer)
-    panel.device.setCurrentText("cpu")
-    panel.consumption.setValue(LOW_CONSUMPTION)
-    panel.spacing.setValue(SPACING)
-    panel.inlet.setValue(100.0)
-    run_and_wait(panel)
-    panel.open_result(results["capillary"])
-    tree_tissue, tree_vessel, _, source, tips = panel.tree_layers
-    assert tuple(panel.layers[0].contrast_limits) == (0.0, 100.0) and tuple(tree_tissue.contrast_limits) == (0.0, 75.0)
-    groups = {PO2_BAR: [*panel.layers[:2]], TREE_BAR: [tree_tissue, tree_vessel, tips]}
-    tips.visible = True
-    for label, group in groups.items():
-        for first in range(len(group)):
-            for layer in group:
-                layer.visible = group.index(layer) >= first
-            drawn, lines = bars_and_labels(viewer)
-            assert drawn == lines and drawn.count(label) == 1
-            assert [colorbar.visible for colorbar in map(oxygen_napari.colorbar_of, group)] == [
-                i == first for i in range(len(group))
-            ]
-    for layer in (*groups[PO2_BAR], *groups[TREE_BAR]):
+    viewer, panel, group = box_and_tree(make_panel, results, 100.0)
+    source = panel.tree_layers[3]
+    assert [layer.metadata["inlet"] for layer in group] == [100.0, 100.0, 75.0, 75.0, 75.0]
+    assert [po2_limits(layer) for layer in group] == [(0.0, 100.0)] * 5
+    group[4].visible = True
+    for first in range(len(group)):
+        for index, layer in enumerate(group):
+            layer.visible = index >= first
+        drawn, lines = bars_and_labels(viewer)
+        assert drawn == lines and drawn.count(PO2_BAR) == 1  # the flow layer's own bar may be there too
+        assert [oxygen_napari.colorbar_of(layer).visible for layer in group] == [i == first for i in range(5)]
+    for layer in group:
+        layer.visible = False
+    drawn, lines = bars_and_labels(viewer)
+    assert drawn == lines and PO2_BAR not in drawn
+    assert not any(oxygen_napari.colorbar_of(layer).visible for layer in group)
+    for layer in group:
         layer.visible = True
+    source.visible = True  # its own bar next to the shared one
     drawn, lines = bars_and_labels(viewer)
-    assert drawn == lines and drawn.count(PO2_BAR) == 1 and drawn.count(TREE_BAR) == 1
-    source.visible = True  # its own bar next to the others
+    assert drawn == lines and SOURCE_BAR in drawn and drawn.count(PO2_BAR) == 1
+    source.visible = False
+
+    group[2].contrast_limits = (5.0, 60.0)  # a hand-set contrast survives hiding and showing
+    for layer in (group[2], group[0]):
+        layer.visible = False
+        layer.visible = True
+    assert po2_limits(group[2]) == (5.0, 60.0) and po2_limits(group[0]) == (0.0, 100.0)
+
+    group[0].visible = group[1].visible = False  # hidden layers still count: the box keeps the limits at 100
+    viewer.layers.remove(group[4])
+    assert [po2_limits(layer) for layer in group[:4]] == [(0.0, 100.0)] * 4
+
+    viewer.layers.remove(group[0])
+    viewer.layers.remove(group[1])
+    assert [po2_limits(layer) for layer in group[2:4]] == [(0.0, 75.0)] * 2
     drawn, lines = bars_and_labels(viewer)
-    assert drawn == lines and SOURCE_BAR in drawn and drawn.count(TREE_BAR) == 1
+    assert drawn == lines and drawn.count(PO2_BAR) == 1
+
+
+def test_a_tree_result_with_a_higher_inlet_raises_the_box_limits(make_panel, results) -> None:
+    """Box inlet 50 and a tree result at 75: all five layers 0-75; removing the tree layers returns the box to 0-50.
+
+    Args:
+        make_panel: Fixture building viewers.
+        results: Fixture with the saved results.
+
+    Returns:
+        None.
+    """
+    viewer, _, group = box_and_tree(make_panel, results, 50.0)
+    assert [layer.metadata["inlet"] for layer in group] == [50.0, 50.0, 75.0, 75.0, 75.0]
+    assert [po2_limits(layer) for layer in group] == [(0.0, 75.0)] * 5
+    for layer in group[2:]:
+        viewer.layers.remove(layer)
+    assert [po2_limits(layer) for layer in group[:2]] == [(0.0, 50.0)] * 2
+
+
+def test_a_box_rerun_moves_the_limits_of_the_tree_layers(make_panel, results) -> None:
+    """With a tree result at 75 shown, a box re-run at 100 raises the tree layers to 100; one at 40 lowers all to 75.
+
+    Args:
+        make_panel: Fixture building viewers.
+        results: Fixture with the saved results.
+
+    Returns:
+        None.
+    """
+    _, panel, _ = box_and_tree(make_panel, results, 50.0)
+    for inlet, high in ((100.0, 100.0), (40.0, 75.0)):
+        panel.inlet.setValue(inlet)
+        run_and_wait(panel)
+        group = panel.po2_layers()
+        assert len(group) == 5 and [layer.metadata["inlet"] for layer in panel.layers[:2]] == [inlet, inlet]
+        assert [po2_limits(layer) for layer in group] == [(0.0, high)] * 5
+
+
+def test_a_failed_box_swap_leaves_the_viewer_and_limits_as_before(make_panel, results, monkeypatch) -> None:
+    """A box re-run at 50 whose swap fails after the old layers were removed restores box 0-100, tree 0-100, one bar.
+
+    Args:
+        make_panel: Fixture building viewers.
+        results: Fixture with the saved results.
+        monkeypatch: Fixture patching the viewer's layer list.
+
+    Returns:
+        None.
+    """
+    viewer, panel, group = box_and_tree(make_panel, results, 100.0)
+    remove = viewer.layers.remove
+    calls: list[object] = []
+
+    def failing_remove(layer: object) -> None:
+        calls.append(layer)
+        if len(calls) == 3:  # the first two removals took the old box layers out
+            raise RuntimeError("boom")
+        remove(layer)
+
+    monkeypatch.setattr(viewer.layers, "remove", failing_remove)
+    panel.inlet.setValue(50.0)
+    run_and_wait(panel)
+    monkeypatch.undo()
+    assert "boom" in panel.status.text() and len(calls) >= 3 and not panel.swapping  # the rollback removes more
+    restored = panel.po2_layers()
+    assert [layer.name for layer in restored] == [layer.name for layer in group]
+    assert all(layer in viewer.layers for layer in restored)
+    assert [layer.metadata["inlet"] for layer in restored] == [100.0, 100.0, 75.0, 75.0, 75.0]
+    assert [po2_limits(layer) for layer in restored] == [(0.0, 100.0)] * 5
+    drawn, lines = bars_and_labels(viewer)
+    assert drawn == lines and drawn.count(PO2_BAR) == 1
 
 
 def test_the_panel_keeps_its_minimum_width(make_panel, results) -> None:

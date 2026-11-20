@@ -33,8 +33,9 @@ replaced as a whole by the next result:
 
 Convergence: the layer names of a result that did not converge end in NOT CONVERGED, and the viewer's corner text then
 carries the line OXYGEN NOT CONVERGED (the layers' metadata flag "not_converged"; Labels cannot carry it). Colorbars:
-the box tissue and vessel layers share one (PO2_BAR, drawn by the first visible one); the whole-tree tissue, vessel and
-tip layers share another (TREE_BAR) because its limits are those of the result's own inlet tension.
+all PO2 layers (box tissue and vessels, whole-tree tissue, vessels and tips) share one (PO2_BAR, drawn by the first
+visible one) and the limits 0 to the highest inlet PO2 (their metadata "inlet") among those in the viewer, so that a
+colour means the same PO2 everywhere; the limits are set when such a layer is shown or removed, not when it is hidden.
 """
 
 from __future__ import annotations
@@ -102,7 +103,7 @@ TISSUE_FRACTION = 0.75
 COEFFICIENTS = {"gpu": (1.0, 4e-3, 2e-7, 2.4e-9), "cpu": (1.0, 1.6e-2, 0.0, 2.4e-6)}
 # Viridis without its darkest tenth, so that low values stay visible on the black canvas.
 COLORMAP = Colormap(ensure_colormap("viridis").map(np.linspace(0.1, 1.0, 256)), name="viridis-trim")
-PO2_BAR = "PO2 tissue+vessel [mmHg]"  # the shared colorbar label: short, so that it fits a narrow canvas corner
+PO2_BAR = "PO2 [mmHg]"  # the colorbar label of all PO2 layers: short, so that it fits a narrow canvas corner
 INLET_RANGE = (1.0, 760.0)  # mmHg; no oxygen at the inlet is no model, and the color range needs 0 < inlet
 NOT_CONVERGED = " - NOT CONVERGED"
 TOOLTIP_LINES, TOOLTIP_WIDTH = 10, 160  # the most solver warnings (and characters of each) a tooltip carries
@@ -111,7 +112,6 @@ ORANGE = "color: #e67e22"
 TREE_PREFIX = "whole tree "
 TREE_LAYERS = (TISSUE, VESSEL, "territories", "capillary source", "tips")  # in this order
 TREE_FOLDER = "whole_tree_results"  # next to the tree's Network.dat
-TREE_BAR = "whole tree PO2 [mmHg]"  # the colorbar of the whole-tree tissue, vessel and tip layers
 SOURCE_BAR = "capillary source [cm3 O2/s per cell]"
 TREE_MARGIN = 100.0  # um of tissue around the vessels in a whole-tree run (the runner's default, passed explicitly)
 # Options of a whole-tree run that the panel never sets: the runner's value when absent (None, or False for a switch).
@@ -408,7 +408,10 @@ def whole_tree_layers(data: dict, network: netflow.Network) -> tuple[list[napari
     flag = {"not_converged": not ok}
     units = ("um",) * 3
     cells = {"scale": (h, h, h), "translate": low + h / 2, "units": units}  # a pixel is centered on its grid point
-    bar = {"colormap": COLORMAP, "contrast_limits": (0.0, inlet), "metadata": {"colorbar": TREE_BAR, **flag}}
+    bar = {
+        "colormap": COLORMAP, "contrast_limits": (0.0, inlet),
+        "metadata": {"colorbar": PO2_BAR, "inlet": float(inlet), **flag},
+    }  # fmt: skip
 
     np.copyto(data["po2"], np.float32(np.nan), where=~data["tissue"])
     pieces = SimpleNamespace(ax=data["piece_position"], mainseg=data["piece_segment"], pv=data["piece_po2"])
@@ -569,7 +572,7 @@ class OxygenPanel(QScrollArea):
         self.tree_base, self.tree_converged = "", True  # its summary text and convergence
         self.tree_flow, self.tree_used = flow_panel.result, None  # the first flow; the flow shown with the result
         self.staging: Path | None = None  # the folder the running whole-tree solver writes into
-        self.swapping = False  # whether the whole-tree layers are being replaced (a removal is then not the user's)
+        self.swapping = False  # whether layers are being replaced (a removal is then not the user's)
         tick = functools.partial(self.show_elapsed, self.tree_status, "Running whole tree")
         self.tree_job = SolverRun(self, tick, self.end_tree_run)
         weak = weakref.WeakMethod(self.discard_staging)  # a strong reference would keep the panel alive
@@ -889,7 +892,7 @@ class OxygenPanel(QScrollArea):
                 napari.layers.Image(
                     po2,
                     name=names[0],
-                    metadata={"colorbar": PO2_BAR, **flag},
+                    metadata={"colorbar": PO2_BAR, "inlet": float(inlet), **flag},
                     colormap=COLORMAP,
                     contrast_limits=(0.0, inlet),
                     interpolation2d="nearest",
@@ -903,7 +906,7 @@ class OxygenPanel(QScrollArea):
                 napari.layers.Surface(
                     (vertices, faces, vertex_values),
                     name=names[1],
-                    metadata={"colorbar": PO2_BAR, **flag},
+                    metadata={"colorbar": PO2_BAR, "inlet": float(inlet), **flag},
                     colormap=COLORMAP,
                     contrast_limits=(0.0, inlet),
                     shading="smooth",
@@ -920,7 +923,6 @@ class OxygenPanel(QScrollArea):
                     **units,
                 ),
             ]
-            new[0].colorbar.visible = True  # one bar for both layers; share_colorbar moves it when the tissue is hidden
 
             lines = [f"converged after {result.iterations} iterations"]
             if not result.converged:
@@ -960,8 +962,11 @@ class OxygenPanel(QScrollArea):
 
             shown = {role: layer for role, layer in enumerate(self.layers) if layer in self.viewer.layers}
             point = self.viewer.dims.point[0]
-            swap_layers(self.viewer.layers, shown, new, names)
-            self.viewer.dims.set_point(0, point)  # the new z range made napari's slider snap the slice to its new grid
+            self.swapping = True
+            try:
+                swap_layers(self.viewer.layers, shown, new, names)
+            finally:
+                self.swapping = False
         except Exception as error:  # noqa: BLE001 - whatever fails, the panel must keep its previous state
             self.fail(self.status, f"The result could not be shown: {error}", type(error).__name__)
             self.refresh()  # the removals during the swap hid the summary of the layers that were put back
@@ -970,27 +975,44 @@ class OxygenPanel(QScrollArea):
         for layer in new[:2]:
             layer.events.visible.connect(self.share_colorbar)
         self.share_colorbar()
+        self.viewer.dims.set_point(0, point)  # the new z range made napari's slider snap the slice to its new grid
         self.base, self.tooltip = "\n".join(lines), "\n".join(tooltip)
         self.refresh()
 
+    def po2_layers(self) -> list[napari.layers.Layer]:
+        """List the PO2 layers that are in the viewer, hidden or not.
+
+        Returns:
+            Box tissue, box vessels, whole-tree tissue, whole-tree vessels, whole-tree tips (those that exist).
+        """
+        group = [*self.layers[:2], *self.tree_layers[:2], *self.tree_layers[4:]]
+        return [layer for layer in group if layer in self.viewer.layers]
+
     def share_colorbar(self, event: Event | None = None) -> None:
-        """Show one colorbar per group for the layers that share it: of the box solve (tissue, vessels) and of the
-        whole tree (tissue, vessels, tips). The first visible layer of a group draws its bar.
+        """Draw one colorbar for all PO2 layers, on the first visible one. Without an event (a PO2 layer was shown or
+        removed) also give all of them the limits 0 to the highest inlet PO2 among them (hidden ones count); a
+        visibility event leaves the limits alone, so that a contrast the user set survives hiding and showing.
 
         Args:
-            event: Napari visibility event of one of the layers (unused).
+            event: Napari visibility event of one of the layers (unused), or None.
 
         Returns:
             None.
         """
-        for group in (self.layers[:2], [*self.tree_layers[:2], *self.tree_layers[4:]]):
-            first = True
-            for layer in (layer for layer in group if layer in self.viewer.layers):
-                colorbar_of(layer).visible = layer.visible and first
-                first = first and not layer.visible
+        group, first = self.po2_layers(), True
+        limits = (0.0, max((layer.metadata["inlet"] for layer in group), default=0.0))
+        for layer in group:
+            if event is None:
+                if isinstance(layer, napari.layers.Points):
+                    layer.face_contrast_limits = limits
+                else:
+                    layer.contrast_limits = limits
+            colorbar_of(layer).visible = layer.visible and first
+            first = first and not layer.visible
 
     def release_removed(self, event: Event) -> None:
-        """Empty a whole-tree layer that the user removed (napari keeps removed layers alive).
+        """Empty a whole-tree layer that the user removed (napari keeps removed layers alive) and, if it was a PO2
+        layer, recompute the limits of the others. Nothing is done while layers are being swapped.
 
         Args:
             event: Napari layer-list removal event.
@@ -998,8 +1020,12 @@ class OxygenPanel(QScrollArea):
         Returns:
             None.
         """
-        if not self.swapping and event.value in self.tree_layers:
+        if self.swapping:
+            return
+        if event.value in self.tree_layers:
             empty_layer(event.value)
+        if "inlet" in event.value.metadata:  # only the PO2 layers carry it
+            self.share_colorbar()
 
     def tree_path(self) -> Path:
         """Name the result file of the whole-tree options in the panel.
@@ -1219,7 +1245,6 @@ class OxygenPanel(QScrollArea):
                 swap_layers(self.viewer.layers, old, layers, names)
             finally:
                 self.swapping = False
-            self.viewer.dims.set_point(0, point)  # the new z range made napari's slider snap the slice to its new grid
         except Exception as error:  # noqa: BLE001 - whatever fails, the panel must keep its previous state
             reason = f"the file lacks the entry {error}" if isinstance(error, KeyError) else str(error)
             self.fail(self.tree_status, f"{path.name} cannot be shown: {reason}", type(error).__name__)
@@ -1232,5 +1257,6 @@ class OxygenPanel(QScrollArea):
         for layer in (*layers[:2], *layers[4:]):
             layer.events.visible.connect(self.share_colorbar)
         self.share_colorbar()
+        self.viewer.dims.set_point(0, point)  # the new z range made napari's slider snap the slice to its new grid
         self.tree_status.setText("")
         self.refresh()
