@@ -92,6 +92,39 @@ to be lifted.
 | Capillary coupling | Per-cell capillary blood balance now (each territory cell gets its share of the tip's blood and exchanges only with that; spec Model items 4 and 5), and a short spec for an advected capillary field to decide on later. Reason: one capillary value per territory moved oxygen sideways with no flow limit (literature notes section 11). |
 | Next work, in this order | Whole-field results in the viewer and the 25 um whole-tree run on the cluster (with the Km 1.6 sensitivity run) in parallel; then the lead's line-by-line read of the older Green's bindings and panel code; then scoping of the nerve region mapping with options. |
 
+## Fourth finding (2026-11-19): the modeled tree lies outside the nerve
+
+Nerve scoping on the lightsheet volume (`F29_74_1_5X_all_6um__singleViewStitch_Sbg_Dcv_imaris_p_0.ims`, channel 1,
+resolution level 4, same coordinate frame as the tree): the nerve is a dark core about 3 to 4 mm across inside a bright
+ring. The project owner confirmed on 2026-11-19 that the bright ring is the nerve sheath and that the modeled tree
+(the largest of the mesh's 14,623 components) lies outside the nerve, on and around the sheath and in the surrounding
+tissue. A crude automatic outline of the core (it undershoots, and closes over only about half the nerve length) puts
+0% of the tree's points inside and about 1% or fewer within 500 um.
+
+What this means for the results so far: every oxygen number of the whole-tree runs describes sheath and surrounding
+tissue supplied by this tree, computed with nerve consumption parameters. None of it describes nerve tissue. Not
+verified: whether vessels inside the nerve exist in the data but were not labelled or not segmented.
+
+## Decisions taken on 2026-11-19, second set (project owner, in the session)
+
+| Topic | Decision |
+|---|---|
+| Bright ring | It is the nerve sheath; the tree is outside the nerve. |
+| PO2 colour bars in the viewer | One shared bar for the box solve and the whole tree, range 0 to the highest inlet PO2 among the results in the viewer. |
+| Outlining the nerve | Leaning to an automatic proposal corrected by hand in the viewer; still under discussion (which tool makes the proposal). |
+| What the outline is for | The owner is interested in both (A) extending the tissue domain into the nerve and asking how much oxygen reaches it from the sheath vessels, and (B) vessels inside the nerve. B was checked first (below). |
+| Nerve boundary | For now the dim grey band between the dark core and the bright ring counts as nerve: the nerve is everything inside the inner edge of the bright ring. It starts at the globe near x = 3 mm and runs to the end of the volume. |
+| Outlining tool | micro-sam 2 (SAM 2 propagation along the nerve), refined automatically over several rounds without hand editing; trial in `E:\LivingEye\nerve_outline_trial\` (outside the repository). |
+
+Check B (2026-11-19): no skeleton of the full mesh is saved, so the surface of the 1M-face mesh (all 14,623 components)
+was screened against the rough core outline. Along the outlined stretch (46% of the mesh area) 0.00% of the mesh lies
+inside the core and no component is mostly inside; on six plotted cross-sections the whole area inside the bright ring
+is empty of mesh. The raw imaging does show weak signal inside the nerve on the one cross-section looked at
+(x = 10.5 mm, contrast stretched to the interior, far dimmer than the sheath): a few line-shaped vessels in channel 0,
+a bright pair at the centre (possibly the central retinal vessels) and a dense field of dots and filaments in channels
+1 and 2 that may be small vessels or nerve fibre bundles and septa. Vessels inside the nerve would need a new
+segmentation of that weak signal.
+
 ## Roadmap items stated by the project owner
 
 1. Nerve region, step 1: find a way to map out the region of the nerve (likely not trivial) and record and compare
