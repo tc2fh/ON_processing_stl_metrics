@@ -90,9 +90,12 @@ KEEPALIVE_SECONDS = 15.0  # an idle event stream gets a comment line this often,
 CLICK_PIXELS = 3.0  # a click this many pixels of a 2D view outside a vessel wall still picks it
 FLOW_NAMES = [name for _, name, _ in QUANTITIES]
 FLOW_LAYERS = (*FLOW_NAMES, "boundary nodes", NODE_BAR)
+TUBES = (TREE_PREFIX + "vessel PO2", BOX_PREFIX + "vessel PO2")  # tube layers that take turns with the flow quantities
 VIEW_PIXELS = 420  # the data's longest side spans this many pixels of a 2D view at the start
 STEP_UM = 50.0  # the 2D views' slice step without images: one cell of the default whole-tree grid
 VIEWS = ("xy", "xz", "yz")  # the 2D views beside the large 3D view
+ORIENTATIONS = {"xy": [0.0, 0.0, 0.0, 1.0], "xz": [0.5**0.5, 0.0, 0.0, 0.5**0.5], "yz": [0.0, 0.5**0.5, 0.0, 0.5**0.5]}
+SECTION_PIXELS = 3 * VIEW_PIXELS  # an image slice in the 3D view spans three times the data's longest side
 GIB = 2**30
 LIST_PIXELS = 310  # width of neuroglancer's layer list on the left: one row per layer, as napari's
 CACHE_SECONDS = 2.0  # how often the panel's Imaris cache line is refreshed
@@ -261,10 +264,12 @@ class App:
         self.listeners: set[asyncio.Event] = set()  # one per open event stream, used on the event loop only
         self.bars: dict[str, dict] = {}  # the colour bar of every layer that has one, by layer name
         self.visible: set[str] = set()
+        self.hiding: set[str] = set()  # layers this App is about to hide
         self.flow: FlowSection | None = None
         self.oxygen: OxygenSection | None = None
         self.box: BoxSection | None = None
         self.files: list[ImsFile] = []  # open Imaris files whose layers are shown
+        self.volume = ""  # the image layer that the Imaging section's switch volume-renders in 3D
         self.panel = {
             "title": title, "viewer_url": f"/v/{viewer.token}/", "colorbars": [], "flow": None, "box": None,
             "oxygen": None, "imaging": None,
@@ -338,8 +343,9 @@ class App:
         self.follow_state()
 
     def follow_state(self) -> None:
-        """Keep at most one flow quantity layer visible (the one shown last) and show the colour bars of the visible
-        layers in layer order, one per label (the PO2 layers share one). Called on every neuroglancer state change,
+        """Keep at most one tube layer visible (the one shown last: a flow quantity or the vessel PO2 of a whole-tree
+        or box result, as napari shows one flow quantity at a time) and show the colour bars of the visible layers in
+        layer order, one per label (the PO2 layers share one). Called on every neuroglancer state change,
         so it reads the raw state only.
 
         Returns:
@@ -353,10 +359,14 @@ class App:
             pixel = float(raw.get("crossSectionScale", 1.0)) * max(scales)
             if self.box.centre is None or not np.allclose(centre, self.box.centre) or pixel != self.box.pixel:
                 self.box.refresh(centre, pixel)
-        quantities = [name for name in names if name in FLOW_NAMES]
+        names = [name for name in names if name not in self.hiding]  # hidden already, the state just lags
+        quantities = [name for name in names if name in FLOW_NAMES or name.startswith(TUBES)]
         if len(quantities) > 1:
             keep = next((name for name in quantities if name not in self.visible), quantities[0])
-            self.loop.call_soon_threadsafe(self.hide, [name for name in quantities if name != keep])
+            hidden = [name for name in quantities if name != keep]
+            self.hiding.update(hidden)
+            names = [name for name in names if name not in self.hiding]
+            self.loop.call_soon_threadsafe(self.hide, hidden)
         self.visible = set(names)
         bars, labels = [], set()
         for name in names:
@@ -392,6 +402,7 @@ class App:
             for layer in state.layers:
                 if layer.name in names:
                     layer.visible = False
+        self.hiding.difference_update(names)
 
     def pick(self, action: neuroglancer.viewer_config_state.ActionState) -> None:
         """Describe the vessel clicked in the viewer in the flow section (neuroglancer action, event loop).
@@ -1059,6 +1070,13 @@ class ActionHandler(AppHandler):
         elif section == "box" and action == "cancel" and self.app.box is not None:
             self.app.box.run.cancel()
             self.answer("")
+        elif section == "imaging" and action == "volume" and self.app.panel["imaging"] is not None:
+            on = body.get("on")
+            if isinstance(on, bool) and self.app.volume:
+                with self.app.viewer.txn() as state:
+                    state.layers[self.app.volume].volume_rendering_mode = "max" if on else False
+                self.app.update("imaging", volume=on)
+            self.answer("" if isinstance(on, bool) and self.app.volume else "no image channel to render")
         elif section == "flow" and action == "hover":
             position = body.get("position")
             valid = isinstance(position, list) and len(position) == 3 and all(
@@ -1178,7 +1196,8 @@ def serve(
         app.oxygen = OxygenSection(app, network, results, folder if runnable else None)
         corners.append(np.array([network.cnode.min(axis=0), network.cnode.max(axis=0)]))
     if files:
-        app.panel["imaging"] = {"files": [describe_ims(ims) for ims in files], "cache": ""}
+        app.panel["imaging"] = {"files": [describe_ims(ims) for ims in files], "cache": "", "volume": False}
+        app.volume = next((name for name, *_ in shown if images and name.endswith(f": {files[0].path.stem}")), "")
         threading.Thread(target=app.watch_cache, daemon=True).start()
     if not corners:
         raise ValueError("nothing to show: give a network, an image or a label file")
@@ -1193,8 +1212,16 @@ def serve(
         state.projection_scale = 1.2 * extent / step
         state.cross_section_depth = extent / step  # the 2D views draw every vessel (napari projects them too)
         names = [layer.name for layer in state.layers]
+        three_d = "3d"
+        if files:  # images show their xy, xz and yz slices in the 3D view too (napari's 3D shows the image volume)
+            three_d = neuroglancer.DataPanelLayout(type="3d", cross_sections={
+                view: neuroglancer.CrossSection(
+                    width=SECTION_PIXELS, height=SECTION_PIXELS,
+                    orientation=neuroglancer.LinkedOrientationState(value=ORIENTATIONS[view], link="unlinked"),
+                ) for view in VIEWS
+            })  # fmt: skip
         state.layout = neuroglancer.row_layout([
-            neuroglancer.LayerGroupViewer(layout="3d", layers=names, flex=2),
+            neuroglancer.LayerGroupViewer(layout=three_d, layers=names, flex=2),
             neuroglancer.column_layout([neuroglancer.LayerGroupViewer(layout=view, layers=names) for view in VIEWS]),
         ])  # fmt: skip
         state.cross_section_background_color = "#000000"
@@ -1204,7 +1231,8 @@ def serve(
         (rf"{prefix}/", PageHandler, {"app": app}),
         (rf"{prefix}/static/(.*)", tornado.web.StaticFileHandler, {"path": str(STATIC)}),
         (rf"{prefix}/api/events", EventsHandler, {"app": app}),
-        (rf"{prefix}/api/(oxygen|flow|box)/(load|options|run|cancel|hover|view)", ActionHandler, {"app": app}),
+        (rf"{prefix}/api/(oxygen|flow|box|imaging)/(load|options|run|cancel|hover|view|volume)", ActionHandler,
+         {"app": app}),
     ]
     done = concurrent.futures.Future()
 

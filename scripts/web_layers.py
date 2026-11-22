@@ -450,9 +450,9 @@ def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
     """Build the layers of an Imaris file as the napari viewer shows it: one additive image layer per channel in the
     file's colour and a colour range taken from the data (channel_range), or one label layer (2D views only: meshing a
     label volume would need all of it in memory). Chunks are flat (2D views read planes, not cubes: 16 times less data
-    on the real files). As napari, the 3D view volume-renders the first channel (maximum projection, at the coarse
-    level neuroglancer picks; dark voxels see-through): 6 s more first load over a 200 ms link on the 329 GB file,
-    where all channels doubled it.
+    on the real files). The 3D view shows the slices: neuroglancer volume-renders from a very coarse level (blockier
+    than napari's overview), so volume rendering is a switch of the panel (the shader's VOLUME_RENDERING branch keeps
+    dark voxels see-through, so vessels keep their colours).
 
     Args:
         ims: The open file.
@@ -480,10 +480,8 @@ def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
             "void main() {\n  float n = normalized();\n"
             "  if (VOLUME_RENDERING) { emitRGBA(vec4(color * n, n)); } else { emitRGB(color * n); }\n}\n"
         )
-        layer = neuroglancer.ImageLayer(
-            source=served(volume, volume.placement), shader=shader, blend="additive", opacity=1.0,
-            volume_rendering_mode="max" if channel == 0 else False,  # napari renders the first channel in 3D too
-        )
+        layer = neuroglancer.ImageLayer(source=served(volume, volume.placement), shader=shader, blend="additive",
+                                        opacity=1.0)  # fmt: skip
         shown.append((f"{info.name}: {ims.path.stem}", layer, True, None))  # the channel first: the list cuts names
     return shown
 

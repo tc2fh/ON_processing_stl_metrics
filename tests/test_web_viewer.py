@@ -272,29 +272,35 @@ def test_a_not_converged_result_marks_its_layer_names(viewer: tuple[App, str]) -
     assert not any(name.endswith("NOT CONVERGED") for name in layers(app))
 
 
-def test_colour_bars_follow_visibility_and_one_quantity_is_shown_at_a_time(viewer: tuple[App, str]) -> None:
-    """Hiding every PO2 layer removes the PO2 bar, showing the capillary source adds its bar, and showing a second
-    flow quantity hides the first."""
+def test_colour_bars_follow_visibility_and_one_tube_layer_is_shown_at_a_time(viewer: tuple[App, str]) -> None:
+    """A loaded result's vessel PO2 tubes replace the flow tubes (one tube layer, one tube colour map at a time);
+    hiding every PO2 layer removes the PO2 bar and showing the capillary source adds its bar; showing a flow quantity
+    hides the vessel PO2 tubes and showing a second quantity hides the first."""
     app, url = viewer
+    with app.viewer.txn() as state:  # a fresh load (a reload keeps the visibility the user chose)
+        for name in [layer.name for layer in state.layers if layer.name.startswith(TREE_PREFIX)]:
+            del state.layers[name]
+        state.layers["flow, log10 [nl/min]"].visible = True
     load(app, url, "good.npz")
+    wait(lambda: not layers(app)["flow, log10 [nl/min]"] and layers(app)[TREE_PREFIX + "vessel PO2 [mmHg]"])
     with app.viewer.txn() as state:
         for layer in state.layers:
             if layer.name.startswith(TREE_PREFIX):
                 layer.visible = layer.name == TREE_PREFIX + "capillary source"
-    wait(lambda: [bar["label"] for bar in app.panel["colorbars"]] == ["flow, log10 [nl/min]", SOURCE_BAR])
-    source = app.panel["colorbars"][1]
+    wait(lambda: [bar["label"] for bar in app.panel["colorbars"]] == [SOURCE_BAR])
+    source = app.panel["colorbars"][0]
     assert source["low"] == -source["high"] < 0
     with app.viewer.txn() as state:
+        state.layers[TREE_PREFIX + "vessel PO2 [mmHg]"].visible = True
+    wait(lambda: layers(app)[TREE_PREFIX + "vessel PO2 [mmHg]"])
+    with app.viewer.txn() as state:
         state.layers["pressure [mmHg]"].visible = True
-    wait(lambda: not layers(app)["flow, log10 [nl/min]"] and layers(app)["pressure [mmHg]"])
+    wait(lambda: not layers(app)[TREE_PREFIX + "vessel PO2 [mmHg]"] and layers(app)["pressure [mmHg]"])
     wait(lambda: app.panel["colorbars"][0]["label"] == "pressure [mmHg]")
     with app.viewer.txn() as state:
         state.layers["flow, log10 [nl/min]"].visible = True
-        for layer in state.layers:
-            layer.visible = layer.visible is not False or layer.name in (TREE_PREFIX + "tissue PO2 [mmHg]",
-                                                                         TREE_PREFIX + "vessel PO2 [mmHg]")
-            if layer.name == TREE_PREFIX + "capillary source":
-                layer.visible = False
+        state.layers[TREE_PREFIX + "capillary source"].visible = False
+        state.layers[TREE_PREFIX + "tissue PO2 [mmHg]"].visible = True
     wait(lambda: layers(app)["flow, log10 [nl/min]"] and not layers(app)["pressure [mmHg]"])
 
 
