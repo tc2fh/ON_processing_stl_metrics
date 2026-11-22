@@ -9,27 +9,33 @@ from __future__ import annotations
 
 import gzip
 import http.client
+import io
 import json
 import shutil
 import time
+import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import netflow
 import numpy as np
 import pytest
+from neuroglancer.downsample import downsample_with_averaging, downsample_with_striding
 from playwright.sync_api import Page, sync_playwright
 
+from scripts.ims_io import ImsFile
 from scripts.viewer_core import segment_ends
 from scripts.web_layers import (
     NODE_BAR,
     PO2_BAR,
     SOURCE_BAR,
     TREE_PREFIX,
+    ImsVolume,
     colour_table,
     lookup,
 )
 from scripts.web_viewer import OUTDATED, App, serve
+from tests.test_ims_io import virtual, write_ims
 
 ROOT = Path(__file__).resolve().parents[1]
 NETWORK = ROOT / "NetFlowV2" / "network.dat"
@@ -426,3 +432,49 @@ def test_a_click_on_a_vessel_describes_it_in_the_panel(viewer: tuple[App, str], 
     wait(lambda: app.panel["flow"]["details"].startswith(f"segment {network.segname[segment]}\n"), 10)
     page.locator("#flow-details").filter(has_text=f"segment {network.segname[segment]}").wait_for()
     assert NODE_BAR in layers(app)
+
+
+def test_imaris_chunks_come_from_the_coarsest_level_that_divides_the_request(tmp_path: Path) -> None:
+    """A chunk at a level's own factor is that level's data; a finer-than-stored factor is the next level down,
+    averaged (images) or strided (labels); a chunk beyond a level's stored size is zero-padded; bad requests raise."""
+    truth = write_ims(tmp_path / "a.ims", channels=1, levels=3)
+    ims = ImsFile(tmp_path / "a.ims")
+    try:
+        for labels, reduce in ((False, downsample_with_averaging), (True, downsample_with_striding)):
+            volume = ImsVolume(ims, 0, labels)
+            for factor, level, ratio in (((1, 1, 1), 0, 1), ((2, 2, 2), 1, 1), ((4, 4, 4), 2, 1), ((2, 4, 4), 1, 2)):
+                ratio = np.array(factor) // (2**level)
+                stored = virtual(truth[(level, 0)], level)
+                expected = reduce(stored, ratio) if (ratio > 1).any() else stored
+                end = np.array(expected.shape)
+                data, _ = volume.get_encoded_subvolume("npz", np.zeros(3, int), end, ",".join(map(str, factor)))
+                chunk = np.load(io.BytesIO(zlib.decompress(data)))
+                assert chunk.shape == tuple(end) and np.array_equal(chunk, expected[: end[0], : end[1], : end[2]])
+            with pytest.raises(ValueError):
+                volume.get_encoded_subvolume("npz", np.zeros(3, int), np.array([1000, 1, 1]), "1,1,1")
+            with pytest.raises(ValueError):
+                volume.get_encoded_subvolume("jpeg", np.zeros(3, int), np.ones(3, int), "1,1,1")
+    finally:
+        ims.close()
+
+
+def test_a_viewer_of_imaris_files_alone_shows_their_layers_and_cache(tmp_path: Path) -> None:
+    """Without a network the panel has only the imaging section; each image channel and the label file get a layer,
+    placed at the file's minimum corner."""
+    write_ims(tmp_path / "image.ims", channels=2, levels=3)
+    write_ims(tmp_path / "labels.ims", channels=1, levels=3)  # integer voxels: usable as labels
+    app, url = serve(None, images=(tmp_path / "image.ims",), labels=(tmp_path / "labels.ims",), token="imaging")
+    try:
+        assert app.panel["flow"] is None and app.panel["oxygen"] is None
+        assert [line.split(":")[0] for line in app.panel["imaging"]["files"]] == ["image.ims", "labels.ims"]
+        wait(lambda: app.panel["imaging"]["cache"].startswith("Cache: "))
+        state = app.viewer.state
+        assert [layer.name for layer in state.layers] == ["image: channel 0", "image: channel 1", "labels: labels"]
+        assert [layer.type for layer in state.layers] == ["image", "image", "segmentation"]
+        translation = np.array(state.layers["image: channel 0"].source[0].transform.matrix)[:, 3]
+        level = app.files[0].level(0, 0)
+        assert np.allclose(translation * level.scale, app.files[0].extent_min)
+        assert request(url)[0] == 200
+    finally:
+        for ims in app.files:
+            ims.close()

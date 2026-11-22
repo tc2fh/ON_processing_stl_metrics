@@ -47,6 +47,7 @@ import numpy as np
 import tornado.iostream
 import tornado.web
 
+from scripts.ims_io import ImsFile
 from scripts.viewer_core import (
     QUANTITIES,
     check_tree,
@@ -63,6 +64,7 @@ from scripts.web_layers import (
     colour_table,
     flow_layers,
     hex_colours,
+    ims_layers,
     skeleton_layer,
     surface_layer,
     whole_tree_layers,
@@ -76,6 +78,8 @@ WARNING_LINES, WARNING_WIDTH = 3, 160  # the most solver warnings (and character
 FLOW_NAMES = [name for _, name, _ in QUANTITIES]
 FLOW_LAYERS = (*FLOW_NAMES, "boundary nodes", NODE_BAR)
 VIEW_PIXELS = 600  # the network's longest side spans this many pixels of a 2D view at the start
+GIB = 2**30
+CACHE_SECONDS = 2.0  # how often the panel's Imaris cache line is refreshed
 OUTDATED = "OUTDATED: the NetFlow result has changed since this result was shown."
 
 
@@ -241,8 +245,10 @@ class App:
         self.visible: set[str] = set()
         self.flow: FlowSection | None = None
         self.oxygen: OxygenSection | None = None
+        self.files: list[ImsFile] = []  # open Imaris files whose layers are shown
         self.panel = {
-            "title": title, "viewer_url": f"/v/{viewer.token}/", "colorbars": [], "flow": None, "oxygen": None
+            "title": title, "viewer_url": f"/v/{viewer.token}/", "colorbars": [], "flow": None, "oxygen": None,
+            "imaging": None,
         }  # fmt: skip
         viewer.shared_state.add_changed_callback(self.follow_state)
         viewer.actions.add("pick-vessel", self.pick)
@@ -327,6 +333,18 @@ class App:
                 stops = hex_colours(colour_table(bar["table"]))
                 bars.append({"label": bar["label"], "low": bar["low"], "high": bar["high"], "stops": stops})
         self.update(None, colorbars=bars)
+
+    def watch_cache(self) -> None:
+        """Show how much of its budget each Imaris file's chunk cache uses, every CACHE_SECONDS (daemon thread).
+
+        Returns:
+            None.
+        """
+        while True:
+            text = "Cache: " + ", ".join(f"{ims.cache_bytes / GIB:.1f} of {ims.cache_limit / GIB:.0f} GiB"
+                                         for ims in self.files)  # fmt: skip
+            self.update("imaging", cache=text)
+            time.sleep(CACHE_SECONDS)
 
     def hide(self, names: list[str]) -> None:
         """Hide layers (event loop, after the state change that made them visible).
@@ -662,31 +680,51 @@ class ActionHandler(AppHandler):
             self.answer(f"no action {section}/{action}")
 
 
+def describe_ims(ims: ImsFile) -> str:
+    """Describe an open Imaris file in one line.
+
+    Args:
+        ims: The file.
+
+    Returns:
+        Name, channels, levels, full-resolution size (x, y, z voxels) and voxel size.
+    """
+    level = ims.level(0, 0)
+    size = " x ".join(str(n) for n in level.true_shape[::-1])
+    voxel = " x ".join(f"{v:.3g}" for v in level.scale[::-1])
+    names = ", ".join(channel.name for channel in ims.channels)
+    return f"{ims.path.name}: {names}; {ims.levels} levels; {size} voxels of {voxel} um (x, y, z)"
+
+
 def serve(
-    network_file: Path,
+    network_file: Path | None,
     params_file: Path | None = None,
     solver: str = "sor",
     meshes: tuple[Path, ...] = (),
     skeletons: tuple[Path, ...] = (),
     extra: tuple[Path, ...] = (),
+    images: tuple[Path, ...] = (),
+    labels: tuple[Path, ...] = (),
     port: int = 0,
     token: str | None = None,
 ) -> tuple[App, str]:
     """Load and simulate everything, then start the server and the viewer.
 
     Args:
-        network_file: Network.dat of the tree.
+        network_file: Network.dat of the tree, or None for a viewer without the flow and oxygen sections.
         params_file: RheolParams.dat, or None for NetFlow's defaults.
         solver: "sor" or "direct".
         meshes: Surface meshes (STL or other trimesh formats), shown translucent grey.
         skeletons: SWC skeletons, shown as thin tubes coloured by radius.
         extra: Whole-tree result files besides those in the tree's results folder (one whose file name is taken is
             offered under its full path).
+        images: Imaris image files, one additive layer per channel, read in place.
+        labels: Imaris label files, one label layer each, read in place.
         port: Port on 127.0.0.1 (0 picks a free one).
         token: The viewer's token (the key in every URL), or None for a random one.
 
     Returns:
-        The App and the panel URL.
+        The App (its `files` are the open Imaris files, for the caller to close) and the panel URL.
 
     Raises:
         OSError: If an input cannot be read.
@@ -696,15 +734,27 @@ def serve(
 
     from scripts.swc_to_netflow import read_swc
 
-    network = netflow.Network.from_file(network_file)
-    params = netflow.RheolParams.from_file(params_file) if params_file else netflow.RheolParams()
-    first = netflow.simulate(network, params, solver=solver)
+    if network_file is not None:
+        network = netflow.Network.from_file(network_file)
+        params = netflow.RheolParams.from_file(params_file) if params_file else netflow.RheolParams()
+        first = netflow.simulate(network, params, solver=solver)
+    files: list[ImsFile] = []
+    try:
+        for path in (*images, *labels):
+            files.append(ImsFile(path))
+        for ims in files[len(images) :]:
+            if ims.level(0, 0).dtype.kind not in "iu":
+                raise ValueError(f"{ims.path}: a label file must hold integer voxels, not {ims.level(0, 0).dtype}")
+    except (OSError, ValueError):
+        for ims in files:
+            ims.close()
+        raise
     surfaces = [(path.stem, trimesh.load(path, force="mesh")) for path in meshes]
     swc = [(path, read_swc(path)) for path in skeletons]
     for path, (_, _, parent) in swc:
         if (parent < 0).all():
             raise ValueError(f"{path}: skeleton has no edges")
-    found = sorted((network_file.resolve().parent / TREE_FOLDER).glob("*.npz"))
+    found = sorted((network_file.resolve().parent / TREE_FOLDER).glob("*.npz")) if network_file else []
     results = {path.name: path for path in found}
     for path in map(Path.resolve, extra):
         results[path.name if results.get(path.name, path) == path else str(path)] = path
@@ -717,15 +767,25 @@ def serve(
     asyncio.set_event_loop_policy(policy)
     server = neuroglancer.server.global_server
     app = App(viewer, "NetFlow viewer")
-    shown: list[Shown] = [(name, surface_layer(mesh.vertices, mesh.faces), True, None) for name, mesh in surfaces]
+    app.files = files
+    shown: list[Shown] = [layer for index, ims in enumerate(files) for layer in ims_layers(ims, index >= len(images))]
+    shown += [(name, surface_layer(mesh.vertices, mesh.faces), True, None) for name, mesh in surfaces]
     for path, (coordinates, radius, parent) in swc:
         layer, bar = skeleton_layer(coordinates[:, ::-1], radius, parent)  # read_swc writes napari's (z, y, x)
         shown.append((f"skeleton: {path.stem}", layer, True, bar))
     app.replace(lambda name: False, shown)
-    app.flow = FlowSection(app, network, params, solver, first)
-    app.oxygen = OxygenSection(app, network, results)
-    low, high = network.cnode.min(axis=0), network.cnode.max(axis=0)
-    with viewer.txn() as state:  # the whole network in view, as napari's reset_view
+    corners = [np.array([ims.extent_min[::-1], ims.extent_max[::-1]]) for ims in files]  # x y z
+    if network_file is not None:
+        app.flow = FlowSection(app, network, params, solver, first)
+        app.oxygen = OxygenSection(app, network, results)
+        corners.append(np.array([network.cnode.min(axis=0), network.cnode.max(axis=0)]))
+    if files:
+        app.panel["imaging"] = {"files": [describe_ims(ims) for ims in files], "cache": ""}
+        threading.Thread(target=app.watch_cache, daemon=True).start()
+    if not corners:
+        raise ValueError("nothing to show: give a network, an image or a label file")
+    low, high = np.min([c[0] for c in corners], axis=0), np.max([c[1] for c in corners], axis=0)
+    with viewer.txn() as state:  # everything in view, as napari's reset_view
         state.dimensions = UM
         state.position = (low + high) / 2
         state.cross_section_scale = float((high - low).max()) / VIEW_PIXELS
@@ -748,7 +808,8 @@ def serve(
             None.
         """
         server.app.add_handlers(r".*", handlers)
-        server.app.transforms.append(Compress)
+        if Compress not in server.app.transforms:  # a second viewer in this process shares the server
+            server.app.transforms.append(Compress)
         done.set_result(None)
 
     server.loop.call_soon_threadsafe(install)
@@ -768,18 +829,22 @@ def main(argv: list[str] | None = None) -> None:
         None.
     """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--network", type=Path, required=True, help="NetFlow Network.dat of the tree")
+    parser.add_argument("--network", type=Path, help="NetFlow Network.dat of the tree")
     parser.add_argument("--params", type=Path, help="NetFlow RheolParams.dat (default: NetFlow's defaults)")
     parser.add_argument("--solver", choices=("sor", "direct"), default="sor")
     parser.add_argument("--mesh", type=Path, action="append", default=[], help="surface mesh (repeatable)")
     parser.add_argument("--skeleton", type=Path, action="append", default=[], help="SWC skeleton (repeatable)")
     parser.add_argument("--result", type=Path, action="append", default=[], help="whole-tree OUT.npz (repeatable)")
+    parser.add_argument("--image", type=Path, action="append", default=[], help="Imaris .ims image (repeatable)")
+    parser.add_argument("--labels", type=Path, action="append", default=[], help="Imaris .ims labels (repeatable)")
     parser.add_argument("--port", type=int, default=8800, help="port on 127.0.0.1 (default 8800)")
     parser.add_argument("--token", help="fixed token in the URLs (default: random on every start)")
     args = parser.parse_args(argv)
+    if args.result and args.network is None:
+        parser.error("--result needs --network (a result belongs to a network)")
     try:
         app, url = serve(args.network, args.params, args.solver, tuple(args.mesh), tuple(args.skeleton),
-                         tuple(args.result), args.port, args.token)  # fmt: skip
+                         tuple(args.result), tuple(args.image), tuple(args.labels), args.port, args.token)  # fmt: skip
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         parser.error(" ".join(str(error).split()))
     if args.result:
@@ -790,6 +855,9 @@ def main(argv: list[str] | None = None) -> None:
         threading.Event().wait()
     except KeyboardInterrupt:
         pass
+    finally:
+        for ims in app.files:
+            ims.close()
 
 
 if __name__ == "__main__":

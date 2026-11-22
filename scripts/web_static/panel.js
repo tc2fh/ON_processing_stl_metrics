@@ -1,4 +1,4 @@
-/* Live control panel: renders flow and oxygen state pushed over SSE and posts actions. */
+/* Live control panel: renders the flow, oxygen and imaging state pushed over SSE and posts actions. */
 (() => {
   "use strict";
 
@@ -30,6 +30,9 @@
     const oxygenStatus = document.getElementById("oxygen-status");
     const oxygenConvergence = document.getElementById("oxygen-convergence");
     const oxygenSummary = document.getElementById("oxygen-summary");
+    const imagingSection = document.getElementById("imaging");
+    const imagingFiles = document.getElementById("imaging-files");
+    const imagingCache = document.getElementById("imaging-cache");
 
     let state = null;
     let viewerSet = false;
@@ -292,6 +295,10 @@
 
       renderFlow(next.flow);
       renderOxygen(next.oxygen);
+      const imaging = next.imaging || null;
+      imagingSection.hidden = imaging === null;
+      imagingFiles.textContent = imaging ? imaging.files.join("\n") : "";
+      imagingCache.textContent = imaging ? imaging.cache : "";
     }
 
     /** POST a JSON action and return its error text, or an empty string on success.

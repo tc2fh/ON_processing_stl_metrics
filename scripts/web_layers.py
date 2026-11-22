@@ -24,7 +24,10 @@ import matplotlib
 import netflow
 import neuroglancer
 import numpy as np
+from neuroglancer.chunks import encode_npz, encode_raw
+from neuroglancer.downsample import downsample_with_averaging, downsample_with_striding
 
+from scripts.ims_io import ImsFile
 from scripts.viewer_core import (
     INFLOW_COLOR,
     NO_FLOW_COLOR,
@@ -352,6 +355,105 @@ def flow_layers(result: netflow.FlowResult) -> list[Shown]:
     keys, colours = colour_keys(result.nodpress[active], bar)
     shown.append((NODE_BAR, ball_layer(net.cnode[active], np.full(len(active), 0.002 * extent), keys, colours),
                   False, bar))  # fmt: skip
+    return shown
+
+
+class ImsVolume(neuroglancer.LocalVolume):
+    """One channel of an Imaris file (scripts.ims_io) as a multi-resolution python:// volume, read in place.
+
+    Neuroglancer asks for chunks at power-of-two downsampling factors of its own choosing; each request is read from
+    the coarsest Imaris level whose binning factor divides the requested one and downsampled the rest of the way
+    (averaging, or striding for labels), so no request reads full resolution for a coarse view. Axes are the file's
+    (z, y, x); `placement` puts voxel 0 at the file's minimum corner.
+    """
+
+    def __init__(self, ims: ImsFile, channel: int, labels: bool) -> None:
+        """Wrap a channel.
+
+        Args:
+            ims: The open file (the caller keeps it open while the viewer serves it).
+            channel: Channel index.
+            labels: Whether the channel holds integer labels (a segmentation) rather than intensities.
+
+        Returns:
+            None.
+        """
+        self.ims, self.channel, self.labels = ims, channel, labels
+        level = ims.level(channel, 0)
+        scales = [float(v) for v in level.scale]
+        dimensions = neuroglancer.CoordinateSpace(names=["z", "y", "x"], units="um", scales=scales)
+        super().__init__(level, dimensions=dimensions, volume_type="segmentation" if labels else "image",
+                         max_downsampling=2**40, max_downsampled_size=128)  # fmt: skip
+        self.placement = neuroglancer.CoordinateSpaceTransform(
+            output_dimensions=dimensions, matrix=np.hstack([np.eye(3), (ims.extent_min / level.scale)[:, None]])
+        )
+
+    def get_encoded_subvolume(self, data_format: str, start: np.ndarray, end: np.ndarray, scale_key: str) -> tuple:
+        """Read and encode one requested chunk (the server's chunk route calls this on a worker thread).
+
+        Args:
+            data_format: "npz" or "raw".
+            start: First voxel (z, y, x) at the requested downsampling.
+            end: End voxel (exclusive).
+            scale_key: The downsampling factors, "fz,fy,fx".
+
+        Returns:
+            The encoded chunk and its content type.
+
+        Raises:
+            ValueError: For an invalid request (the server answers 400).
+        """
+        factor = np.array(scale_key.split(","), dtype=np.int64)
+        valid = len(factor) == 3 and (factor >= 1).all() and (start >= 0).all() and (end > start).all()
+        if not valid or (end > np.ceil(np.array(self.shape) / factor)).any():
+            raise ValueError("Invalid request.")
+        level = max(k for k in range(self.ims.levels) if not (factor % self.ims.level(self.channel, k).factor).any())
+        array = self.ims.level(self.channel, level)
+        ratio = factor // array.factor
+        box = array[tuple(slice(int(a * r), int(b * r)) for a, b, r in zip(start, end, ratio, strict=True))]
+        if (ratio > 1).any():
+            box = (downsample_with_striding if self.labels else downsample_with_averaging)(box, ratio)
+        chunk = np.zeros(end - start, box.dtype)  # a level's rounded size may fall one voxel short at the far edge
+        chunk[tuple(slice(0, n) for n in box.shape)] = box[tuple(slice(0, n) for n in chunk.shape)]
+        if data_format == "npz":
+            return encode_npz(chunk), "application/octet-stream"
+        if data_format == "raw":
+            return encode_raw(chunk), "application/octet-stream"
+        raise ValueError("Invalid data format requested.")
+
+
+def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
+    """Build the layers of an Imaris file as the napari viewer shows it: one additive image layer per channel in the
+    file's colour and colour range (3D: maximum projection), or one label layer (2D views only: meshing a label
+    volume would need all of it in memory).
+
+    Args:
+        ims: The open file.
+        labels: Whether it is a label file (its first channel is used).
+
+    Returns:
+        The layers, named "FILE: CHANNEL" or "FILE: labels".
+    """
+    if labels:
+        volume = ImsVolume(ims, 0, labels=True)
+        source = neuroglancer.LayerDataSource(volume, transform=volume.placement,
+                                              subsources={"bounds": False, "meshes": False})  # fmt: skip
+        return [(f"{ims.path.stem}: labels", neuroglancer.SegmentationLayer(source=source), True, None)]
+    shown = []
+    for channel, info in enumerate(ims.channels):
+        volume = ImsVolume(ims, channel, labels=False)
+        dtype = np.dtype(volume.data.dtype)
+        top = float(np.iinfo(dtype).max) if dtype.kind in "iu" else float(info.color_range[1])
+        colour = hex_colours(np.array([info.color]))[0]
+        low, high = (float(v) for v in info.color_range)
+        shader = (
+            f"#uicontrol invlerp normalized(range=[{low!r}, {high!r}], window=[0, {top!r}])\n"
+            f'#uicontrol vec3 color color(default="{colour}")\n'
+            "void main() {\n  emitRGB(color * normalized());\n}\n"
+        )
+        layer = neuroglancer.ImageLayer(source=served(volume, volume.placement), shader=shader, blend="additive",
+                                        opacity=1.0, volume_rendering_mode="max")  # fmt: skip
+        shown.append((f"{ims.path.stem}: {info.name}", layer, True, None))
     return shown
 
 
