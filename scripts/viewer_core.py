@@ -26,6 +26,7 @@ import netflow
 import numpy as np
 
 from scripts.oxygen_defaults import CAPILLARY_PARAMS, INLET_PO2, NERVE_PARAMS
+from scripts.solver_worker import MAX_LENGTH
 
 SIDES = 8
 VERTICES_PER_TUBE = 2 * SIDES
@@ -58,6 +59,22 @@ REASONS = {  # why a saved whole-tree result is not offered
     "parameters": "An older result with other options or parameters exists under this name: a new run replaces it.",
     "flow": "The NetFlow result of this viewer was replaced: saved results are not offered as current.",
 }
+WARN_SECONDS = 120.0  # an estimate above this is shown in orange; the solve may still be started and cancelled
+# Rough UPPER estimate of the solve seconds for nv vessel points and nt tissue points: base + per_vessel * nv +
+# per_pair * nv * nt + per_tissue2 * nt ** 2, by device. The coefficients were fitted to solves of the real largest
+# tree (RTX 5090, 32 cores) that do NOT converge (50 iterations, brain consumption). Each case is (nv, nt: seconds):
+#   gpu: (29, 923: 0.9) (29, 7.6e3: 1.0) (141, 750: 1.1) (141, 5.8e3: 1.3) (141, 2.7e4: 2.4) (2282, 1.4e3: 8.2)
+#        (2282, 1.1e4: 12.9) (2282, 2.7e4: 13.8) (2282, 2.1e5: 205) (5171, 3.0e3: 20.4) (5171, 1.0e4: 24.2); the whole
+#        tree at 300 um spacing (4.2e5 grid points) took 230 s.
+#   cpu: (29, 923: 2.1) (29, 7.6e3: 135) (141, 750: 1.5) (141, 5.8e3: 81) (2282, 1.4e3: 28 after 32 iterations);
+#        a two-vessel synthetic network, box 200 x 150 x 200 um at 8 um, consumption 0.5: 178 s.
+# It is neither a worst case nor tight: it was 3 to 10 times too high for later gpu solves of the real tree that
+# stopped earlier (36 to 84 s measured against 168 to 207 s estimated), and a solve that converges is 10 to 40 times
+# faster than the estimate (gpu, 1500 um box at 20 um, consumption 0.000125: 3.9 s against 93 s). The tissue points
+# are known only after the solve (the vessel hull cut by the box); they were 0.2 to 0.72 of the grid points, so the
+# estimate takes TISSUE_FRACTION of the grid.
+TISSUE_FRACTION = 0.75
+COEFFICIENTS = {"gpu": (1.0, 4e-3, 2e-7, 2.4e-9), "cpu": (1.0, 1.6e-2, 0.0, 2.4e-6)}
 MODEL_LIMIT = (
     "Territory values are fed by fresh tip blood in every cell: hypoxia inside a territory cannot appear in this model."
 )
@@ -229,6 +246,26 @@ def describe_segment(result: netflow.FlowResult, segment: int, separator: str) -
             f"viscosity {result.viscosity[segment]:.2f} cP",
         ]
     )
+
+
+def estimate_seconds(start: np.ndarray, end: np.ndarray, grid_points: int, device: str) -> float:
+    """Roughly estimate the solve time (an upper estimate, see COEFFICIENTS) from the size of the problem.
+
+    The solver places int(L / MAX_LENGTH + 1) vessel points on a segment of length L.
+
+    Args:
+        start: (N, 3) start points (um) of the cut network's segments.
+        end: (N, 3) end points (um) of the segments.
+        grid_points: Points of the tissue grid; TISSUE_FRACTION of them are assumed to be tissue points.
+        device: "gpu" or "cpu".
+
+    Returns:
+        Seconds.
+    """
+    vessels = int((np.linalg.norm(end - start, axis=1) / MAX_LENGTH + 1).astype(int).sum())
+    base, per_vessel, per_pair, per_tissue2 = COEFFICIENTS[device]
+    tissue = TISSUE_FRACTION * grid_points
+    return base + per_vessel * vessels + per_pair * vessels * tissue + per_tissue2 * tissue**2
 
 
 def number(value: float | None, spec: str = ".3g") -> str:
