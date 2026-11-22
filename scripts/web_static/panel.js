@@ -57,12 +57,14 @@
     const oxygenNote = document.getElementById("oxygen-note");
     const imagingSection = document.getElementById("imaging");
     const imagingFiles = document.getElementById("imaging-files");
+    const imagingVolume = document.getElementById("imaging-volume");
+    const imagingStatus = document.getElementById("imaging-status");
     const imagingCache = document.getElementById("imaging-cache");
 
     let state = null;
     let viewerSet = false;
     let disconnected = false;
-    const localErrors = { flow: "", box: "", oxygen: "" };
+    const localErrors = { flow: "", box: "", oxygen: "", imaging: "" };
     const optionsTimers = { box: 0, oxygen: 0 };
     let lastSolvers = null;
     let lastFlow = null;
@@ -72,6 +74,7 @@
     let lastCurrent = null;
     let lastDevices = null;
     let lastOptions = null;
+    let lastImaging = null;
     let warningsOpen = false;
     let boxWarningsOpen = false;
     let hoverPollTimer = 0;
@@ -296,6 +299,20 @@
      * @returns {void}
      */
     function watchHover() {
+      try {
+        const doc = viewer.contentDocument;
+        if (doc && doc.head && !doc.getElementById("panel-tweaks")) {
+          const style = doc.createElement("style");
+          style.id = "panel-tweaks";
+          style.textContent =
+            '.neuroglancer-layer-list-panel-item > input[type="checkbox"] { display: none; }\n' +
+            '.neuroglancer-layer-list-panel-item[data-visible="false"] ' +
+            '.neuroglancer-layer-list-panel-item-name { opacity: 0.45; }';
+          doc.head.appendChild(style);
+        }
+      } catch (error) {
+        // The iframe document may be unreachable; the page works without the tweaks.
+      }
       if (hoverSubscribed) {
         return;
       }
@@ -658,6 +675,17 @@
       imagingSection.hidden = imaging === null;
       imagingFiles.textContent = imaging ? imaging.files.join("\n") : "";
       imagingCache.textContent = imaging ? imaging.cache : "";
+      if (imaging) {
+        // follows the state only when the value changed, so an unsent edit survives
+        if (lastImaging === null || imaging.volume !== lastImaging) {
+          imagingVolume.checked = imaging.volume;
+        }
+        lastImaging = imaging.volume;
+        renderStatus(imagingStatus, imaging, localErrors.imaging);
+      } else {
+        lastImaging = null;
+        renderStatus(imagingStatus, null, "");
+      }
     }
 
     /** POST a JSON action and return its error text, or an empty string on success.
@@ -899,6 +927,16 @@
 
     oxygenLoad.addEventListener("click", () => {
       loadSelected();
+    });
+
+    imagingVolume.addEventListener("change", async () => {
+      localErrors.imaging = "";
+      renderStatus(imagingStatus, state && state.imaging, localErrors.imaging);
+      const error = await postAction("api/imaging/volume", { on: imagingVolume.checked });
+      if (error) {
+        localErrors.imaging = error;
+        renderStatus(imagingStatus, state && state.imaging, localErrors.imaging);
+      }
     });
 
     for (const control of [oxygenSpacing, oxygenBand, oxygenCapillaries, oxygenDevice]) {

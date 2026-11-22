@@ -90,6 +90,11 @@ DEFAULT_STATE: dict[str, Any] = {
         "saved": False,
         "note": "",
     },
+    "imaging": {
+        "files": ["image: first_channel.ims", "image: second_channel.ims"],
+        "cache": "cache: 2 of 2 images loaded",
+        "volume": False,
+    },
 }
 
 STATE: dict[str, Any] = copy.deepcopy(DEFAULT_STATE)
@@ -106,10 +111,12 @@ BOX_OPTIONS: list[dict[str, Any]] = []
 BOX_RUNS: list[dict[str, Any]] = []
 BOX_CANCELS: list[dict[str, Any]] = []
 BOX_VIEWS: list[dict[str, Any]] = []
+IMAGING_VOLUMES: list[dict[str, Any]] = []
 LOAD_ERROR: str | None = None
 FLOW_ERROR: str | None = None
 OXYGEN_RUN_ERROR: str | None = None
 BOX_RUN_ERROR: str | None = None
+IMAGING_VOLUME_ERROR: str | None = None
 
 
 def flow_state(**changes: Any) -> dict[str, Any]:
@@ -154,13 +161,27 @@ def oxygen_state(**changes: Any) -> dict[str, Any]:
     return oxygen
 
 
+def imaging_state(**changes: Any) -> dict[str, Any]:
+    """Return a complete imaging state with the given fields replaced.
+
+    Args:
+        **changes: Imaging fields to replace.
+
+    Returns:
+        A copy of the default imaging state with the changes applied.
+    """
+    imaging = copy.deepcopy(DEFAULT_STATE["imaging"])
+    imaging.update(changes)
+    return imaging
+
+
 def reset_state() -> None:
     """Reset the stub state, version, recorded actions and action errors.
 
     Returns:
         None
     """
-    global VERSION, LOAD_ERROR, FLOW_ERROR, OXYGEN_RUN_ERROR, BOX_RUN_ERROR
+    global VERSION, LOAD_ERROR, FLOW_ERROR, OXYGEN_RUN_ERROR, BOX_RUN_ERROR, IMAGING_VOLUME_ERROR
     with COND:
         STATE.clear()
         STATE.update(copy.deepcopy(DEFAULT_STATE))
@@ -176,10 +197,12 @@ def reset_state() -> None:
         BOX_RUNS.clear()
         BOX_CANCELS.clear()
         BOX_VIEWS.clear()
+        IMAGING_VOLUMES.clear()
         LOAD_ERROR = None
         FLOW_ERROR = None
         OXYGEN_RUN_ERROR = None
         BOX_RUN_ERROR = None
+        IMAGING_VOLUME_ERROR = None
         COND.notify_all()
 
 
@@ -255,6 +278,20 @@ def set_box_run_error(message: str | None) -> None:
         BOX_RUN_ERROR = message
 
 
+def set_imaging_volume_error(message: str | None) -> None:
+    """Set the error the imaging volume endpoint returns, or None for success.
+
+    Args:
+        message: Error text for a 400 response, or None for success.
+
+    Returns:
+        None
+    """
+    global IMAGING_VOLUME_ERROR
+    with COND:
+        IMAGING_VOLUME_ERROR = message
+
+
 def viewer_body(with_viewer: bool) -> bytes:
     """Return the stub viewer page, optionally defining window.viewer for hover and view tests.
 
@@ -279,7 +316,15 @@ def viewer_body(with_viewer: bool) -> bytes:
             "])}"
             "};</script>"
         )
-    return f"<!doctype html><html><body><h1>Stub viewer</h1>{script}</body></html>".encode()
+    rows = (
+        '<div class="neuroglancer-layer-list-panel-item" data-visible="false">'
+        '<input type="checkbox">'
+        '<input class="neuroglancer-layer-list-panel-item-name" value="x"></div>'
+        '<div class="neuroglancer-layer-list-panel-item" data-visible="true">'
+        '<input type="checkbox">'
+        '<input class="neuroglancer-layer-list-panel-item-name" value="y"></div>'
+    )
+    return f"<!doctype html><html><body><h1>Stub viewer</h1>{rows}{script}</body></html>".encode()
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -442,6 +487,10 @@ class StubHandler(BaseHTTPRequestHandler):
             with COND:
                 BOX_VIEWS.append(payload)
             error = None
+        elif path == f"{PREFIX}/api/imaging/volume":
+            with COND:
+                IMAGING_VOLUMES.append(payload)
+                error = IMAGING_VOLUME_ERROR
         elif path == f"{PREFIX}/api/flow/run":
             with COND:
                 FLOW_RUNS.append(payload)
@@ -686,6 +735,7 @@ def test_sections_hidden_when_null(page: Page) -> None:
     """Each section disappears when its state object is null."""
     expect(page.locator("#flow")).to_be_visible()
     expect(page.locator("#oxygen")).to_be_visible()
+    expect(page.locator("#imaging")).to_be_visible()
 
     set_and_wait(page, "No flow", flow=None)
     expect(page.locator("#flow")).to_be_hidden()
@@ -693,6 +743,69 @@ def test_sections_hidden_when_null(page: Page) -> None:
 
     set_and_wait(page, "No oxygen", oxygen=None)
     expect(page.locator("#oxygen")).to_be_hidden()
+
+    set_and_wait(page, "No imaging", imaging=None)
+    expect(page.locator("#imaging")).to_be_hidden()
+
+
+def test_layer_list_tweaks(page: Page) -> None:
+    """The viewer's layer list hides its archive checkboxes and dims hidden layer names."""
+    frame = page.frame_locator("#viewer")
+    expect(frame.locator("#panel-tweaks")).to_have_count(1)
+    rows = frame.locator(".neuroglancer-layer-list-panel-item")
+    expect(rows).to_have_count(2)
+
+    hidden, visible = rows.nth(0), rows.nth(1)
+    assert hidden.locator('input[type="checkbox"]').evaluate(
+        "element => getComputedStyle(element).display"
+    ) == "none"
+    assert visible.locator('input[type="checkbox"]').evaluate(
+        "element => getComputedStyle(element).display"
+    ) == "none"
+    name = ".neuroglancer-layer-list-panel-item-name"
+    assert hidden.locator(name).evaluate("element => getComputedStyle(element).opacity") == "0.45"
+    assert visible.locator(name).evaluate("element => getComputedStyle(element).opacity") == "1"
+
+
+def test_imaging_volume_switch(page: Page) -> None:
+    """The volume checkbox follows state, posts its value and shows a refused post in red."""
+    checkbox = page.locator("#imaging-volume")
+    status = page.locator("#imaging-status")
+    expect(page.locator("#imaging")).to_be_visible()
+    expect(checkbox).not_to_be_checked()
+    expect(status).to_be_hidden()
+
+    with page.expect_response(lambda response: response.url.endswith("/api/imaging/volume")) as response:
+        checkbox.check()
+    assert response.value.ok
+    with COND:
+        assert IMAGING_VOLUMES[-1] == {"on": True}
+
+    set_and_wait(page, "Volume on", imaging=imaging_state(volume=True))
+    expect(checkbox).to_be_checked()
+
+    with page.expect_response(lambda response: response.url.endswith("/api/imaging/volume")) as response:
+        checkbox.uncheck()
+    assert response.value.ok
+    with COND:
+        assert IMAGING_VOLUMES[-1] == {"on": False}
+
+    set_and_wait(page, "Volume off", imaging=imaging_state(volume=False))
+    expect(checkbox).not_to_be_checked()
+
+    set_imaging_volume_error("no image channel to render")
+    with page.expect_response(lambda response: response.url.endswith("/api/imaging/volume")) as response:
+        checkbox.check()
+    assert response.value.status == 400
+    expect(status).to_be_visible()
+    expect(status).to_have_text("no image channel to render")
+    assert status.evaluate("element => getComputedStyle(element).color") == "rgb(231, 76, 60)"
+
+    set_imaging_volume_error(None)
+    with page.expect_response(lambda response: response.url.endswith("/api/imaging/volume")) as response:
+        checkbox.uncheck()
+    assert response.value.ok
+    expect(status).to_be_hidden()
 
 
 def test_box_section_visibility(page: Page) -> None:
@@ -1217,6 +1330,10 @@ def test_screenshot(page: Page) -> None:
     expect(page.locator("#oxygen-run")).to_have_text("Show saved result")
     expect(page.locator("#oxygen-recompute")).to_be_visible()
     expect(page.locator("#oxygen-note")).to_have_text(note)
+    expect(page.locator("#imaging")).to_be_visible()
+    expect(page.locator("#imaging-volume")).not_to_be_checked()
+    expect(page.locator("#imaging-files")).to_contain_text("first_channel")
+    expect(page.locator("#imaging-cache")).to_have_text(DEFAULT_STATE["imaging"]["cache"])
 
     page.locator("#oxygen-note").scroll_into_view_if_needed()  # the panel scrolls; the page itself never does
     panel = page.locator("#panel").bounding_box()
