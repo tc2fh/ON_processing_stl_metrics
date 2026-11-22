@@ -54,7 +54,6 @@ DEFAULT_STATE: dict[str, Any] = {
         "details": "segment 12\nnodes 3 -> 4\ndiameter 12.00 um\n...",
     },
     "box": {
-        "side": 1500.0,
         "spacing": 50.0,
         "inlet": 75.0,
         "consumption": 0.000375,
@@ -106,6 +105,7 @@ OXYGEN_CANCELS: list[dict[str, Any]] = []
 BOX_OPTIONS: list[dict[str, Any]] = []
 BOX_RUNS: list[dict[str, Any]] = []
 BOX_CANCELS: list[dict[str, Any]] = []
+BOX_VIEWS: list[dict[str, Any]] = []
 LOAD_ERROR: str | None = None
 FLOW_ERROR: str | None = None
 OXYGEN_RUN_ERROR: str | None = None
@@ -175,6 +175,7 @@ def reset_state() -> None:
         BOX_OPTIONS.clear()
         BOX_RUNS.clear()
         BOX_CANCELS.clear()
+        BOX_VIEWS.clear()
         LOAD_ERROR = None
         FLOW_ERROR = None
         OXYGEN_RUN_ERROR = None
@@ -255,10 +256,10 @@ def set_box_run_error(message: str | None) -> None:
 
 
 def viewer_body(with_viewer: bool) -> bytes:
-    """Return the stub viewer page, optionally defining window.viewer for hover tests.
+    """Return the stub viewer page, optionally defining window.viewer for hover and view tests.
 
     Args:
-        with_viewer: Whether the page defines window.viewer with a mouse state.
+        with_viewer: Whether the page defines window.viewer with a mouse state and panels.
 
     Returns:
         The HTML page as bytes.
@@ -266,9 +267,17 @@ def viewer_body(with_viewer: bool) -> bytes:
     script = ""
     if with_viewer:
         script = (
-            "<script>window.viewer = {mouseState: {active: false, "
-            "position: new Float32Array(3), "
-            "changed: {add(f) {window.__hover = f;}}}};</script>"
+            "<script>window.viewer = {"
+            "mouseState: {active: false, position: new Float32Array(3), "
+            "changed: {add(f) {window.__hover = f;}}}, "
+            "display: {panels: new Set(["
+            "{}, "
+            "{sliceView: {"
+            "navigationState: {pose: {orientation: {orientation: [0, 0, 0, 1]}}}, "
+            "projectionParameters: {value: {width: 300, height: 200}}"
+            "}}"
+            "])}"
+            "};</script>"
         )
     return f"<!doctype html><html><body><h1>Stub viewer</h1>{script}</body></html>".encode()
 
@@ -428,6 +437,10 @@ class StubHandler(BaseHTTPRequestHandler):
         elif path == f"{PREFIX}/api/box/cancel":
             with COND:
                 BOX_CANCELS.append(payload)
+            error = None
+        elif path == f"{PREFIX}/api/box/view":
+            with COND:
+                BOX_VIEWS.append(payload)
             error = None
         elif path == f"{PREFIX}/api/flow/run":
             with COND:
@@ -704,15 +717,14 @@ def test_box_section_visibility(page: Page) -> None:
 
 
 def test_box_controls_options_and_run(page: Page) -> None:
-    """Box controls take state values, post one debounced option set and run or cancel."""
-    side = page.locator("#box-side")
+    """Box has no side control, takes state values, posts one debounced option set and runs or cancels."""
+    assert page.locator("#box-side").count() == 0
     spacing = page.locator("#box-spacing")
     inlet = page.locator("#box-inlet")
     consumption = page.locator("#box-consumption")
     device = page.locator("#box-device")
     run = page.locator("#box-run")
 
-    expect(side).to_have_value("1500")
     expect(spacing).to_have_value("50")
     expect(inlet).to_have_value("75")
     expect(consumption).to_have_value("0.000375")
@@ -722,13 +734,12 @@ def test_box_controls_options_and_run(page: Page) -> None:
     with COND:
         BOX_OPTIONS.clear()
     with page.expect_response(lambda response: response.url.endswith("/api/box/options")) as response:
-        side.fill("")
-        side.press_sequentially("2000", delay=50)
+        spacing.fill("")
+        spacing.press_sequentially("75", delay=50)
     assert response.value.ok
     page.wait_for_timeout(600)
     expected = {
-        "side": 2000.0,
-        "spacing": 50.0,
+        "spacing": 75.0,
         "inlet": 75.0,
         "consumption": 0.000375,
         "device": "gpu",
@@ -746,7 +757,7 @@ def test_box_controls_options_and_run(page: Page) -> None:
     set_and_wait(page, "Box running", box=box_state(running=True, status="Running solver..."))
     expect(run).to_have_text("Cancel")
     expect(run).to_be_enabled()
-    for selector in ("#box-side", "#box-spacing", "#box-inlet", "#box-consumption", "#box-device"):
+    for selector in ("#box-spacing", "#box-inlet", "#box-consumption", "#box-device"):
         expect(page.locator(selector)).to_be_disabled()
 
     with page.expect_response(lambda response: response.url.endswith("/api/box/cancel")) as response:
@@ -754,6 +765,55 @@ def test_box_controls_options_and_run(page: Page) -> None:
     assert response.value.ok
     with COND:
         assert BOX_CANCELS[-1] == {}
+
+
+def test_box_view_size_posts_once(page: Page) -> None:
+    """The page posts the xy panel size after load and again only when that size changes."""
+    frame = page.frame_locator("#viewer")
+    with COND:
+        COND.wait_for(lambda: len(BOX_VIEWS) >= 1, timeout=2.0)
+        assert BOX_VIEWS[-1] == {"width": 300, "height": 200}
+        count = len(BOX_VIEWS)
+    page.wait_for_timeout(1100)
+    with COND:
+        assert len(BOX_VIEWS) == count
+
+    frame.locator("body").evaluate(
+        "() => {"
+        " for (const panel of window.viewer.display.panels) {"
+        "  if (panel.sliceView) {"
+        "   panel.sliceView.projectionParameters.value = {width: 400, height: 250};"
+        "  }"
+        " }"
+        "}"
+    )
+    with COND:
+        COND.wait_for(lambda: len(BOX_VIEWS) > count, timeout=2.0)
+        assert BOX_VIEWS[-1] == {"width": 400, "height": 250}
+        count = len(BOX_VIEWS)
+    page.wait_for_timeout(1100)
+    with COND:
+        assert len(BOX_VIEWS) == count
+
+
+def test_box_view_without_xy_panel(page: Page) -> None:
+    """A slice panel that is not an xy view makes the page report a null size."""
+    frame = page.frame_locator("#viewer")
+    with COND:
+        COND.wait_for(lambda: len(BOX_VIEWS) >= 1, timeout=2.0)
+        count = len(BOX_VIEWS)
+    frame.locator("body").evaluate(
+        "() => {"
+        " for (const panel of window.viewer.display.panels) {"
+        "  if (panel.sliceView) {"
+        "   panel.sliceView.navigationState.pose.orientation.orientation = [0.7071, 0, 0, 0.7071];"
+        "  }"
+        " }"
+        "}"
+    )
+    with COND:
+        COND.wait_for(lambda: len(BOX_VIEWS) > count, timeout=2.0)
+        assert BOX_VIEWS[-1] == {"width": None, "height": None}
 
 
 def test_box_problem_and_slow(page: Page) -> None:

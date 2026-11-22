@@ -31,7 +31,6 @@
     const flowDetails = document.getElementById("flow-details");
     const boxSection = document.getElementById("box");
     const boxRegion = document.getElementById("box-region");
-    const boxSide = document.getElementById("box-side");
     const boxSpacing = document.getElementById("box-spacing");
     const boxInlet = document.getElementById("box-inlet");
     const boxConsumption = document.getElementById("box-consumption");
@@ -81,6 +80,8 @@
     let hoverLastSent = 0;
     let hoverRequest = 0;
     let hoverSubscribed = false;
+    let viewTimer = 0;
+    let lastView = null;
 
     /** Read the saved hidden flag, tolerating unavailable localStorage.
      * @returns {boolean} True when the panel should start hidden.
@@ -256,7 +257,42 @@
       }
     }
 
-    /** Poll the iframe after its load for window.viewer, then subscribe to mouse state changes.
+    /** POST the xy view's pixel size when it changes, so the server can size the box. */
+    function reportBoxView() {
+      const box = state ? state.box : null;
+      if (!box) {
+        return;
+      }
+      let width = null;
+      let height = null;
+      try {
+        for (const panel of viewer.contentWindow.viewer.display.panels) {
+          const slice = panel.sliceView;
+          if (!slice) {
+            continue;
+          }
+          const q = slice.navigationState.pose.orientation.orientation;
+          if (Math.abs(q[0]) < 1e-6 && Math.abs(q[1]) < 1e-6 && Math.abs(q[2]) < 1e-6) {
+            const p = slice.projectionParameters.value;
+            width = Number.isFinite(p.width) ? p.width : null;
+            height = Number.isFinite(p.height) ? p.height : null;
+            break;
+          }
+        }
+      } catch (error) {
+        // Treat an unreadable viewer as having no xy panel.
+        width = null;
+        height = null;
+      }
+      const key = `${width}x${height}`;
+      if (key === lastView) {
+        return;
+      }
+      lastView = key;
+      postAction("api/box/view", { width, height });
+    }
+
+    /** Poll the iframe after its load for window.viewer, subscribe to mouse state changes and report the xy size.
      * @returns {void}
      */
     function watchHover() {
@@ -271,15 +307,24 @@
        */
       function poll() {
         hoverPollTimer = 0;
+        let found = false;
         try {
-          const mouseState = viewer.contentWindow.viewer.mouseState;
+          const viewerObject = viewer.contentWindow.viewer;
+          found = Boolean(viewerObject);
+          const mouseState = viewerObject.mouseState;
           if (mouseState && mouseState.changed && typeof mouseState.changed.add === "function") {
             mouseState.changed.add(onHoverChange);
             hoverSubscribed = true;
-            return;
           }
         } catch (error) {
           // The iframe may be navigating; keep polling.
+        }
+        if (found && !viewTimer) {
+          reportBoxView();
+          viewTimer = setInterval(reportBoxView, 500);
+        }
+        if (hoverSubscribed) {
+          return;
         }
         if (Date.now() < deadline) {
           hoverPollTimer = setTimeout(poll, 200);
@@ -433,9 +478,6 @@
       }
 
       // a control follows the state only when that field changed, so unsent edits survive
-      if (lastBox === null || box.side !== lastBox.side) {
-        boxSide.value = String(box.side);
-      }
       if (lastBox === null || box.spacing !== lastBox.spacing) {
         boxSpacing.value = String(box.spacing);
       }
@@ -449,7 +491,6 @@
         boxDevice.value = box.device;
       }
       lastBox = {
-        side: box.side,
         spacing: box.spacing,
         inlet: box.inlet,
         consumption: box.consumption,
@@ -459,7 +500,6 @@
       if (box.running) {
         localErrors.box = "";
       }
-      boxSide.disabled = box.running;
       boxSpacing.disabled = box.running;
       boxInlet.disabled = box.running;
       boxConsumption.disabled = box.running;
@@ -717,13 +757,11 @@
     }
 
     /** Read the box run options from the controls, falling back to the state for empty fields.
-     * @returns {{side: number, spacing: number, inlet: number, consumption: number, device: string}}
-     *   The option values.
+     * @returns {{spacing: number, inlet: number, consumption: number, device: string}} The option values.
      */
     function boxOptions() {
       const box = state ? state.box : null;
       return {
-        side: numberOption(boxSide, box.side),
         spacing: numberOption(boxSpacing, box.spacing),
         inlet: numberOption(boxInlet, box.inlet),
         consumption: numberOption(boxConsumption, box.consumption),
@@ -874,12 +912,12 @@
       });
     }
 
-    for (const control of [boxSide, boxSpacing, boxInlet, boxConsumption, boxDevice]) {
+    for (const control of [boxSpacing, boxInlet, boxConsumption, boxDevice]) {
       control.addEventListener("change", () => {
         sendOptions("box", "api/box/options", boxStatus, boxOptions);
       });
     }
-    for (const control of [boxSide, boxSpacing, boxInlet, boxConsumption]) {
+    for (const control of [boxSpacing, boxInlet, boxConsumption]) {
       control.addEventListener("input", () => {
         scheduleOptions("box", "api/box/options", boxStatus, boxOptions);
       });
