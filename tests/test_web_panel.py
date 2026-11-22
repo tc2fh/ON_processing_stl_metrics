@@ -53,6 +53,23 @@ DEFAULT_STATE: dict[str, Any] = {
         "not_converged": False,
         "details": "segment 12\nnodes 3 -> 4\ndiameter 12.00 um\n...",
     },
+    "box": {
+        "side": 1500.0,
+        "spacing": 50.0,
+        "inlet": 75.0,
+        "consumption": 0.000375,
+        "devices": ["gpu", "cpu"],
+        "device": "gpu",
+        "region": "1500 x 1500 x 1500 um (x, y, z) around (13722, 4882, 3802) um",
+        "problem": "",
+        "slow": False,
+        "running": False,
+        "status": "",
+        "error": "",
+        "summary": "converged after 12 iterations\nsolve time 3.9 s on the gpu",
+        "not_converged": False,
+        "warnings": [],
+    },
     "oxygen": {
         "results": [
             "spacing_50_band_150_capillary.npz",
@@ -86,9 +103,13 @@ HOVER: list[dict[str, Any]] = []
 OXYGEN_OPTIONS: list[dict[str, Any]] = []
 OXYGEN_RUNS: list[dict[str, Any]] = []
 OXYGEN_CANCELS: list[dict[str, Any]] = []
+BOX_OPTIONS: list[dict[str, Any]] = []
+BOX_RUNS: list[dict[str, Any]] = []
+BOX_CANCELS: list[dict[str, Any]] = []
 LOAD_ERROR: str | None = None
 FLOW_ERROR: str | None = None
 OXYGEN_RUN_ERROR: str | None = None
+BOX_RUN_ERROR: str | None = None
 
 
 def flow_state(**changes: Any) -> dict[str, Any]:
@@ -103,6 +124,20 @@ def flow_state(**changes: Any) -> dict[str, Any]:
     flow = copy.deepcopy(DEFAULT_STATE["flow"])
     flow.update(changes)
     return flow
+
+
+def box_state(**changes: Any) -> dict[str, Any]:
+    """Return a complete box state with the given fields replaced.
+
+    Args:
+        **changes: Box fields to replace.
+
+    Returns:
+        A copy of the default box state with the changes applied.
+    """
+    box = copy.deepcopy(DEFAULT_STATE["box"])
+    box.update(changes)
+    return box
 
 
 def oxygen_state(**changes: Any) -> dict[str, Any]:
@@ -125,7 +160,7 @@ def reset_state() -> None:
     Returns:
         None
     """
-    global VERSION, LOAD_ERROR, FLOW_ERROR, OXYGEN_RUN_ERROR
+    global VERSION, LOAD_ERROR, FLOW_ERROR, OXYGEN_RUN_ERROR, BOX_RUN_ERROR
     with COND:
         STATE.clear()
         STATE.update(copy.deepcopy(DEFAULT_STATE))
@@ -137,9 +172,13 @@ def reset_state() -> None:
         OXYGEN_OPTIONS.clear()
         OXYGEN_RUNS.clear()
         OXYGEN_CANCELS.clear()
+        BOX_OPTIONS.clear()
+        BOX_RUNS.clear()
+        BOX_CANCELS.clear()
         LOAD_ERROR = None
         FLOW_ERROR = None
         OXYGEN_RUN_ERROR = None
+        BOX_RUN_ERROR = None
         COND.notify_all()
 
 
@@ -199,6 +238,20 @@ def set_oxygen_run_error(message: str | None) -> None:
     global OXYGEN_RUN_ERROR
     with COND:
         OXYGEN_RUN_ERROR = message
+
+
+def set_box_run_error(message: str | None) -> None:
+    """Set the error the box run endpoint returns, or None for success.
+
+    Args:
+        message: Error text for a 400 response, or None for success.
+
+    Returns:
+        None
+    """
+    global BOX_RUN_ERROR
+    with COND:
+        BOX_RUN_ERROR = message
 
 
 def viewer_body(with_viewer: bool) -> bytes:
@@ -363,6 +416,18 @@ class StubHandler(BaseHTTPRequestHandler):
         elif path == f"{PREFIX}/api/oxygen/cancel":
             with COND:
                 OXYGEN_CANCELS.append(payload)
+            error = None
+        elif path == f"{PREFIX}/api/box/options":
+            with COND:
+                BOX_OPTIONS.append(payload)
+            error = None
+        elif path == f"{PREFIX}/api/box/run":
+            with COND:
+                BOX_RUNS.append(payload)
+                error = BOX_RUN_ERROR
+        elif path == f"{PREFIX}/api/box/cancel":
+            with COND:
+                BOX_CANCELS.append(payload)
             error = None
         elif path == f"{PREFIX}/api/flow/run":
             with COND:
@@ -615,6 +680,134 @@ def test_sections_hidden_when_null(page: Page) -> None:
 
     set_and_wait(page, "No oxygen", oxygen=None)
     expect(page.locator("#oxygen")).to_be_hidden()
+
+
+def test_box_section_visibility(page: Page) -> None:
+    """The box section appears between blood flow and the whole-tree oxygen section."""
+    flow = page.locator("#flow")
+    box = page.locator("#box")
+    oxygen = page.locator("#oxygen")
+    expect(box).to_be_visible()
+    flow_box = flow.bounding_box()
+    box_box = box.bounding_box()
+    oxygen_box = oxygen.bounding_box()
+    assert flow_box is not None and box_box is not None and oxygen_box is not None
+    assert flow_box["y"] < box_box["y"] < oxygen_box["y"]
+
+    set_and_wait(page, "No box", box=None)
+    expect(box).to_be_hidden()
+    expect(flow).to_be_visible()
+    expect(oxygen).to_be_visible()
+
+    set_and_wait(page, "Box again", box=box_state())
+    expect(box).to_be_visible()
+
+
+def test_box_controls_options_and_run(page: Page) -> None:
+    """Box controls take state values, post one debounced option set and run or cancel."""
+    side = page.locator("#box-side")
+    spacing = page.locator("#box-spacing")
+    inlet = page.locator("#box-inlet")
+    consumption = page.locator("#box-consumption")
+    device = page.locator("#box-device")
+    run = page.locator("#box-run")
+
+    expect(side).to_have_value("1500")
+    expect(spacing).to_have_value("50")
+    expect(inlet).to_have_value("75")
+    expect(consumption).to_have_value("0.000375")
+    expect(device.locator("option")).to_have_count(2)
+    assert device.input_value() == "gpu"
+
+    with COND:
+        BOX_OPTIONS.clear()
+    with page.expect_response(lambda response: response.url.endswith("/api/box/options")) as response:
+        side.fill("")
+        side.press_sequentially("2000", delay=50)
+    assert response.value.ok
+    page.wait_for_timeout(600)
+    expected = {
+        "side": 2000.0,
+        "spacing": 50.0,
+        "inlet": 75.0,
+        "consumption": 0.000375,
+        "device": "gpu",
+    }
+    with COND:
+        assert len(BOX_OPTIONS) == 1
+        assert BOX_OPTIONS[-1] == expected
+
+    with page.expect_response(lambda response: response.url.endswith("/api/box/run")) as response:
+        run.click()
+    assert response.value.ok
+    with COND:
+        assert BOX_RUNS[-1] == expected
+
+    set_and_wait(page, "Box running", box=box_state(running=True, status="Running solver..."))
+    expect(run).to_have_text("Cancel")
+    expect(run).to_be_enabled()
+    for selector in ("#box-side", "#box-spacing", "#box-inlet", "#box-consumption", "#box-device"):
+        expect(page.locator(selector)).to_be_disabled()
+
+    with page.expect_response(lambda response: response.url.endswith("/api/box/cancel")) as response:
+        run.click()
+    assert response.value.ok
+    with COND:
+        assert BOX_CANCELS[-1] == {}
+
+
+def test_box_problem_and_slow(page: Page) -> None:
+    """A problem shows below the region in red and disables Run; slow turns the region orange."""
+    region = page.locator("#box-region")
+    run = page.locator("#box-run")
+    problem = "rough upper estimate: too many points"
+
+    set_and_wait(page, "Box problem", box=box_state(problem=problem))
+    assert region.inner_text() == f"{DEFAULT_STATE['box']['region']}\n{problem}"
+    assert region.evaluate("element => getComputedStyle(element).color") == "rgb(231, 76, 60)"
+    expect(run).to_be_disabled()
+
+    set_and_wait(page, "Box slow", box=box_state(slow=True))
+    assert region.evaluate("element => getComputedStyle(element).color") == "rgb(230, 126, 34)"
+    expect(run).to_be_enabled()
+
+
+def test_box_warnings_and_refused_run(page: Page) -> None:
+    """The box warnings collapse like the flow ones and a refused run shows its error in red."""
+    row = page.locator("#box-warnings-row")
+    count = page.locator("#box-warnings-count")
+    toggle = page.locator("#box-warnings-toggle")
+    listing = page.locator("#box-warnings")
+    status = page.locator("#box-status")
+    warnings = ["*** Warning: box is coarse", "*** Warning: box is slow"]
+
+    set_and_wait(page, "Box warnings", box=box_state(warnings=warnings))
+    expect(row).to_be_visible()
+    expect(count).to_have_text("2 solver warning(s)")
+    expect(listing).to_be_hidden()
+    expect(toggle).to_have_text("Show")
+
+    toggle.click()
+    expect(listing).to_be_visible()
+    assert listing.inner_text().split("\n") == warnings
+    expect(toggle).to_have_text("Hide")
+
+    set_and_wait(page, "Box warning again", box=box_state(warnings=["*** Warning: one"]))
+    expect(count).to_have_text("1 solver warning(s)")
+    expect(listing).to_be_visible()
+    assert listing.inner_text() == "*** Warning: one"
+
+    set_and_wait(page, "No box warnings", box=box_state(warnings=[]))
+    expect(row).to_be_hidden()
+    expect(listing).to_be_hidden()
+
+    set_box_run_error("Box refused to start")
+    with page.expect_response(lambda response: response.url.endswith("/api/box/run")) as response:
+        page.click("#box-run")
+    assert response.value.status == 400
+    expect(status).to_be_visible()
+    expect(status).to_have_text("Box refused to start")
+    assert status.evaluate("element => getComputedStyle(element).color") == "rgb(231, 76, 60)"
 
 
 def test_flow_controls_and_run(page: Page) -> None:
@@ -940,16 +1133,21 @@ def test_screenshot(page: Page) -> None:
         "The run uses the folder's own RheolParams.dat\n"
         "Saved result: spacing_50_band_150_capillary.npz"
     )
+    box_summary = "converged after 12 iterations\nsolve time 3.9 s on the gpu"
     set_state(
         title="NetFlow viewer",
         flow=flow_state(
             summary="7785 / 7785 flowing, converged in 12 iterations",
             details="segment 12, diameter 12.00 um",
         ),
+        box=box_state(summary=box_summary),
         oxygen=oxygen_state(summary=oxygen_summary, saved=True, note=note),
     )
     expect(page.locator("#flow")).to_be_visible()
+    expect(page.locator("#box")).to_be_visible()
     expect(page.locator("#oxygen")).to_be_visible()
+    expect(page.locator("#box-region")).to_contain_text(DEFAULT_STATE["box"]["region"])
+    expect(page.locator("#box-summary")).to_contain_text("converged after 12 iterations")
     expect(page.locator("#flow-summary")).to_contain_text("7785")
     expect(page.locator("#flow-details")).to_contain_text("segment 12")
     expect(page.locator("#flow-warnings-row")).to_be_visible()
@@ -974,6 +1172,21 @@ def test_screenshot(page: Page) -> None:
     assert note_box["y"] + note_box["height"] <= panel["y"] + panel["height"] + 1
     assert run["y"] + run["height"] <= panel["y"] + panel["height"]
     assert page.locator("#oxygen-note").inner_text().count("\n") == 1
+
+    page.locator("#box").scroll_into_view_if_needed()
+    panel = page.locator("#panel").bounding_box()
+    region_box = page.locator("#box-region").bounding_box()
+    summary_box = page.locator("#box-summary").bounding_box()
+    run_box = page.locator("#box-run").bounding_box()
+    assert panel is not None and region_box is not None and summary_box is not None and run_box is not None
+    for element_box in (region_box, summary_box, run_box):
+        assert element_box["x"] >= panel["x"]
+        assert element_box["x"] + element_box["width"] <= panel["x"] + panel["width"] + 1
+        assert element_box["y"] >= panel["y"] - 1
+        assert element_box["y"] + element_box["height"] <= panel["y"] + panel["height"] + 1
+    assert region_box["y"] + region_box["height"] <= run_box["y"]
+    assert run_box["y"] + run_box["height"] <= summary_box["y"]
+    assert page.locator("#box-summary").inner_text().count("\n") == 1
 
     page.screenshot(path=str(ARTIFACTS / "web_panel.png"))
 

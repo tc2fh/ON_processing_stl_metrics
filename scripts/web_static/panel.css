@@ -182,6 +182,7 @@ input[type="number"] {
 #oxygen-run,
 #oxygen-recompute,
 #flow-run,
+#box-run,
 #toggle {
   padding: 4px 10px;
   border: 1px solid #444;
@@ -193,7 +194,8 @@ input[type="number"] {
   cursor: pointer;
 }
 
-#flow-run {
+#flow-run,
+#box-run {
   width: 100%;
 }
 
@@ -204,15 +206,18 @@ input[type="number"] {
   line-height: 1.2;
 }
 
-#flow-warnings-count {
+#flow-warnings-count,
+#box-warnings-count {
   color: #9a9a9a;
 }
 
-#flow-warnings-count.warning {
+#flow-warnings-count.warning,
+#box-warnings-count.warning {
   color: #e67e22;
 }
 
-#flow-warnings-toggle {
+#flow-warnings-toggle,
+#box-warnings-toggle {
   padding: 0;
   border: 0;
   border-radius: 0;
@@ -223,12 +228,14 @@ input[type="number"] {
   cursor: pointer;
 }
 
-#flow-warnings-toggle:hover:not(:disabled) {
+#flow-warnings-toggle:hover:not(:disabled),
+#box-warnings-toggle:hover:not(:disabled) {
   background: none;
   text-decoration: underline;
 }
 
-#flow-warnings {
+#flow-warnings,
+#box-warnings {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: #9a9a9a;

@@ -1,4 +1,4 @@
-/* Live control panel: renders the flow, oxygen and imaging state pushed over SSE and posts actions. */
+/* Live control panel: renders the flow, box, oxygen and imaging state pushed over SSE and posts actions. */
 (() => {
   "use strict";
 
@@ -29,6 +29,20 @@
     const flowHematocrit = document.getElementById("flow-hematocrit");
     const flowRun = document.getElementById("flow-run");
     const flowDetails = document.getElementById("flow-details");
+    const boxSection = document.getElementById("box");
+    const boxRegion = document.getElementById("box-region");
+    const boxSide = document.getElementById("box-side");
+    const boxSpacing = document.getElementById("box-spacing");
+    const boxInlet = document.getElementById("box-inlet");
+    const boxConsumption = document.getElementById("box-consumption");
+    const boxDevice = document.getElementById("box-device");
+    const boxRun = document.getElementById("box-run");
+    const boxStatus = document.getElementById("box-status");
+    const boxSummary = document.getElementById("box-summary");
+    const boxWarningsRow = document.getElementById("box-warnings-row");
+    const boxWarningsCount = document.getElementById("box-warnings-count");
+    const boxWarningsToggle = document.getElementById("box-warnings-toggle");
+    const boxWarnings = document.getElementById("box-warnings");
     const oxygenSection = document.getElementById("oxygen");
     const oxygenSelect = document.getElementById("oxygen-result");
     const oxygenLoad = document.getElementById("oxygen-load");
@@ -49,16 +63,18 @@
     let state = null;
     let viewerSet = false;
     let disconnected = false;
-    let flowLocalError = "";
-    let oxygenLocalError = "";
+    const localErrors = { flow: "", box: "", oxygen: "" };
+    const optionsTimers = { box: 0, oxygen: 0 };
     let lastSolvers = null;
     let lastFlow = null;
+    let lastBox = null;
+    let lastBoxDevices = null;
     let lastResults = null;
     let lastCurrent = null;
     let lastDevices = null;
     let lastOptions = null;
-    let optionsTimer = 0;
     let warningsOpen = false;
+    let boxWarningsOpen = false;
     let hoverPollTimer = 0;
     let hoverTimer = 0;
     let hoverLatest = null;
@@ -272,6 +288,29 @@
       poll();
     }
 
+    /** Show a section's solver warnings collapsed to a count with a Show/Hide toggle.
+     * @param {HTMLElement} row - The warnings row container.
+     * @param {HTMLElement} count - The warning count label.
+     * @param {HTMLElement} toggle - The Show/Hide button.
+     * @param {HTMLElement} listing - The warning text block.
+     * @param {object} section - The section state holding warnings and not_converged.
+     * @param {boolean} open - Whether the listing was open before this render.
+     * @returns {boolean} The open state after this render.
+     */
+    function renderWarnings(row, count, toggle, listing, section, open) {
+      const warnings = Array.isArray(section.warnings) ? section.warnings : [];
+      if (warnings.length === 0) {
+        open = false;
+      }
+      row.hidden = warnings.length === 0;
+      count.textContent = `${warnings.length} solver warning(s)`;
+      count.classList.toggle("warning", section.not_converged === true);
+      listing.textContent = warnings.join("\n");
+      listing.hidden = warnings.length === 0 || !open;
+      toggle.textContent = open ? "Hide" : "Show";
+      return open;
+    }
+
     /** Render the blood flow section and hide it when the state has no flow data.
      * @param {object|null} flow - The blood flow section state, or null when hidden.
      * @returns {void}
@@ -290,16 +329,14 @@
       flowSummary.hidden = flow.summary === "";
       flowSummary.classList.toggle("warning", flow.not_converged === true);
 
-      const warnings = Array.isArray(flow.warnings) ? flow.warnings : [];
-      if (warnings.length === 0) {
-        warningsOpen = false;
-      }
-      flowWarningsRow.hidden = warnings.length === 0;
-      flowWarningsCount.textContent = `${warnings.length} solver warning(s)`;
-      flowWarningsCount.classList.toggle("warning", flow.not_converged === true);
-      flowWarnings.textContent = warnings.join("\n");
-      flowWarnings.hidden = warnings.length === 0 || !warningsOpen;
-      flowWarningsToggle.textContent = warningsOpen ? "Hide" : "Show";
+      warningsOpen = renderWarnings(
+        flowWarningsRow,
+        flowWarningsCount,
+        flowWarningsToggle,
+        flowWarnings,
+        flow,
+        warningsOpen,
+      );
 
       const solvers = JSON.stringify(flow.solvers);
       if (solvers !== lastSolvers) {
@@ -337,7 +374,7 @@
       };
 
       if (flow.running) {
-        flowLocalError = "";
+        localErrors.flow = "";
       }
       flowSolver.disabled = flow.running;
       flowViscosity.disabled = flow.running;
@@ -354,7 +391,96 @@
         flowDetails.classList.remove("hint");
       }
 
-      renderStatus(flowStatus, flow, flowLocalError);
+      renderStatus(flowStatus, flow, localErrors.flow);
+    }
+
+    /** Render the box section and hide it when the state has no box data.
+     * @param {object|null} box - The box section state, or null when hidden.
+     * @returns {void}
+     */
+    function renderBox(box) {
+      if (!box) {
+        boxSection.hidden = true;
+        lastBox = null;
+        lastBoxDevices = null;
+        return;
+      }
+      boxSection.hidden = false;
+
+      const problem = typeof box.problem === "string" ? box.problem : "";
+      boxRegion.textContent = problem === "" ? box.region : `${box.region}\n${problem}`;
+      if (problem !== "") {
+        boxRegion.style.color = "#e74c3c";
+      } else if (box.slow === true) {
+        boxRegion.style.color = "#e67e22";
+      } else {
+        boxRegion.style.color = "";
+      }
+
+      const devices = JSON.stringify(box.devices);
+      if (devices !== lastBoxDevices) {
+        // rebuilt only when the list changes, so an open drop-down survives other updates
+        const kept = boxDevice.value;
+        boxDevice.replaceChildren();
+        for (const name of box.devices) {
+          const option = document.createElement("option");
+          option.value = name;
+          option.textContent = name;
+          boxDevice.appendChild(option);
+        }
+        boxDevice.value = box.devices.includes(kept) ? kept : box.device;
+        lastBoxDevices = devices;
+      }
+
+      // a control follows the state only when that field changed, so unsent edits survive
+      if (lastBox === null || box.side !== lastBox.side) {
+        boxSide.value = String(box.side);
+      }
+      if (lastBox === null || box.spacing !== lastBox.spacing) {
+        boxSpacing.value = String(box.spacing);
+      }
+      if (lastBox === null || box.inlet !== lastBox.inlet) {
+        boxInlet.value = String(box.inlet);
+      }
+      if (lastBox === null || box.consumption !== lastBox.consumption) {
+        boxConsumption.value = String(box.consumption);
+      }
+      if (lastBox === null || box.device !== lastBox.device) {
+        boxDevice.value = box.device;
+      }
+      lastBox = {
+        side: box.side,
+        spacing: box.spacing,
+        inlet: box.inlet,
+        consumption: box.consumption,
+        device: box.device,
+      };
+
+      if (box.running) {
+        localErrors.box = "";
+      }
+      boxSide.disabled = box.running;
+      boxSpacing.disabled = box.running;
+      boxInlet.disabled = box.running;
+      boxConsumption.disabled = box.running;
+      boxDevice.disabled = box.running;
+      boxRun.disabled = !box.running && problem !== "";
+      boxRun.textContent = box.running ? "Cancel" : "Run";
+
+      boxSummary.textContent = box.summary;
+      boxSummary.hidden = box.summary === "";
+      boxSummary.classList.toggle("warning", box.not_converged === true);
+
+      boxWarningsOpen = renderWarnings(
+        boxWarningsRow,
+        boxWarningsCount,
+        boxWarningsToggle,
+        boxWarnings,
+        box,
+        boxWarningsOpen,
+      );
+
+      renderStatus(boxStatus, box, localErrors.box);
     }
 
     /** Render the oxygen section and hide it when the state has no oxygen data.
@@ -435,7 +561,7 @@
       };
 
       if (oxygen.busy || oxygen.running) {
-        oxygenLocalError = "";
+        localErrors.oxygen = "";
       }
 
       oxygenSelect.disabled = oxygen.busy || oxygen.running;
@@ -464,7 +590,7 @@
       oxygenSummary.textContent = oxygen.summary;
       oxygenSummary.hidden = oxygen.summary === "";
 
-      renderStatus(oxygenStatus, oxygen, oxygenLocalError);
+      renderStatus(oxygenStatus, oxygen, localErrors.oxygen);
     }
 
     /** Render the whole panel from one server state object.
@@ -486,6 +612,7 @@
       colorbars.hidden = next.colorbars.length === 0;
 
       renderFlow(next.flow);
+      renderBox(next.box);
       renderOxygen(next.oxygen);
       const imaging = next.imaging || null;
       imagingSection.hidden = imaging === null;
@@ -531,7 +658,7 @@
       if (!flow) {
         return;
       }
-      flowLocalError = "";
+      localErrors.flow = "";
       let error = "";
       if (flow.running) {
         error = await postAction("api/flow/cancel", {});
@@ -545,8 +672,8 @@
         });
       }
       if (error) {
-        flowLocalError = error;
-        renderStatus(flowStatus, state && state.flow, flowLocalError);
+        localErrors.flow = error;
+        renderStatus(flowStatus, state && state.flow, localErrors.flow);
       }
     }
 
@@ -558,63 +685,121 @@
       if (!name) {
         return;
       }
-      oxygenLocalError = "";
+      localErrors.oxygen = "";
       const error = await postAction("api/oxygen/load", { name });
       if (error) {
-        oxygenLocalError = error;
-        renderStatus(oxygenStatus, state && state.oxygen, oxygenLocalError);
+        localErrors.oxygen = error;
+        renderStatus(oxygenStatus, state && state.oxygen, localErrors.oxygen);
       }
     }
 
-    /** Read the run options from the controls, falling back to the state for empty number fields.
+    /** Read one number control, falling back to the state value when empty or not finite.
+     * @param {HTMLInputElement} input - The number control.
+     * @param {number} fallback - The state value to use instead.
+     * @returns {number} The finite option value.
+     */
+    function numberOption(input, fallback) {
+      const value = input.value === "" ? fallback : Number(input.value);
+      return Number.isFinite(value) ? value : fallback;
+    }
+
+    /** Read the whole-tree run options from the controls, falling back to the state for empty fields.
      * @returns {{spacing: number, band: number, capillaries: boolean, device: string}} The option values.
      */
     function oxygenOptions() {
       const oxygen = state ? state.oxygen : null;
-      const spacing = oxygenSpacing.value === "" ? oxygen.spacing : Number(oxygenSpacing.value);
-      const band = oxygenBand.value === "" ? oxygen.band : Number(oxygenBand.value);
       return {
-        spacing: Number.isFinite(spacing) ? spacing : oxygen.spacing,
-        band: Number.isFinite(band) ? band : oxygen.band,
+        spacing: numberOption(oxygenSpacing, oxygen.spacing),
+        band: numberOption(oxygenBand, oxygen.band),
         capillaries: oxygenCapillaries.checked,
         device: oxygenDevice.value || oxygen.device,
       };
     }
 
-    /** POST the current run options so the server updates the saved flag and the note.
+    /** Read the box run options from the controls, falling back to the state for empty fields.
+     * @returns {{side: number, spacing: number, inlet: number, consumption: number, device: string}}
+     *   The option values.
+     */
+    function boxOptions() {
+      const box = state ? state.box : null;
+      return {
+        side: numberOption(boxSide, box.side),
+        spacing: numberOption(boxSpacing, box.spacing),
+        inlet: numberOption(boxInlet, box.inlet),
+        consumption: numberOption(boxConsumption, box.consumption),
+        device: boxDevice.value || box.device,
+      };
+    }
+
+    /** POST run options for one section and show any immediate failure.
+     * @param {string} url - The options action URL.
+     * @param {string} key - The state key of the section ("box" or "oxygen").
+     * @param {HTMLElement} status - The section's status line.
+     * @param {object} options - The option values to post.
      * @returns {Promise<void>} Resolves when the request has been handled.
      */
-    async function postOptions() {
-      const oxygen = state ? state.oxygen : null;
-      if (!oxygen) {
+    async function postOptions(url, key, status, options) {
+      const section = state ? state[key] : null;
+      if (!section) {
         return;
       }
-      oxygenLocalError = "";
-      const error = await postAction("api/oxygen/options", oxygenOptions());
+      localErrors[key] = "";
+      const error = await postAction(url, options);
       if (error) {
-        oxygenLocalError = error;
-        renderStatus(oxygenStatus, state && state.oxygen, oxygenLocalError);
+        localErrors[key] = error;
+        renderStatus(status, section, localErrors[key]);
       }
     }
 
     /** Send the run options at once, cancelling a pending debounced send.
+     * @param {string} key - The state key of the section ("box" or "oxygen").
+     * @param {string} url - The options action URL.
+     * @param {HTMLElement} status - The section's status line.
+     * @param {() => object} readOptions - Reads the option values when the request is sent.
      * @returns {void}
      */
-    function sendOptions() {
-      clearTimeout(optionsTimer);
-      optionsTimer = 0;
-      postOptions();
+    function sendOptions(key, url, status, readOptions) {
+      clearTimeout(optionsTimers[key]);
+      optionsTimers[key] = 0;
+      postOptions(url, key, status, readOptions());
     }
 
     /** Send the run options 400 ms after the last edit of a number field.
+     * @param {string} key - The state key of the section ("box" or "oxygen").
+     * @param {string} url - The options action URL.
+     * @param {HTMLElement} status - The section's status line.
+     * @param {() => object} readOptions - Reads the option values when the timer fires.
      * @returns {void}
      */
-    function scheduleOptions() {
-      clearTimeout(optionsTimer);
-      optionsTimer = setTimeout(() => {
-        optionsTimer = 0;
-        postOptions();
+    function scheduleOptions(key, url, status, readOptions) {
+      clearTimeout(optionsTimers[key]);
+      optionsTimers[key] = setTimeout(() => {
+        optionsTimers[key] = 0;
+        postOptions(url, key, status, readOptions());
       }, 400);
+    }
+
+    /** Run or cancel the box with the current option values.
+     * @returns {Promise<void>} Resolves when the request has been handled.
+     */
+    async function runBox() {
+      const box = state ? state.box : null;
+      if (!box) {
+        return;
+      }
+      clearTimeout(optionsTimers.box);
+      optionsTimers.box = 0;
+      localErrors.box = "";
+      let error = "";
+      if (box.running) {
+        error = await postAction("api/box/cancel", {});
+      } else {
+        error = await postAction("api/box/run", boxOptions());
+      }
+      if (error) {
+        localErrors.box = error;
+        renderStatus(boxStatus, state && state.box, localErrors.box);
+      }
     }
 
     /** Run, recompute or cancel the whole-tree oxygen run with the current option values.
@@ -626,9 +811,9 @@
       if (!oxygen) {
         return;
       }
-      clearTimeout(optionsTimer);
-      optionsTimer = 0;
-      oxygenLocalError = "";
+      clearTimeout(optionsTimers.oxygen);
+      optionsTimers.oxygen = 0;
+      localErrors.oxygen = "";
       let error = "";
       if (oxygen.running) {
         error = await postAction("api/oxygen/cancel", {});
@@ -636,8 +821,8 @@
         error = await postAction("api/oxygen/run", { ...oxygenOptions(), recompute });
       }
       if (error) {
-        oxygenLocalError = error;
-        renderStatus(oxygenStatus, state && state.oxygen, oxygenLocalError);
+        localErrors.oxygen = error;
+        renderStatus(oxygenStatus, state && state.oxygen, localErrors.oxygen);
       }
     }
 
@@ -662,6 +847,16 @@
       flowWarningsToggle.textContent = warningsOpen ? "Hide" : "Show";
     });
 
+    boxRun.addEventListener("click", () => {
+      runBox();
+    });
+
+    boxWarningsToggle.addEventListener("click", () => {
+      boxWarningsOpen = !boxWarningsOpen;
+      boxWarnings.hidden = !boxWarningsOpen;
+      boxWarningsToggle.textContent = boxWarningsOpen ? "Hide" : "Show";
+    });
+
     viewer.addEventListener("load", watchHover);
 
     oxygenLoad.addEventListener("click", () => {
@@ -669,10 +864,25 @@
     });
 
     for (const control of [oxygenSpacing, oxygenBand, oxygenCapillaries, oxygenDevice]) {
-      control.addEventListener("change", sendOptions);
+      control.addEventListener("change", () => {
+        sendOptions("oxygen", "api/oxygen/options", oxygenStatus, oxygenOptions);
+      });
     }
     for (const control of [oxygenSpacing, oxygenBand]) {
-      control.addEventListener("input", scheduleOptions);
+      control.addEventListener("input", () => {
+        scheduleOptions("oxygen", "api/oxygen/options", oxygenStatus, oxygenOptions);
+      });
+    }
+
+    for (const control of [boxSide, boxSpacing, boxInlet, boxConsumption, boxDevice]) {
+      control.addEventListener("change", () => {
+        sendOptions("box", "api/box/options", boxStatus, boxOptions);
+      });
+    }
+    for (const control of [boxSide, boxSpacing, boxInlet, boxConsumption]) {
+      control.addEventListener("input", () => {
+        scheduleOptions("box", "api/box/options", boxStatus, boxOptions);
+      });
     }
 
     oxygenRun.addEventListener("click", () => {
@@ -693,8 +903,9 @@
     events.onerror = () => {
       if (events.readyState !== EventSource.OPEN) {
         disconnected = true;
-        renderStatus(flowStatus, state && state.flow, flowLocalError);
-        renderStatus(oxygenStatus, state && state.oxygen, oxygenLocalError);
+        renderStatus(flowStatus, state && state.flow, localErrors.flow);
+        renderStatus(boxStatus, state && state.box, localErrors.box);
+        renderStatus(oxygenStatus, state && state.oxygen, localErrors.oxygen);
       }
     };
   }

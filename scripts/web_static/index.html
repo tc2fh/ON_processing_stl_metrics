@@ -49,6 +49,42 @@
         <div id="flow-details" class="summary"></div>
       </div>
     </section>
+    <section id="box" class="section" hidden>
+      <h2 class="section-heading">Oxygen: box</h2>
+      <div id="box-hint" class="summary hint">A cube around the crosshair (move it in the 2D views); the run solves<!--
+        --> tissue oxygen around the shown flow with Green's function method.</div>
+      <div id="box-region" class="summary"></div>
+      <div class="controls">
+        <div class="field">
+          <label for="box-side">Box side [um]</label>
+          <input type="number" id="box-side" min="10" max="100000" step="100">
+        </div>
+        <div class="field">
+          <label for="box-spacing">Grid spacing [um]</label>
+          <input type="number" id="box-spacing" min="1" max="1000" step="5">
+        </div>
+        <div class="field">
+          <label for="box-inlet">Inlet PO2 [mmHg]</label>
+          <input type="number" id="box-inlet" min="1" max="760" step="5">
+        </div>
+        <div class="field">
+          <label for="box-consumption">Maximum O2 consumption [cm3 O2/cm3/s]</label>
+          <input type="number" id="box-consumption" min="0.000001" max="1" step="0.0001">
+        </div>
+        <div class="field">
+          <label for="box-device">Device</label>
+          <select id="box-device"></select>
+        </div>
+        <button id="box-run" type="button">Run</button>
+      </div>
+      <div id="box-status" class="status" hidden></div>
+      <div id="box-summary" class="summary"></div>
+      <div id="box-warnings-row" class="warnings-row" hidden>
+        <span id="box-warnings-count"></span>
+        <button id="box-warnings-toggle" type="button">Show</button>
+      </div>
+      <div id="box-warnings" hidden></div>
+    </section>
     <section id="oxygen" class="section" hidden>
       <h2 class="section-heading">Oxygen: whole tree</h2>
       <div class="field">
