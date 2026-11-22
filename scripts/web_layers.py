@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import greens
 import matplotlib
 import netflow
 import neuroglancer
@@ -605,3 +606,102 @@ def whole_tree_layers(data: dict, network: netflow.Network) -> list[Shown]:
             tips = ball_layer(network.cnode[data["tip_node"]], size, keys, by_tip)
             shown.append((names[4], tips, False, po2))
     return shown
+
+
+BOX_PREFIX = "box "
+BOX_LAYERS = ("tissue PO2 [mmHg]", "vessel PO2 [mmHg]", "outline")
+
+
+def box_layers(outcome: tuple, low: np.ndarray, inlet: float) -> list[Shown]:
+    """Build the neuroglancer layers of an oxygen solve in a box, one per entry of BOX_LAYERS, all visible and named
+    as the napari Oxygen panel names them (NOT_CONVERGED is appended when the solve did not converge).
+
+    The tissue layer holds the PO2 grid in x, y, z order, NaN outside the tissue domain, in the vessel lumens and
+    where PO2 is negative, as the napari layer does. The vessels are tubes coloured by blood PO2 in bins of 1 mmHg;
+    the outline is the box's 12 edges as thin tubes.
+
+    Args:
+        outcome: (cut network, boundary PO2, OxygenResult, lumen mask, solve seconds) of scripts.solver_worker's
+            "oxygen" job; arrays in x, y, z order, the network's origin at the box minimum.
+        low: Box minimum, um, x y z.
+        inlet: Inlet PO2 (mmHg), the high limit of the PO2 colour bars.
+
+    Returns:
+        The layers in BOX_LAYERS order.
+    """
+    cut, _, result, inside, _ = outcome
+    names = [BOX_PREFIX + name + ("" if result.converged else NOT_CONVERGED) for name in BOX_LAYERS]
+    po2 = {"label": PO2_BAR, "low": 0.0, "high": inlet, "table": "po2"}
+    low, box = np.asarray(low, float), np.asarray(cut.box, float)
+    size = box / np.asarray(cut.grid, float)
+    cells = neuroglancer.CoordinateSpace(names=["x", "y", "z"], units="um", scales=[float(s) for s in size])
+    domain = np.isfinite(result.po2) & ~inside
+    tissue_po2 = np.where(domain & (result.po2 >= 0), result.po2, np.nan).astype(np.float32)
+    # neuroglancer voxel i spans [i, i + 1), centred at i + 0.5: the cell centred at low + (i + 0.5) * size
+    shift = neuroglancer.CoordinateSpaceTransform(
+        output_dimensions=cells, matrix=np.hstack([np.eye(3), (low / size)[:, None]])
+    )
+    tissue = neuroglancer.ImageLayer(
+        source=served(neuroglancer.LocalVolume(tissue_po2, dimensions=cells), shift),
+        shader=image_shader(colour_table("po2"), 0.0, inlet), volume_rendering_mode="max",
+    )  # fmt: skip
+    vertices, _, values = vessel_tubes(cut, result, np.zeros(3))
+    rings = vertices[:, ::-1].reshape(len(result.pv), 2, -1, 3)  # vessel_tubes writes napari's (z, y, x)
+    centre = rings.mean(axis=2)
+    radius = np.linalg.norm(rings[:, 0, 0] - centre[:, 0], axis=1)
+    tube_po2 = values.reshape(len(result.pv), -1).mean(axis=1)
+    vessels = tube_layer(centre[:, 0] + low, centre[:, 1] + low, radius, tube_po2, po2, bins=max(round(inlet), 1))
+    corners = low + box * np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)], float)
+    edges = np.array([(i, i | bit) for i in range(8) for bit in (1, 2, 4) if not i & bit])
+    thin = np.full(len(edges), 0.003 * box.max())
+    vertices, faces = tube_mesh(corners[edges[:, 0]], corners[edges[:, 1]], thin, thin)
+    outline = neuroglancer.SegmentationLayer(
+        source=served(MeshSource({1: (vertices, faces)})), segments=[1], segment_colors={1: "#d0d0d0"},
+    )  # fmt: skip
+    return [(names[0], tissue, True, po2), (names[1], vessels, True, po2), (names[2], outline, True, None)]
+
+
+def box_summary(outcome: tuple, device: str, params: greens.SoluteParams) -> str:
+    """Describe an oxygen solve in a box as the napari Oxygen panel's summary does.
+
+    Args:
+        outcome: (cut network, boundary PO2, OxygenResult, lumen mask, solve seconds) of scripts.solver_worker's
+            "oxygen" job; arrays in x, y, z order.
+        device: Name of the solver device, for example "cpu".
+        params: Solute parameters of the run (P50, Hill exponent, tissue D*alpha).
+
+    Returns:
+        The summary's lines joined with "\n".
+    """
+    _, _, result, inside, seconds = outcome
+    domain = np.isfinite(result.po2) & ~inside
+    values = result.po2[domain]
+    negative = int((values < 0).sum())
+    lines = [f"converged after {result.iterations} iterations"]
+    if not result.converged:
+        lines = [f"NOT CONVERGED after {result.iterations} iterations: do not interpret these values"]
+    lines.append(f"solve time {seconds:.1f} s on the {device}")
+    lines.append(
+        f"hemoglobin P50 {params.p50:g} mmHg, Hill exponent {params.fn:g}; "
+        f"tissue D*alpha {params.diff:g} cm3 O2/cm/s/mmHg"
+    )
+    lines.append(
+        f"{len(result.pt)} tissue points; {int((inside & np.isfinite(result.po2)).sum())} of them inside "
+        "vessel lumens are masked (not shown, not in the statistics: the line-source model has no tissue "
+        "PO2 there)"
+    )
+    if negative:
+        lines.append(
+            f"{negative} of the {values.size} remaining tissue points have a negative PO2, which is not "
+            "physical (shown empty, counted in the statistics): the demand exceeds what these vessels can "
+            "supply"
+        )
+    if values.size:
+        lines.append(
+            f"tissue PO2 mean {values.mean():.1f}, min {values.min():.1f}, max {values.max():.1f} mmHg; "
+            f"{100 * np.mean(values < 1):.1f} % of the tissue below 1 mmHg"
+        )
+    else:
+        lines.append("no tissue point is left outside the vessel lumens")
+    lines.append(f"blood PO2 {result.pv.min():.1f} to {result.pv.max():.1f} mmHg")
+    return "\n".join(lines)  # the panel lists the warnings under the summary

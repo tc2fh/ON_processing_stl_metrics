@@ -557,3 +557,34 @@ def test_hover_describes_the_vessel_under_the_mouse_in_one_line(viewer: tuple[Ap
     assert status == 200 and answer["text"].startswith(f"segment {network.segname[segment]},  nodes ")
     assert post(url, "flow/hover", {"position": [-1e6, -1e6, -1e6]}) == (200, {"text": ""})
     assert post(url, "flow/hover", {"position": "here"}) == (200, {"text": ""})
+
+
+def test_a_box_solve_follows_the_crosshair_and_shows_its_layers(runner: tuple[App, str, Path]) -> None:
+    """The box is the cube of the chosen side around the crosshair, described before a run and refused when its grid
+    is too small; a run on the CPU shows the box layers and a summary; a cancelled run reports Cancelled."""
+    from tests.test_oxygen_whole_tree import POINTS
+
+    app, url, _ = runner
+    centre = np.mean(POINTS, axis=0)
+    with app.viewer.txn() as state:
+        state.position = centre / (state.dimensions.scales[0] / 1e-6)
+    wait(lambda: app.box.centre is not None and np.allclose(app.box.centre, centre))
+    options = {"side": 400.0, "spacing": 40.0, "inlet": 75.0, "consumption": 1e-4, "device": "cpu"}
+    assert post(url, "box/options", {**options, "inlet": 0.0})[0] == 400
+    assert post(url, "box/options", {**options, "spacing": 300.0}) == (200, {"ok": True})
+    assert "too small" in app.panel["box"]["problem"] and post(url, "box/run", {**options, "spacing": 300.0})[0] == 400
+    assert post(url, "box/options", options) == (200, {"ok": True})
+    box = app.panel["box"]
+    assert box["problem"] == "" and "estimate" in box["region"]
+    assert box["region"].startswith("400 x 400 x 400 um (x, y, z)")
+    assert post(url, "box/run", options) == (200, {"ok": True})
+    wait(lambda: not app.panel["box"]["running"], 300)
+    box = app.panel["box"]
+    assert box["error"] == "" and "iterations" in box["summary"].splitlines()[0]
+    names = [name for name in layers(app) if name.startswith("box ")]
+    assert [name.removesuffix(" - NOT CONVERGED") for name in names] == [
+        "box tissue PO2 [mmHg]", "box vessel PO2 [mmHg]", "box outline"]  # fmt: skip
+    assert post(url, "box/run", options) == (200, {"ok": True})
+    assert post(url, "box/cancel", {}) == (200, {"ok": True})
+    wait(lambda: not app.panel["box"]["running"], 60)
+    assert app.panel["box"]["status"] in ("Cancelled", "")

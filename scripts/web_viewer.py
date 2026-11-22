@@ -41,6 +41,7 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
+import greens
 import netflow
 import neuroglancer
 import neuroglancer.server
@@ -49,11 +50,15 @@ import tornado.iostream
 import tornado.web
 
 from scripts.ims_io import ImsFile
+from scripts.netflow_to_greens import MAX_GRID_POINTS
+from scripts.oxygen_defaults import INLET_PO2, NERVE_PARAMS
 from scripts.viewer_core import (
     QUANTITIES,
     TREE_FOLDER,
+    WARN_SECONDS,
     check_tree,
     describe_segment,
+    estimate_seconds,
     grid_solver_has_gpu,
     install_tree_result,
     saved_tree_result,
@@ -65,9 +70,12 @@ from scripts.viewer_core import (
     tree_summary,
 )
 from scripts.web_layers import (
+    BOX_PREFIX,
     NODE_BAR,
     TREE_PREFIX,
     Shown,
+    box_layers,
+    box_summary,
     colour_table,
     flow_layers,
     hex_colours,
@@ -88,6 +96,8 @@ VIEWS = ("xy", "xz", "yz")  # the 2D views beside the large 3D view
 GIB = 2**30
 LIST_PIXELS = 310  # width of neuroglancer's layer list on the left: one row per layer, as napari's
 CACHE_SECONDS = 2.0  # how often the panel's Imaris cache line is refreshed
+BOX_SIDE_UM = 1500.0  # side of the box solve's cube at the start
+INLET_RANGE = (1.0, 760.0)  # mmHg, as the napari panel: no oxygen at the inlet is no model
 OUTDATED = "OUTDATED: the NetFlow result has changed since this result was shown."
 
 
@@ -253,10 +263,11 @@ class App:
         self.visible: set[str] = set()
         self.flow: FlowSection | None = None
         self.oxygen: OxygenSection | None = None
+        self.box: BoxSection | None = None
         self.files: list[ImsFile] = []  # open Imaris files whose layers are shown
         self.panel = {
-            "title": title, "viewer_url": f"/v/{viewer.token}/", "colorbars": [], "flow": None, "oxygen": None,
-            "imaging": None,
+            "title": title, "viewer_url": f"/v/{viewer.token}/", "colorbars": [], "flow": None, "box": None,
+            "oxygen": None, "imaging": None,
         }  # fmt: skip
         viewer.shared_state.add_changed_callback(self.follow_state)
         viewer.actions.add("pick-vessel", self.pick)
@@ -334,10 +345,13 @@ class App:
         Returns:
             None.
         """
-        names = [
-            layer.get("name", "") for layer in self.viewer.shared_state.raw_state.get("layers", [])
-            if layer.get("visible", True)
-        ]  # fmt: skip
+        raw = self.viewer.shared_state.raw_state
+        names = [layer.get("name", "") for layer in raw.get("layers", []) if layer.get("visible", True)]
+        if self.box is not None and "position" in raw and "dimensions" in raw:  # the box follows the crosshair
+            scales = [raw["dimensions"][axis][0] / 1e-6 for axis in ("x", "y", "z")]
+            centre = np.asarray(raw["position"][:3], dtype=float) * scales
+            if self.box.centre is None or not np.allclose(centre, self.box.centre):
+                self.box.refresh(centre)
         quantities = [name for name in names if name in FLOW_NAMES]
         if len(quantities) > 1:
             keep = next((name for name in quantities if name not in self.visible), quantities[0])
@@ -503,8 +517,9 @@ class FlowSection:
             except Exception as problem:  # noqa: BLE001 - the previous result stays shown
                 error = f"The result could not be shown: {problem}"
             else:
-                if self.app.oxygen is not None:
-                    self.app.oxygen.flow_changed()
+                for section in (self.app.oxygen, self.app.box):
+                    if section is not None:
+                        section.flow_changed()
         status = "" if outcome is not None or error else "Cancelled"
         self.app.update("flow", running=False, error=error, status=status)
 
@@ -524,6 +539,188 @@ class FlowSection:
         outside = np.linalg.norm(point - (self.start + along[:, None] * axis), axis=1) - self.radius
         best = int(np.argmin(outside))
         return int(self.segments[best]) if outside[best] <= tolerance else None
+
+
+class BoxSection:
+    """The "Oxygen: box" section: tissue oxygen around the shown flow result in a cube centred on the crosshair, by
+    Green's function method (package greens) in a separate, killable process, as the napari Oxygen panel's box group
+    does with the box of its 2D view (here the user sets the cube's side; the 2D views show where its centre lies).
+
+    The box follows the crosshair: its size, grid and a rough upper estimate of the solve time (or why it cannot be
+    solved) are shown before a run. A finished run replaces the "box ..." layers (tissue PO2, vessel PO2, outline) and
+    the summary, which says OUTDATED once the flow result changes.
+    """
+
+    def __init__(self, app: App, flow: FlowSection) -> None:
+        """Offer the box solve for the flow section's network and result.
+
+        Args:
+            app: The App.
+            flow: The flow section (its network, shown result and running re-simulation).
+
+        Returns:
+            None.
+        """
+        self.app, self.flow, self.run = app, flow, WorkerRun()
+        self.centre: np.ndarray | None = None  # um, x y z
+        self.text = ""  # the summary of the shown result
+        devices = ["gpu", "cpu"] if greens.has_gpu() else ["cpu"]
+        app.panel["box"] = {
+            "side": BOX_SIDE_UM, "spacing": 50.0, "inlet": INLET_PO2, "consumption": NERVE_PARAMS.tissparam[0],
+            "devices": devices, "device": devices[0], "region": "", "problem": "", "slow": False, "running": False,
+            "status": "", "error": "", "summary": "", "not_converged": False, "warnings": [],
+        }  # fmt: skip
+
+    def box(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return the cube of the chosen side centred on the crosshair.
+
+        Returns:
+            Minimum and maximum corners, um, x y z.
+        """
+        half = self.app.panel["box"]["side"] / 2
+        return self.centre - half, self.centre + half
+
+    def refresh(self, centre: np.ndarray | None = None) -> None:
+        """Describe the box (size, grid, estimate) and name why it cannot be solved, for a new crosshair or options.
+
+        Args:
+            centre: The crosshair in um (x y z), or None to keep the last one.
+
+        Returns:
+            None.
+        """
+        self.centre = self.centre if centre is None else np.asarray(centre, dtype=float)
+        if self.centre is None:
+            return
+        state = self.app.panel["box"]
+        low, high = self.box()
+        size, spacing, device = high - low, state["spacing"], state["device"]
+        grid = np.floor(size / spacing + 0.5).astype(int)
+        text = (
+            f"{size[0]:.0f} x {size[1]:.0f} x {size[2]:.0f} um (x, y, z) around ({self.centre[0]:.0f}, "
+            f"{self.centre[1]:.0f}, {self.centre[2]:.0f}) um, grid {grid[0]} x {grid[1]} x {grid[2]} = "
+            f"{grid.prod():,} points (the tissue points inside the vessel hull are fewer)"
+        )
+        problem, slow = "", False
+        if (grid < 2).any():
+            problem = f"The box is too small for spacing {spacing:g} um: at least 2 grid points per axis."
+        elif grid.prod() > MAX_GRID_POINTS:
+            problem = f"The grid has more than the {MAX_GRID_POINTS:,.0f} points the solver accepts: raise the spacing."
+        else:
+            result = self.flow.result
+            carrying = result.flowing & (result.network.q != 0)
+            start = result.network.cnode[result.ista[carrying]]
+            end = result.network.cnode[result.iend[carrying]]
+            touching = (np.minimum(start, end) <= high).all(axis=1) & (np.maximum(start, end) >= low).all(axis=1)
+            seconds = estimate_seconds(start[touching], end[touching], grid.prod(), device)
+            text += (
+                f"\nrough upper estimate of the solve time: about {seconds:.0f} s on the {device}. It can be several "
+                "times lower if the solve converges, and higher if the cut keeps vessels outside the box. The run "
+                "can be cancelled at any time."
+            )
+            slow = bool(seconds > WARN_SECONDS)
+        self.app.update("box", region=text, problem=problem, slow=slow)
+
+    def choose(self, options: dict) -> str:
+        """Take over box options from the panel.
+
+        Args:
+            options: {"side": um, "spacing": um, "inlet": mmHg, "consumption": cm3 O2/cm3/s, "device": str}.
+
+        Returns:
+            "" if they are valid, else why not (nothing changes then).
+        """
+        try:
+            values = {key: float(options[key]) for key in ("side", "spacing", "inlet", "consumption")}
+            device = options["device"]
+        except (KeyError, TypeError, ValueError):
+            return "the request lacks side, spacing, inlet, consumption or device"
+        checks = (
+            (10.0 <= values["side"] <= 100000.0, "the side must lie in 10 to 100000 um"),
+            (1.0 <= values["spacing"] <= 1000.0, "the spacing must lie in 1 to 1000 um"),
+            (INLET_RANGE[0] <= values["inlet"] <= INLET_RANGE[1], f"the inlet PO2 must lie in {INLET_RANGE} mmHg"),
+            (1e-6 <= values["consumption"] <= 1.0, "the consumption must lie in 1e-6 to 1 cm3 O2/cm3/s"),
+            (device in self.app.panel["box"]["devices"], f"no device {device!r}"),
+            (not self.app.panel["box"]["running"], "a box solve is in progress"),
+        )
+        refusal = next((reason for ok, reason in checks if not ok), "")
+        if not refusal:
+            self.app.update("box", device=device, **values)
+            self.refresh()
+        return refusal
+
+    def request_run(self, options: dict) -> str:
+        """Start the cut and solve of the box in a separate process.
+
+        Args:
+            options: As for choose.
+
+        Returns:
+            "" if it started, else why not.
+        """
+        refusal = self.choose(options)
+        state = self.app.panel["box"]
+        if not refusal and self.flow.run.process is not None:
+            refusal = "the NetFlow solver is running: wait for it or cancel it"
+        if not refusal and (self.centre is None or state["problem"]):
+            refusal = state["problem"] or "the crosshair is not known yet"
+        solute = dataclasses.replace(NERVE_PARAMS, tissparam=(state["consumption"], *NERVE_PARAMS.tissparam[1:]))
+        try:
+            solute.validate()
+        except ValueError as error:
+            refusal = refusal or f"Invalid parameters: {error}"
+        if refusal:
+            return refusal
+        low, high = self.box()
+        inlet, device, used = state["inlet"], state["device"], self.flow.result
+        refusal = self.run.start(
+            "oxygen", (self.flow.network, used, low, high, state["spacing"], inlet, solute, device),
+            lambda seconds: self.app.update("box", status=f"Running... {seconds} s"),
+            lambda outcome, error: self.finish(outcome, error, low, inlet, device, used),
+        )  # fmt: skip
+        if not refusal:
+            self.app.update("box", running=True, status="Running... 0 s", error="")
+        return refusal
+
+    def finish(
+        self, outcome: tuple | None, error: str, low: np.ndarray, inlet: float, device: str, used: netflow.FlowResult
+    ) -> None:
+        """Show a finished solve, its error or the cancellation (waiting thread).
+
+        Args:
+            outcome: The worker's (cut network, boundary PO2, OxygenResult, lumen mask, seconds), or None.
+            error: One-line failure, "" for success or cancellation.
+            low: The box minimum, um, x y z.
+            inlet: The inlet PO2 of the run, mmHg.
+            device: The device of the run.
+            used: The flow result the run solved for.
+
+        Returns:
+            None.
+        """
+        if outcome is not None:
+            try:
+                self.app.replace(lambda name: name.startswith(BOX_PREFIX), box_layers(outcome, low, inlet))
+                self.text = box_summary(outcome, device, NERVE_PARAMS)
+                outdated = used is not self.flow.result
+                result = outcome[2]
+                summary = self.text + (f"\n{OUTDATED}" if outdated else "")
+                warnings = [str(line) for line in result.warnings]
+                self.app.update("box", summary=summary, not_converged=not result.converged, warnings=warnings)
+            except Exception as problem:  # noqa: BLE001 - the previous result stays shown
+                error = f"The result could not be shown: {problem}"
+        status = "" if outcome is not None or error else "Cancelled"
+        self.app.update("box", running=False, error=error, status=status)
+
+    def flow_changed(self) -> None:
+        """Mark the shown result as outdated and refresh the estimate (the flowing vessels changed).
+
+        Returns:
+            None.
+        """
+        if self.text:
+            self.app.update("box", summary=f"{self.text}\n{OUTDATED}")
+        self.refresh()
 
 
 class OxygenSection:
@@ -812,13 +1009,14 @@ class EventsHandler(AppHandler):
 
 
 class ActionHandler(AppHandler):
-    """Run a panel action: oxygen/load, oxygen/options, oxygen/run, oxygen/cancel, flow/run or flow/cancel."""
+    """Run a panel action: oxygen/load, oxygen/options, oxygen/run, oxygen/cancel, box/options, box/run,
+    box/cancel, flow/run, flow/cancel or flow/hover."""
 
     def post(self, section: str, action: str) -> None:
         """Dispatch the action to its section.
 
         Args:
-            section: "oxygen" or "flow".
+            section: "oxygen", "box" or "flow".
             action: "load", "options", "run", "cancel" or "hover" (answers {"text": the vessel at a position}).
 
         Returns:
@@ -842,6 +1040,11 @@ class ActionHandler(AppHandler):
             self.answer("")
         elif section == "flow" and action == "run" and self.app.flow is not None:
             self.answer(self.app.flow.request_run(body))
+        elif section == "box" and action in ("options", "run") and self.app.box is not None:
+            self.answer((self.app.box.choose if action == "options" else self.app.box.request_run)(body))
+        elif section == "box" and action == "cancel" and self.app.box is not None:
+            self.app.box.run.cancel()
+            self.answer("")
         elif section == "flow" and action == "hover":
             position = body.get("position")
             valid = isinstance(position, list) and len(position) == 3 and all(
@@ -954,6 +1157,7 @@ def serve(
     corners = [np.array([ims.extent_min[::-1], ims.extent_max[::-1]]) for ims in files]  # x y z
     if network_file is not None:
         app.flow = FlowSection(app, network, params, solver, first)
+        app.box = BoxSection(app, app.flow)
         # the whole-tree run solves the files of the folder: only if the viewer shows that Network.dat and params
         folder = network_file.resolve().parent
         runnable = params_file is not None and params_file.resolve() == folder / "RheolParams.dat"
@@ -986,7 +1190,7 @@ def serve(
         (rf"{prefix}/", PageHandler, {"app": app}),
         (rf"{prefix}/static/(.*)", tornado.web.StaticFileHandler, {"path": str(STATIC)}),
         (rf"{prefix}/api/events", EventsHandler, {"app": app}),
-        (rf"{prefix}/api/(oxygen|flow)/(load|options|run|cancel|hover)", ActionHandler, {"app": app}),
+        (rf"{prefix}/api/(oxygen|flow|box)/(load|options|run|cancel|hover)", ActionHandler, {"app": app}),
     ]
     done = concurrent.futures.Future()
 

@@ -5,6 +5,7 @@ tube, ball, flow, surface and skeleton layers. No neuroglancer server or browser
 from __future__ import annotations
 
 import re
+import types
 from pathlib import Path
 
 import h5py
@@ -235,3 +236,132 @@ def test_ims_layers_shaders_carry_the_data_range(tmp_path: Path) -> None:
             assert "window=[0, " in layer.shader
     finally:
         ims.close()
+
+
+def fake_box_outcome(
+    *, converged: bool = True, warnings: tuple[str, ...] = (), negative: bool = True, empty: bool = False
+) -> tuple:
+    """Build a fake oxygen outcome without a solver: a two-segment cut, a small PO2 grid with NaN, a negative value
+    and a lumen cell."""
+    cut = types.SimpleNamespace(
+        box=np.array([6.0, 4.0, 2.0]),
+        grid=np.array([3, 2, 2]),
+        nodname=np.array([1, 2, 3]),
+        cnode=np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [6.0, 0.0, 0.0]]),
+        segnodname=np.array([[1, 2], [2, 3]]),
+        segname=np.array([1, 2]),
+        diam=np.array([2.0, 2.0]),
+    )
+    po2 = np.full((3, 2, 2), 50.0)
+    inside = np.zeros((3, 2, 2), bool)
+    inside[2, 1, 1] = True  # a lumen cell of the second segment
+    if negative:
+        po2[1, 0, 0] = -5.0
+    po2[0, 0, 0] = np.nan  # outside the tissue domain
+    if empty:
+        po2 = np.full((3, 2, 2), np.nan)
+    result = types.SimpleNamespace(
+        po2=po2,
+        pt=np.zeros((40, 3)),
+        pv=np.array([60.0, 40.0, 20.0]),
+        ax=np.array([[1.0, 0.0, 0.0], [4.5, 0.0, 0.0], [5.5, 0.0, 0.0]]),
+        mainseg=np.array([0, 1, 1]),
+        converged=converged,
+        iterations=7,
+        warnings=list(warnings),
+    )
+    return (cut, np.zeros(3), result, inside, 12.3)
+
+
+def test_box_layers_names_visibility_and_tissue_grid() -> None:
+    """The three layers are visible, the tissue grid follows napari's mask in x, y, z order and its transform puts
+    cell (0, 0, 0)'s centre at low + size / 2."""
+    outcome = fake_box_outcome()
+    low, inlet = np.array([-10.0, 5.0, 0.0]), 60.0
+    shown = w.box_layers(outcome, low, inlet)
+    assert [entry[0] for entry in shown] == [w.BOX_PREFIX + name for name in w.BOX_LAYERS]
+    assert [entry[2] for entry in shown] == [True, True, True]
+    bar = {"label": w.PO2_BAR, "low": 0.0, "high": inlet, "table": "po2"}
+    assert shown[0][3] == bar and shown[1][3] == bar and shown[2][3] is None
+    failed = [entry[0] for entry in w.box_layers(fake_box_outcome(converged=False), low, inlet)]
+    assert failed == [w.BOX_PREFIX + name + w.NOT_CONVERGED for name in w.BOX_LAYERS]
+    layer = shown[0][1]
+    source = layer.source[0].url
+    cut, _, result, inside, _ = outcome
+    domain = np.isfinite(result.po2) & ~inside
+    expected = np.where(domain & (result.po2 >= 0), result.po2, np.nan)
+    assert source.data.shape == tuple(cut.grid) and source.data.dtype == np.float32
+    np.testing.assert_array_equal(np.isnan(source.data), np.isnan(expected))
+    np.testing.assert_allclose(source.data[~np.isnan(expected)], expected[~np.isnan(expected)])
+    size = np.array(cut.box) / np.array(cut.grid)
+    matrix = layer.source[0].transform.matrix
+    np.testing.assert_allclose(matrix[:, :3], np.eye(3))
+    np.testing.assert_allclose(np.array(source.dimensions.scales) * 1e6, size)
+    np.testing.assert_allclose((matrix[:, 3] + 0.5) * size, low + size / 2)
+    assert layer.shader == w.image_shader(w.colour_table("po2"), 0.0, inlet)
+    assert layer.to_json()["volumeRendering"] == "max"
+
+
+def test_box_layers_vessels_and_outline() -> None:
+    """Every vessel piece sits in exactly one mesh object with its centreline, and the outline is 12 thin tubes."""
+    outcome = fake_box_outcome()
+    low = np.array([10.0, 20.0, 30.0])
+    shown = w.box_layers(outcome, low, 60.0)
+    cut, _, result, _, _ = outcome
+    meshes, lines = shown[1][1].source[0].url, shown[1][1].source[1].url
+    assert sorted(meshes.meshes) == sorted(lines.lines)
+    assert sum(len(decoded(meshes, key)[0]) for key in meshes.meshes) == len(result.pv) * VERTICES_PER_TUBE
+    assert sum(len(lines.lines[key]) for key in lines.lines) == len(result.pv)
+    vertices, _, values = w.vessel_tubes(cut, result, np.zeros(3))
+    rings = vertices[:, ::-1].reshape(len(result.pv), 2, -1, 3)
+    centre = rings.mean(axis=2) + low
+    tube_po2 = values.reshape(len(result.pv), -1).mean(axis=1)
+    keys = np.clip(np.floor(tube_po2 / 60.0 * 60), 0, 59).astype(np.int64) + 1
+    for key in meshes.meshes:
+        tubes = np.flatnonzero(keys == key)
+        np.testing.assert_allclose(lines.lines[key], np.stack([centre[tubes, 0], centre[tubes, 1]], axis=1))
+        mesh_vertices, triangles = decoded(meshes, key)
+        assert len(mesh_vertices) == len(tubes) * VERTICES_PER_TUBE
+        assert triangles.max() < len(mesh_vertices)
+    outline = shown[2][1]
+    assert outline.to_json()["segments"] == ["1"]
+    assert outline.to_json()["segmentColors"] == {"1": "#d0d0d0"}
+    box = np.array(cut.box)
+    corners = low + box * np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)], float)
+    edges = np.array([(i, i | bit) for i in range(8) for bit in (1, 2, 4) if not i & bit])
+    thin = np.full(len(edges), 0.003 * box.max())
+    vertices, faces = w.tube_mesh(corners[edges[:, 0]], corners[edges[:, 1]], thin, thin)
+    assert len(edges) == 12
+    outline_vertices, outline_faces = decoded(outline.source[0].url, 1)
+    np.testing.assert_allclose(outline_vertices, vertices, rtol=1e-6, atol=1e-5)
+    np.testing.assert_array_equal(outline_faces, faces)
+
+
+def test_box_summary_lines() -> None:
+    """The summary repeats the napari lines: converged, time, parameters, counts, statistics, blood range and
+    warnings."""
+    params = types.SimpleNamespace(p50=37.0, fn=2.7, diff=2.0e-05)
+    lines = w.box_summary(fake_box_outcome(), "cpu", params).split("\n")
+    assert lines == [
+        "converged after 7 iterations",
+        "solve time 12.3 s on the cpu",
+        "hemoglobin P50 37 mmHg, Hill exponent 2.7; tissue D*alpha 2e-05 cm3 O2/cm/s/mmHg",
+        ("40 tissue points; 1 of them inside vessel lumens are masked (not shown, not in the statistics: "
+         "the line-source model has no tissue PO2 there)"),
+        ("1 of the 10 remaining tissue points have a negative PO2, which is not physical (shown empty, "
+         "counted in the statistics): the demand exceeds what these vessels can supply"),
+        "tissue PO2 mean 44.5, min -5.0, max 50.0 mmHg; 10.0 % of the tissue below 1 mmHg",
+        "blood PO2 20.0 to 60.0 mmHg",
+    ]
+    lines = w.box_summary(fake_box_outcome(converged=False, warnings=("a", "b"), negative=False), "gpu",
+                          params).split("\n")
+    assert lines[0] == "NOT CONVERGED after 7 iterations: do not interpret these values"
+    assert lines[1] == "solve time 12.3 s on the gpu"
+    assert not any("have a negative PO2" in line for line in lines)
+    assert [line for line in lines if line.startswith("tissue PO2")] == [
+        "tissue PO2 mean 50.0, min 50.0, max 50.0 mmHg; 0.0 % of the tissue below 1 mmHg"
+    ]
+    assert not any("solver warning" in line for line in lines)  # the panel lists them
+    lines = w.box_summary(fake_box_outcome(empty=True), "cpu", params).split("\n")
+    assert "no tissue point is left outside the vessel lumens" in lines
+    assert not any("negative PO2" in line or "solver warning" in line for line in lines)
