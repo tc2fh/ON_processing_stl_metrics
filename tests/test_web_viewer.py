@@ -559,24 +559,32 @@ def test_hover_describes_the_vessel_under_the_mouse_in_one_line(viewer: tuple[Ap
     assert post(url, "flow/hover", {"position": "here"}) == (200, {"text": ""})
 
 
-def test_a_box_solve_follows_the_crosshair_and_shows_its_layers(runner: tuple[App, str, Path]) -> None:
-    """The box is the cube of the chosen side around the crosshair, described before a run and refused when its grid
-    is too small; a run on the CPU shows the box layers and a summary; a cancelled run reports Cancelled."""
+def test_a_box_solve_takes_the_xy_view_and_shows_its_layers(runner: tuple[App, str, Path]) -> None:
+    """Without an xy view there is no box; the box is then the xy view's visible area (pixels times zoom around the
+    view's centre) by a z thickness equal to its larger side, refused when its grid is too small; a run on the CPU
+    shows the box layers and a summary; a cancelled run reports Cancelled."""
     from tests.test_oxygen_whole_tree import POINTS
 
     app, url, _ = runner
+    assert post(url, "box/view", {"width": None, "height": None}) == (200, {"ok": True})
+    assert app.panel["box"]["problem"].startswith("The box is the visible area of the xy view")
     centre = np.mean(POINTS, axis=0)
     with app.viewer.txn() as state:
-        state.position = centre / (state.dimensions.scales[0] / 1e-6)
-    wait(lambda: app.box.centre is not None and np.allclose(app.box.centre, centre))
-    options = {"side": 400.0, "spacing": 40.0, "inlet": 75.0, "consumption": 1e-4, "device": "cpu"}
+        step = state.dimensions.scales[0] / 1e-6
+        state.position = centre / step
+        state.cross_section_scale = 2.0 / step  # 2 um per pixel
+    assert post(url, "box/view", {"width": 200, "height": 150}) == (200, {"ok": True})
+    wait(lambda: app.box.centre is not None and np.allclose(app.box.centre, centre) and app.box.pixel == 2.0)
+    options = {"spacing": 40.0, "inlet": 75.0, "consumption": 1e-4, "device": "cpu"}
     assert post(url, "box/options", {**options, "inlet": 0.0})[0] == 400
     assert post(url, "box/options", {**options, "spacing": 300.0}) == (200, {"ok": True})
     assert "too small" in app.panel["box"]["problem"] and post(url, "box/run", {**options, "spacing": 300.0})[0] == 400
     assert post(url, "box/options", options) == (200, {"ok": True})
     box = app.panel["box"]
     assert box["problem"] == "" and "estimate" in box["region"]
-    assert box["region"].startswith("400 x 400 x 400 um (x, y, z)")
+    assert box["region"].startswith("400 x 300 x 400 um (x, y, z)")
+    low, high = app.box.box()
+    assert np.allclose((low + high) / 2, centre)
     assert post(url, "box/run", options) == (200, {"ok": True})
     wait(lambda: not app.panel["box"]["running"], 300)
     box = app.panel["box"]
