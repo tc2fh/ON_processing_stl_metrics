@@ -48,43 +48,23 @@ from scripts.ims_napari import ImagingPanel, add_ims_labels, enable_async_slicin
 from scripts.oxygen_napari import OxygenPanel
 from scripts.swc_to_netflow import read_swc
 from scripts.viewer_common import SolverRun, colorbar_of
-from scripts.viewer_core import SIDES, VERTICES_PER_TUBE, tube_mesh
+from scripts.viewer_core import (
+    INFLOW_COLOR,
+    NO_FLOW_COLOR,
+    OUTFLOW_COLOR,
+    QUANTITIES,
+    SIDES,
+    VERTICES_PER_TUBE,
+    contrast_limits,
+    describe_segment,
+    quantity_values,
+    tube_mesh,
+)
 
 CLICK_TOLERANCE_PIXELS = 3
 
-# key, layer name (also the colorbar label), log10 color scale
-QUANTITIES = (
-    ("flow", "flow, log10 [nl/min]", True),
-    ("pressure", "pressure [mmHg]", False),
-    ("hematocrit", "hematocrit", False),
-    ("shear", "shear, log10 [dyn/cm2]", True),
-    ("velocity", "velocity, log10 [mm/s]", True),
-    ("viscosity", "viscosity [cP]", False),
-    ("diameter", "diameter [um]", False),
-)
 # Turbo without its darkest tenth, so that low values stay clearly visible on the black canvas.
 COLORMAP = Colormap(ensure_colormap("turbo").map(np.linspace(0.1, 1.0, 256)), name="turbo-trim")
-INFLOW_COLOR, OUTFLOW_COLOR, NO_FLOW_COLOR = "#2ecc71", "#e74c3c", "#95a5a6"
-
-
-def contrast_limits(values: np.ndarray) -> tuple[float, float]:
-    """Choose color limits from the robust 1-99 percentile range of the finite values.
-
-    Args:
-        values: Any array of values; non-finite entries are ignored.
-
-    Returns:
-        (low, high) with low < high; equal percentiles are widened by 10 percent of the value
-        (0.5 if the value is 0), and (0, 1) is returned when no value is finite.
-    """
-    finite = values[np.isfinite(values)]
-    if not finite.size:
-        return 0.0, 1.0
-    low, high = (float(x) for x in np.percentile(finite, (1, 99)))
-    if low == high:
-        padding = 0.1 * abs(low) or 0.5
-        return low - padding, high + padding
-    return low, high
 
 
 class NetFlowPanel(QWidget):
@@ -247,15 +227,7 @@ class NetFlowPanel(QWidget):
         coordinates = net.cnode[:, ::-1]
         start, end, radius = coordinates[result.ista[flowing]], coordinates[result.iend[flowing]], net.diam[flowing] / 2
         vertices, faces = tube_mesh(start, end, radius, radius)
-        values = {
-            "flow": np.abs(net.q[flowing]),
-            "pressure": result.segpress[flowing],
-            "hematocrit": net.hd[flowing],
-            "shear": np.abs(result.tau[flowing]),
-            "velocity": result.velocity[flowing],
-            "viscosity": result.viscosity[flowing],
-            "diameter": net.diam[flowing],
-        }
+        values = quantity_values(result)
         extent = np.ptp(coordinates, axis=0).max()
 
         nodes = len(net.nodname)
@@ -357,21 +329,7 @@ class NetFlowPanel(QWidget):
             Name, end nodes, diameter, length, signed flow, velocity, pressure, hematocrit, shear and viscosity with
             units.
         """
-        result, net = self.result, self.result.network
-        return separator.join(
-            [
-                f"segment {net.segname[segment]}",
-                f"nodes {net.nodname[result.ista[segment]]} -> {net.nodname[result.iend[segment]]}",
-                f"diameter {net.diam[segment]:.2f} um",
-                f"length {result.lseg[segment]:.1f} um",
-                f"flow {net.q[segment]:+.3f} nl/min",
-                f"velocity {result.velocity[segment]:.3f} mm/s",
-                f"pressure {result.segpress[segment]:.2f} mmHg",
-                f"hematocrit {net.hd[segment]:.3f}",
-                f"shear {abs(result.tau[segment]):.2f} dyn/cm2",
-                f"viscosity {result.viscosity[segment]:.2f} cP",
-            ]
-        )
+        return describe_segment(self.result, segment, separator)
 
     def pick(self, event: Event) -> int | None:
         """Find the flowing segment under the mouse with plain NumPy geometry.

@@ -24,6 +24,17 @@ TREE_ARRAYS = ("po2", "origin", "spacing", "tissue", "lumen", "piece_segment", "
                "segment_diameter", "summary")  # fmt: skip
 TIP_ARRAYS = ("capillary_source", "tip_node", "tip_flow", "tip_po2_in", "tip_po2_venous", "tip_uptake", "tip_volume",
               "tip_cells")  # fmt: skip
+# key, layer name (also the colorbar label), log10 color scale
+QUANTITIES = (
+    ("flow", "flow, log10 [nl/min]", True),
+    ("pressure", "pressure [mmHg]", False),
+    ("hematocrit", "hematocrit", False),
+    ("shear", "shear, log10 [dyn/cm2]", True),
+    ("velocity", "velocity, log10 [mm/s]", True),
+    ("viscosity", "viscosity [cP]", False),
+    ("diameter", "diameter [um]", False),
+)
+INFLOW_COLOR, OUTFLOW_COLOR, NO_FLOW_COLOR = "#2ecc71", "#e74c3c", "#95a5a6"
 MODEL_LIMIT = (
     "Territory values are fed by fresh tip blood in every cell: hypoxia inside a territory cannot appear in this model."
 )
@@ -125,6 +136,76 @@ def vessel_tubes(
     last = np.where(piece < n - 1, (pv + np.roll(pv, -1)) / 2, pv)
     values = np.concatenate([np.repeat(first[:, None], SIDES, axis=1), np.repeat(last[:, None], SIDES, axis=1)], axis=1)
     return vertices, faces, values.ravel()
+
+
+def contrast_limits(values: np.ndarray) -> tuple[float, float]:
+    """Choose color limits from the robust 1-99 percentile range of the finite values.
+
+    Args:
+        values: Any array of values; non-finite entries are ignored.
+
+    Returns:
+        (low, high) with low < high; equal percentiles are widened by 10 percent of the value
+        (0.5 if the value is 0), and (0, 1) is returned when no value is finite.
+    """
+    finite = values[np.isfinite(values)]
+    if not finite.size:
+        return 0.0, 1.0
+    low, high = (float(x) for x in np.percentile(finite, (1, 99)))
+    if low == high:
+        padding = 0.1 * abs(low) or 0.5
+        return low - padding, high + padding
+    return low, high
+
+
+def quantity_values(result: netflow.FlowResult) -> dict[str, np.ndarray]:
+    """Give the value of every quantity of QUANTITIES on the flowing segments (before any log10).
+
+    Args:
+        result: A flow result.
+
+    Returns:
+        Quantity key to one value per flowing segment, in segment order.
+    """
+    net, flowing = result.network, result.flowing
+    return {
+        "flow": np.abs(net.q[flowing]),
+        "pressure": result.segpress[flowing],
+        "hematocrit": net.hd[flowing],
+        "shear": np.abs(result.tau[flowing]),
+        "velocity": result.velocity[flowing],
+        "viscosity": result.viscosity[flowing],
+        "diameter": net.diam[flowing],
+    }
+
+
+def describe_segment(result: netflow.FlowResult, segment: int, separator: str) -> str:
+    """Describe one segment of a flow result.
+
+    Args:
+        result: The flow result.
+        segment: Index into the network's segment arrays.
+        separator: Text placed between the fields.
+
+    Returns:
+        Name, end nodes, diameter, length, signed flow, velocity, pressure, hematocrit, shear and viscosity with
+        units.
+    """
+    net = result.network
+    return separator.join(
+        [
+            f"segment {net.segname[segment]}",
+            f"nodes {net.nodname[result.ista[segment]]} -> {net.nodname[result.iend[segment]]}",
+            f"diameter {net.diam[segment]:.2f} um",
+            f"length {result.lseg[segment]:.1f} um",
+            f"flow {net.q[segment]:+.3f} nl/min",
+            f"velocity {result.velocity[segment]:.3f} mm/s",
+            f"pressure {result.segpress[segment]:.2f} mmHg",
+            f"hematocrit {net.hd[segment]:.3f}",
+            f"shear {abs(result.tau[segment]):.2f} dyn/cm2",
+            f"viscosity {result.viscosity[segment]:.2f} cP",
+        ]
+    )
 
 
 def number(value: float | None, spec: str = ".3g") -> str:
