@@ -588,3 +588,18 @@ def test_a_box_solve_follows_the_crosshair_and_shows_its_layers(runner: tuple[Ap
     assert post(url, "box/cancel", {}) == (200, {"ok": True})
     wait(lambda: not app.panel["box"]["running"], 60)
     assert app.panel["box"]["status"] in ("Cancelled", "")
+
+
+def test_hovering_a_vessel_shows_its_values_over_the_viewer(viewer: tuple[App, str], page: Page) -> None:
+    """With the mouse resting on a vessel in the xy view, the status line over the viewer names that segment."""
+    app, _ = viewer
+    network = app.flow.result.network
+    start, end = segment_ends(network)
+    segment = int(np.argsort(network.diam)[-2])  # another vessel than the click test's
+    with app.viewer.txn() as state:
+        for layer in state.layers:
+            layer.visible = layer.name == "flow, log10 [nl/min]"
+    _, box = view(app, page, "xy", (start[segment] + end[segment]) / 2, network.diam[segment] / 40)
+    page.mouse.move(box["x"] + box["width"] / 2 - 3, box["y"] + box["height"] / 2)
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.locator("#hover").filter(has_text=f"segment {network.segname[segment]},").wait_for(timeout=10000)
