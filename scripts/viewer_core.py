@@ -2,10 +2,16 @@
 
 tube_mesh builds the tube surfaces of vessels and vessel_tubes those of a network colored by blood PO2 along each
 vessel. check_tree refuses a whole-tree result (scripts.oxygen_whole_tree) that does not belong to a network and
-tree_summary describes one in a few lines. No function here imports napari or Qt.
+tree_summary describes one in a few lines. spawn starts a solver process that dies with the viewer (a Windows job
+object) and terminate kills it with everything it started. Nothing here imports napari or Qt.
 """
 
 from __future__ import annotations
+
+import ctypes
+import subprocess
+import sys
+from ctypes import wintypes
 
 import greens
 import netflow
@@ -234,3 +240,112 @@ def tree_summary(data: dict) -> str:
         lines += [f"- {warning}" for warning in summary["warnings"]]
     return "\n".join([*lines, MODEL_LIMIT])
 
+
+if sys.platform == "win32":
+    # A job object with kill-on-close: every process in it dies when the last handle to it closes, which Windows
+    # does for a viewer process that is killed without any cleanup. Descendants of a member join the job.
+    _JOB_KILL_ON_CLOSE, _JOB_EXTENDED_LIMITS, _CREATE_SUSPENDED = 0x2000, 9, 0x4
+    _OPEN_PROCESS_RIGHTS = 0x0100 | 0x0001 | 0x0800  # set quota, terminate, suspend and resume
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _ntdll = ctypes.WinDLL("ntdll")
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    _ntdll.NtResumeProcess.restype = ctypes.c_int32  # NTSTATUS: negative means failure
+
+    class _BasicLimits(ctypes.Structure):
+        """JOBOBJECT_BASIC_LIMIT_INFORMATION."""
+
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _ExtendedLimits(ctypes.Structure):
+        """JOBOBJECT_EXTENDED_LIMIT_INFORMATION."""
+
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimits),
+            ("IoInfo", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+
+def spawn(command: list[str], **popen_arguments) -> tuple[subprocess.Popen, int | None]:
+    """Start a process that dies with this one, even if this one is killed (on Windows; elsewhere only on kill).
+
+    The process is created suspended, put into a new job object with kill-on-close and then resumed, so that it
+    and everything it starts belong to the job from its first instruction.
+
+    Args:
+        command: Program and arguments.
+        **popen_arguments: Further subprocess.Popen arguments (no creationflags).
+
+    Returns:
+        The process and its job handle (None if not on Windows).
+    """
+    if sys.platform != "win32":
+        return subprocess.Popen(command, **popen_arguments), None
+    job = _kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        limits = _ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = _JOB_KILL_ON_CLOSE
+        if not _kernel32.SetInformationJobObject(
+            job, _JOB_EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        process = subprocess.Popen(
+            command, creationflags=subprocess.CREATE_NO_WINDOW | _CREATE_SUSPENDED, **popen_arguments
+        )
+        handle = _kernel32.OpenProcess(_OPEN_PROCESS_RIGHTS, False, process.pid)
+        try:
+            if not handle or not _kernel32.AssignProcessToJobObject(job, handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            status = _ntdll.NtResumeProcess(handle)
+            if status < 0:
+                raise OSError(f"NtResumeProcess failed with NTSTATUS 0x{status & 0xFFFFFFFF:08X}: the child cannot run")
+        except OSError:
+            process.kill()
+            process.wait()
+            raise
+        finally:
+            if handle:
+                _kernel32.CloseHandle(handle)
+    except OSError:
+        _kernel32.CloseHandle(job)
+        raise
+    return process, job
+
+
+def terminate(process: subprocess.Popen, job: int | None) -> None:
+    """Kill a process started by spawn together with everything it started, and wait until it is gone.
+
+    Args:
+        process: The process.
+        job: Its job handle from spawn (closed here).
+
+    Returns:
+        None.
+    """
+    if job is not None:
+        _kernel32.TerminateJobObject(job, 1)
+        _kernel32.CloseHandle(job)
+    process.kill()
+    process.wait()

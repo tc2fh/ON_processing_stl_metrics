@@ -25,7 +25,7 @@ import pytest
 from qtpy import sip
 from qtpy.QtWidgets import QApplication, QWidget
 
-from scripts import oxygen_napari, viewer_common
+from scripts import oxygen_napari, viewer_common, viewer_core
 from scripts.ims_napari import view_box
 from scripts.netflow_to_greens import cut_box
 from scripts.oxygen_defaults import INLET_PO2, NERVE_PARAMS
@@ -900,19 +900,19 @@ def test_a_solver_that_cannot_be_started_is_a_one_line_error_and_leaves_no_folde
 def test_spawn_leaks_neither_the_job_handle_nor_a_suspended_process_when_it_fails(monkeypatch, failing: str) -> None:
     """A job that cannot be configured or joined is closed again, and the suspended child is killed and waited for."""
     closed, started = [], []
-    real_close, real_popen = viewer_common._kernel32.CloseHandle, subprocess.Popen
+    real_close, real_popen = viewer_core._kernel32.CloseHandle, subprocess.Popen
     monkeypatch.setattr(
-        viewer_common._kernel32, "CloseHandle", lambda handle: closed.append(handle) or real_close(handle)
+        viewer_core._kernel32, "CloseHandle", lambda handle: closed.append(handle) or real_close(handle)
     )
-    monkeypatch.setattr(viewer_common._kernel32, failing, lambda *_: 0)
+    monkeypatch.setattr(viewer_core._kernel32, failing, lambda *_: 0)
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: started.append(real_popen(*a, **k)) or started[-1])
     created = []
-    real_create = viewer_common._kernel32.CreateJobObjectW
+    real_create = viewer_core._kernel32.CreateJobObjectW
     monkeypatch.setattr(
-        viewer_common._kernel32, "CreateJobObjectW", lambda *a: created.append(real_create(*a)) or created[-1]
+        viewer_core._kernel32, "CreateJobObjectW", lambda *a: created.append(real_create(*a)) or created[-1]
     )
     with pytest.raises(OSError):
-        viewer_common.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
+        viewer_core.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
     assert created[0] in closed  # the job handle
     assert all(process.poll() is not None for process in started)  # killed and reaped, not left suspended
 
@@ -922,10 +922,10 @@ def test_spawn_kills_the_child_and_raises_when_it_cannot_be_resumed(monkeypatch)
     """A failed NtResumeProcess (negative NTSTATUS) raises OSError and leaves no suspended child behind."""
     started = []
     real_popen = subprocess.Popen
-    monkeypatch.setattr(viewer_common._ntdll, "NtResumeProcess", lambda handle: -1073741823)
+    monkeypatch.setattr(viewer_core._ntdll, "NtResumeProcess", lambda handle: -1073741823)
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: started.append(real_popen(*a, **k)) or started[-1])
     with pytest.raises(OSError, match="NtResumeProcess failed with NTSTATUS 0xC0000001"):
-        viewer_common.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
+        viewer_core.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
     assert len(started) == 1 and started[0].poll() is not None  # killed and reaped, not left suspended
 
 
