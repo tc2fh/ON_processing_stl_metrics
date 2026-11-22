@@ -79,6 +79,7 @@ FLOW_NAMES = [name for _, name, _ in QUANTITIES]
 FLOW_LAYERS = (*FLOW_NAMES, "boundary nodes", NODE_BAR)
 VIEW_PIXELS = 600  # the network's longest side spans this many pixels of a 2D view at the start
 GIB = 2**30
+LIST_PIXELS = 310  # width of neuroglancer's layer list on the left: one row per layer, as napari's
 CACHE_SECONDS = 2.0  # how often the panel's Imaris cache line is refreshed
 OUTDATED = "OUTDATED: the NetFlow result has changed since this result was shown."
 
@@ -254,6 +255,7 @@ class App:
         viewer.actions.add("pick-vessel", self.pick)
         with viewer.config_state.txn() as config:
             config.input_event_bindings.data_view["click0"] = "pick-vessel"
+            config.show_layer_panel = False  # the layers are listed in a side panel (state.layer_list_panel)
 
     def update(self, section: str | None, **fields: object) -> None:
         """Change panel fields and wake the event streams if anything changed.
@@ -792,6 +794,7 @@ def serve(
         state.projection_scale = 1.5 * float((high - low).max())
         state.layout = "4panel"
         state.cross_section_background_color = "#000000"
+        state.layer_list_panel = neuroglancer.LayerListPanelState(visible=True, side="left", size=LIST_PIXELS)
     prefix = f"/app/{viewer.token}"
     handlers = [
         (rf"{prefix}/", PageHandler, {"app": app}),
