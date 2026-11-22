@@ -453,7 +453,7 @@ def tree_run_arguments(out: Path, tree: Path, spacing: float, band: float, capil
     ]  # fmt: skip
 
 
-def tree_notes(runnable: bool, gpu: bool, summary: dict | None, reason: str) -> str:
+def tree_notes(runnable: bool, gpu: bool, summary: dict | None, reason: str, box: bool = False) -> str:
     """Write the note under the whole-tree controls.
 
     Args:
@@ -461,13 +461,14 @@ def tree_notes(runnable: bool, gpu: bool, summary: dict | None, reason: str) -> 
         gpu: Whether the grid solver can use a GPU.
         summary: The reusable saved result's JSON summary, or None.
         reason: Why there is none (see saved_tree_result, plus "flow": the viewer's flow result was replaced).
+        box: Whether the viewer also offers a box solve with its own fields (the napari panel), which the run ignores.
 
     Returns:
         One note per line.
     """
     notes = [
         "The run uses the folder's own RheolParams.dat and the default inlet PO2 and consumption of "
-        "scripts/oxygen_defaults.py, not the fields of the box group."
+        "scripts/oxygen_defaults.py" + (", not the fields of the box group." if box else ".")
         if runnable
         else "Running needs the folder of Network.dat to hold the RheolParams.dat the viewer was started with "
         "(--params). Load result... still works."

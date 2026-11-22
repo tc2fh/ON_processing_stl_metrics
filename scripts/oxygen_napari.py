@@ -876,7 +876,9 @@ class OxygenPanel(QScrollArea):
         self.recompute_button.setVisible(summary is not None)
         for widget in (self.tree_spacing, self.band, self.capillaries, self.tree_device):
             widget.setEnabled(not running)
-        self.tree_note.setText(tree_notes(self.tree is not None, self.tree_device.count() > 1, summary, reason))
+        self.tree_note.setText(
+            tree_notes(self.tree is not None, self.tree_device.count() > 1, summary, reason, box=True)
+        )
 
     def run_tree(self, recompute: bool) -> None:
         """Show the saved result of the whole-tree options, or start the solver on the tree in a separate process, or

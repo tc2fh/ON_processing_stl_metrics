@@ -30,6 +30,13 @@
     const oxygenStatus = document.getElementById("oxygen-status");
     const oxygenConvergence = document.getElementById("oxygen-convergence");
     const oxygenSummary = document.getElementById("oxygen-summary");
+    const oxygenSpacing = document.getElementById("oxygen-spacing");
+    const oxygenBand = document.getElementById("oxygen-band");
+    const oxygenCapillaries = document.getElementById("oxygen-capillaries");
+    const oxygenDevice = document.getElementById("oxygen-device");
+    const oxygenRun = document.getElementById("oxygen-run");
+    const oxygenRecompute = document.getElementById("oxygen-recompute");
+    const oxygenNote = document.getElementById("oxygen-note");
     const imagingSection = document.getElementById("imaging");
     const imagingFiles = document.getElementById("imaging-files");
     const imagingCache = document.getElementById("imaging-cache");
@@ -43,6 +50,9 @@
     let lastFlow = null;
     let lastResults = null;
     let lastCurrent = null;
+    let lastDevices = null;
+    let lastOptions = null;
+    let optionsTimer = 0;
 
     /** Read the saved hidden flag, tolerating unavailable localStorage.
      * @returns {boolean} True when the panel should start hidden.
@@ -228,6 +238,8 @@
         oxygenSection.hidden = true;
         lastResults = null;
         lastCurrent = null;
+        lastDevices = null;
+        lastOptions = null;
         return;
       }
       oxygenSection.hidden = false;
@@ -258,13 +270,65 @@
         oxygenSelect.value = oxygen.current;
       }
       lastCurrent = oxygen.current;
-      if (oxygen.busy) {
+
+      const devices = JSON.stringify(oxygen.devices);
+      if (devices !== lastDevices) {
+        // rebuilt only when the list changes, so an open drop-down survives other updates
+        const kept = oxygenDevice.value;
+        oxygenDevice.replaceChildren();
+        for (const name of oxygen.devices) {
+          const option = document.createElement("option");
+          option.value = name;
+          option.textContent = name;
+          oxygenDevice.appendChild(option);
+        }
+        oxygenDevice.value = oxygen.devices.includes(kept) ? kept : oxygen.device;
+        lastDevices = devices;
+      }
+
+      // a control follows the state only when that field changed, so unsent edits survive
+      if (lastOptions === null || oxygen.spacing !== lastOptions.spacing) {
+        oxygenSpacing.value = String(oxygen.spacing);
+      }
+      if (lastOptions === null || oxygen.band !== lastOptions.band) {
+        oxygenBand.value = String(oxygen.band);
+      }
+      if (lastOptions === null || oxygen.capillaries !== lastOptions.capillaries) {
+        oxygenCapillaries.checked = oxygen.capillaries;
+      }
+      if (lastOptions === null || oxygen.device !== lastOptions.device) {
+        oxygenDevice.value = oxygen.device;
+      }
+      lastOptions = {
+        spacing: oxygen.spacing,
+        band: oxygen.band,
+        capillaries: oxygen.capillaries,
+        device: oxygen.device,
+      };
+
+      if (oxygen.busy || oxygen.running) {
         oxygenLocalError = "";
       }
 
-      oxygenSelect.disabled = oxygen.busy;
-      oxygenLoad.disabled = oxygen.busy;
+      oxygenSelect.disabled = oxygen.busy || oxygen.running;
+      oxygenLoad.disabled = oxygen.busy || oxygen.running;
       oxygenLoad.textContent = oxygen.busy ? "Loading..." : "Load";
+
+      oxygenSpacing.disabled = oxygen.running;
+      oxygenBand.disabled = oxygen.running;
+      oxygenCapillaries.disabled = oxygen.running;
+      oxygenDevice.disabled = oxygen.running;
+
+      oxygenRecompute.hidden = oxygen.running || !oxygen.saved;
+      oxygenRun.textContent = oxygen.running
+        ? "Cancel"
+        : oxygen.saved ? "Show saved result" : "Run whole tree";
+      oxygenRun.disabled = !oxygen.running && oxygen.can_run !== true;
+      oxygenRecompute.disabled = oxygen.can_run !== true;
+
+      const note = typeof oxygen.note === "string" ? oxygen.note : "";
+      oxygenNote.textContent = note;
+      oxygenNote.hidden = note === "";
 
       oxygenConvergence.textContent = "NOT CONVERGED: do not interpret these values";
       oxygenConvergence.hidden = oxygen.converged !== false;
@@ -374,6 +438,81 @@
       }
     }
 
+    /** Read the run options from the controls, falling back to the state for empty number fields.
+     * @returns {{spacing: number, band: number, capillaries: boolean, device: string}} The option values.
+     */
+    function oxygenOptions() {
+      const oxygen = state ? state.oxygen : null;
+      const spacing = oxygenSpacing.value === "" ? oxygen.spacing : Number(oxygenSpacing.value);
+      const band = oxygenBand.value === "" ? oxygen.band : Number(oxygenBand.value);
+      return {
+        spacing: Number.isFinite(spacing) ? spacing : oxygen.spacing,
+        band: Number.isFinite(band) ? band : oxygen.band,
+        capillaries: oxygenCapillaries.checked,
+        device: oxygenDevice.value || oxygen.device,
+      };
+    }
+
+    /** POST the current run options so the server updates the saved flag and the note.
+     * @returns {Promise<void>} Resolves when the request has been handled.
+     */
+    async function postOptions() {
+      const oxygen = state ? state.oxygen : null;
+      if (!oxygen) {
+        return;
+      }
+      oxygenLocalError = "";
+      const error = await postAction("api/oxygen/options", oxygenOptions());
+      if (error) {
+        oxygenLocalError = error;
+        renderStatus(oxygenStatus, state && state.oxygen, oxygenLocalError);
+      }
+    }
+
+    /** Send the run options at once, cancelling a pending debounced send.
+     * @returns {void}
+     */
+    function sendOptions() {
+      clearTimeout(optionsTimer);
+      optionsTimer = 0;
+      postOptions();
+    }
+
+    /** Send the run options 400 ms after the last edit of a number field.
+     * @returns {void}
+     */
+    function scheduleOptions() {
+      clearTimeout(optionsTimer);
+      optionsTimer = setTimeout(() => {
+        optionsTimer = 0;
+        postOptions();
+      }, 400);
+    }
+
+    /** Run, recompute or cancel the whole-tree oxygen run with the current option values.
+     * @param {boolean} recompute - Whether Recompute was pressed instead of the run button.
+     * @returns {Promise<void>} Resolves when the request has been handled.
+     */
+    async function runOxygen(recompute) {
+      const oxygen = state ? state.oxygen : null;
+      if (!oxygen) {
+        return;
+      }
+      clearTimeout(optionsTimer);
+      optionsTimer = 0;
+      oxygenLocalError = "";
+      let error = "";
+      if (oxygen.running) {
+        error = await postAction("api/oxygen/cancel", {});
+      } else {
+        error = await postAction("api/oxygen/run", { ...oxygenOptions(), recompute });
+      }
+      if (error) {
+        oxygenLocalError = error;
+        renderStatus(oxygenStatus, state && state.oxygen, oxygenLocalError);
+      }
+    }
+
     toggleButton.addEventListener("click", () => {
       const hidden = !panel.hidden;
       applyPanelHidden(hidden);
@@ -391,6 +530,21 @@
 
     oxygenLoad.addEventListener("click", () => {
       loadSelected();
+    });
+
+    for (const control of [oxygenSpacing, oxygenBand, oxygenCapillaries, oxygenDevice]) {
+      control.addEventListener("change", sendOptions);
+    }
+    for (const control of [oxygenSpacing, oxygenBand]) {
+      control.addEventListener("input", scheduleOptions);
+    }
+
+    oxygenRun.addEventListener("click", () => {
+      runOxygen(false);
+    });
+
+    oxygenRecompute.addEventListener("click", () => {
+      runOxygen(true);
     });
 
     applyPanelHidden(readPanelHidden());

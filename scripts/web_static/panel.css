@@ -103,6 +103,13 @@ label {
   font-weight: 700;
 }
 
+.sub-heading {
+  margin: 0;
+  color: #9a9a9a;
+  font-size: 12px;
+  font-weight: 700;
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -150,6 +157,8 @@ input[type="number"] {
 }
 
 #oxygen-load,
+#oxygen-run,
+#oxygen-recompute,
 #flow-run,
 #toggle {
   padding: 4px 10px;
@@ -164,6 +173,17 @@ input[type="number"] {
 
 #flow-run {
   width: 100%;
+}
+
+.run-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.run-row button {
+  flex: 1 1 0;
+  min-width: 0;
 }
 
 button:disabled,

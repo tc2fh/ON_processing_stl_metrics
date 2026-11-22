@@ -59,6 +59,15 @@ DEFAULT_STATE: dict[str, Any] = {
         "error": "",
         "converged": True,
         "summary": "spacing_50_band_150_capillary.npz\nconverged after 13 iterations\n...",
+        "spacing": 50.0,
+        "band": 150.0,
+        "capillaries": True,
+        "devices": ["gpu", "cpu"],
+        "device": "gpu",
+        "can_run": True,
+        "running": False,
+        "saved": False,
+        "note": "",
     },
 }
 
@@ -68,8 +77,12 @@ VERSION = 0
 LOADS: list[dict[str, Any]] = []
 FLOW_RUNS: list[dict[str, Any]] = []
 FLOW_CANCELS: list[dict[str, Any]] = []
+OXYGEN_OPTIONS: list[dict[str, Any]] = []
+OXYGEN_RUNS: list[dict[str, Any]] = []
+OXYGEN_CANCELS: list[dict[str, Any]] = []
 LOAD_ERROR: str | None = None
 FLOW_ERROR: str | None = None
+OXYGEN_RUN_ERROR: str | None = None
 
 
 def flow_state(**changes: Any) -> dict[str, Any]:
@@ -106,7 +119,7 @@ def reset_state() -> None:
     Returns:
         None
     """
-    global VERSION, LOAD_ERROR, FLOW_ERROR
+    global VERSION, LOAD_ERROR, FLOW_ERROR, OXYGEN_RUN_ERROR
     with COND:
         STATE.clear()
         STATE.update(copy.deepcopy(DEFAULT_STATE))
@@ -114,8 +127,12 @@ def reset_state() -> None:
         LOADS.clear()
         FLOW_RUNS.clear()
         FLOW_CANCELS.clear()
+        OXYGEN_OPTIONS.clear()
+        OXYGEN_RUNS.clear()
+        OXYGEN_CANCELS.clear()
         LOAD_ERROR = None
         FLOW_ERROR = None
+        OXYGEN_RUN_ERROR = None
         COND.notify_all()
 
 
@@ -161,6 +178,20 @@ def set_flow_error(message: str | None) -> None:
     global FLOW_ERROR
     with COND:
         FLOW_ERROR = message
+
+
+def set_oxygen_run_error(message: str | None) -> None:
+    """Set the error the whole-tree oxygen run endpoint returns, or None for success.
+
+    Args:
+        message: Error text for a 400 response, or None for success.
+
+    Returns:
+        None
+    """
+    global OXYGEN_RUN_ERROR
+    with COND:
+        OXYGEN_RUN_ERROR = message
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -290,6 +321,18 @@ class StubHandler(BaseHTTPRequestHandler):
             with COND:
                 LOADS.append(payload)
                 error = LOAD_ERROR
+        elif path == f"{PREFIX}/api/oxygen/options":
+            with COND:
+                OXYGEN_OPTIONS.append(payload)
+            error = None
+        elif path == f"{PREFIX}/api/oxygen/run":
+            with COND:
+                OXYGEN_RUNS.append(payload)
+                error = OXYGEN_RUN_ERROR
+        elif path == f"{PREFIX}/api/oxygen/cancel":
+            with COND:
+                OXYGEN_CANCELS.append(payload)
+            error = None
         elif path == f"{PREFIX}/api/flow/run":
             with COND:
                 FLOW_RUNS.append(payload)
@@ -621,21 +664,166 @@ def test_refused_flow_run(page: Page) -> None:
     assert status.evaluate("element => getComputedStyle(element).color") == "rgb(231, 76, 60)"
 
 
+def test_oxygen_run_controls_post_options(page: Page) -> None:
+    """The run controls take state values and post the options once per edit."""
+    spacing = page.locator("#oxygen-spacing")
+    band = page.locator("#oxygen-band")
+    capillaries = page.locator("#oxygen-capillaries")
+    device = page.locator("#oxygen-device")
+
+    expect(spacing).to_have_value("50")
+    expect(band).to_have_value("150")
+    expect(capillaries).to_be_checked()
+    expect(device.locator("option")).to_have_count(2)
+    assert device.input_value() == "gpu"
+
+    with page.expect_response(lambda response: response.url.endswith("/api/oxygen/options")) as response:
+        spacing.fill("")
+        spacing.press_sequentially("75", delay=50)
+    assert response.value.ok
+    page.wait_for_timeout(600)
+    assert len(OXYGEN_OPTIONS) == 1
+    assert OXYGEN_OPTIONS[-1] == {"spacing": 75.0, "band": 150.0, "capillaries": True, "device": "gpu"}
+
+    with page.expect_response(lambda response: response.url.endswith("/api/oxygen/options")) as response:
+        spacing.press("Tab")
+    assert response.value.ok
+    assert OXYGEN_OPTIONS[-1] == {"spacing": 75.0, "band": 150.0, "capillaries": True, "device": "gpu"}
+
+    with page.expect_response(lambda response: response.url.endswith("/api/oxygen/options")) as response:
+        capillaries.uncheck()
+    assert response.value.ok
+    assert OXYGEN_OPTIONS[-1] == {"spacing": 75.0, "band": 150.0, "capillaries": False, "device": "gpu"}
+
+    with page.expect_response(lambda response: response.url.endswith("/api/oxygen/options")) as response:
+        device.select_option("cpu")
+    assert response.value.ok
+    assert OXYGEN_OPTIONS[-1] == {"spacing": 75.0, "band": 150.0, "capillaries": False, "device": "cpu"}
+
+
+def test_oxygen_saved_run_and_recompute(page: Page) -> None:
+    """The run button follows saved, with Recompute beside it, and both post recompute."""
+    run = page.locator("#oxygen-run")
+    recompute = page.locator("#oxygen-recompute")
+    expect(run).to_have_text("Run whole tree")
+    expect(recompute).to_be_hidden()
+
+    set_and_wait(page, "Saved result", oxygen=oxygen_state(saved=True))
+    expect(run).to_have_text("Show saved result")
+    expect(recompute).to_be_visible()
+    expect(recompute).to_have_text("Recompute")
+
+    with page.expect_response(lambda response: response.url.endswith("/api/oxygen/run")) as response:
+        run.click()
+    assert response.value.ok
+    assert OXYGEN_RUNS[-1] == {
+        "spacing": 50.0,
+        "band": 150.0,
+        "capillaries": True,
+        "device": "gpu",
+        "recompute": False,
+    }
+
+    with page.expect_response(lambda response: response.url.endswith("/api/oxygen/run")) as response:
+        recompute.click()
+    assert response.value.ok
+    assert OXYGEN_RUNS[-1]["recompute"] is True
+    assert OXYGEN_RUNS[-1]["spacing"] == 50.0
+
+
+def test_oxygen_running_cancels_and_locks(page: Page) -> None:
+    """Running turns Run into Cancel, hides Recompute and disables the option and Load controls."""
+    set_and_wait(page, "Running tree", oxygen=oxygen_state(running=True, saved=True, status="Running solver..."))
+    run = page.locator("#oxygen-run")
+    expect(run).to_have_text("Cancel")
+    expect(run).to_be_enabled()
+    expect(page.locator("#oxygen-recompute")).to_be_hidden()
+    for selector in (
+        "#oxygen-spacing",
+        "#oxygen-band",
+        "#oxygen-capillaries",
+        "#oxygen-device",
+        "#oxygen-result",
+        "#oxygen-load",
+    ):
+        expect(page.locator(selector)).to_be_disabled()
+
+    with page.expect_response(lambda response: response.url.endswith("/api/oxygen/cancel")) as response:
+        run.click()
+    assert response.value.ok
+    assert OXYGEN_CANCELS[-1] == {}
+
+
+def test_oxygen_cannot_run_shows_note(page: Page) -> None:
+    """can_run false disables the run controls and shows the note in secondary text."""
+    note = page.locator("#oxygen-note")
+    expect(note).to_be_hidden()
+
+    set_and_wait(
+        page,
+        "Cannot run",
+        oxygen=oxygen_state(can_run=False, saved=True, note="Run the blood flow first.\nThen run the whole tree."),
+    )
+    expect(note).to_be_visible()
+    assert note.inner_text() == "Run the blood flow first.\nThen run the whole tree."
+    assert note.evaluate("element => getComputedStyle(element).color") == "rgb(154, 154, 154)"
+    assert note.evaluate("element => getComputedStyle(element).whiteSpace") == "pre-wrap"
+    expect(page.locator("#oxygen-run")).to_be_disabled()
+    expect(page.locator("#oxygen-recompute")).to_be_disabled()
+
+
+def test_refused_oxygen_run(page: Page) -> None:
+    """A refused whole-tree run shows its error in red in the oxygen status line."""
+    status = page.locator("#oxygen-status")
+    expect(status).to_be_hidden()
+
+    set_oxygen_run_error("The flow of the tree is missing")
+    with page.expect_response(lambda response: response.url.endswith("/api/oxygen/run")) as response:
+        page.click("#oxygen-run")
+    assert response.value.status == 400
+    expect(status).to_be_visible()
+    expect(status).to_have_text("The flow of the tree is missing")
+    assert status.evaluate("element => getComputedStyle(element).color") == "rgb(231, 76, 60)"
+
+
 def test_screenshot(page: Page) -> None:
-    """Save a screenshot of both sections with colour bars and long summaries for review."""
+    """Save a screenshot of both sections with colour bars, the run controls and a two-line note."""
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    oxygen_summary = "\n".join(f"iteration {index}: residual {index * 0.001:.3f}" for index in range(1, 16))
+    oxygen_summary = "\n".join(f"iteration {index}: residual {index * 0.001:.3f}" for index in range(1, 5))
+    note = (
+        "The run uses the folder's own RheolParams.dat\n"
+        "Saved result: spacing_50_band_150_capillary.npz"
+    )
     set_state(
         title="NetFlow viewer",
         flow=flow_state(
-            summary="7785 / 7785 segments flowing\nconverged after 12 iterations",
-            details="segment 12\nnodes 3 -> 4, diameter 12.00 um",
+            summary="7785 / 7785 flowing, converged in 12 iterations",
+            details="segment 12, diameter 12.00 um",
         ),
-        oxygen=oxygen_state(summary=oxygen_summary),
+        oxygen=oxygen_state(summary=oxygen_summary, saved=True, note=note),
     )
     expect(page.locator("#flow")).to_be_visible()
     expect(page.locator("#oxygen")).to_be_visible()
     expect(page.locator("#flow-summary")).to_contain_text("7785")
     expect(page.locator("#flow-details")).to_contain_text("segment 12")
-    expect(page.locator("#oxygen-summary")).to_contain_text("iteration 15")
+    expect(page.locator("#oxygen-summary")).to_contain_text("iteration 4")
+    expect(page.locator("#oxygen-run")).to_have_text("Show saved result")
+    expect(page.locator("#oxygen-recompute")).to_be_visible()
+    expect(page.locator("#oxygen-note")).to_have_text(note)
+
+    panel = page.locator("#panel").bounding_box()
+    run = page.locator("#oxygen-run").bounding_box()
+    recompute = page.locator("#oxygen-recompute").bounding_box()
+    note_box = page.locator("#oxygen-note").bounding_box()
+    assert panel is not None and run is not None and recompute is not None and note_box is not None
+    assert abs(run["y"] - recompute["y"]) <= 1
+    assert abs(run["width"] - recompute["width"]) <= 1
+    assert run["x"] + run["width"] <= recompute["x"]
+    assert recompute["x"] + recompute["width"] <= panel["x"] + panel["width"]
+    assert note_box["x"] >= panel["x"] and note_box["x"] + note_box["width"] <= panel["x"] + panel["width"]
+    assert note_box["y"] + note_box["height"] <= panel["y"] + panel["height"]
+    assert run["y"] + run["height"] <= panel["y"] + panel["height"]
+    assert page.locator("#oxygen-note").inner_text().count("\n") == 1
+
     page.screenshot(path=str(ARTIFACTS / "web_panel.png"))
+

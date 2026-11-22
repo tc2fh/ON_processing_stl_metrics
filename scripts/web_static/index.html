@@ -50,6 +50,29 @@
           <button id="oxygen-load" type="button">Load</button>
         </div>
       </div>
+      <h3 class="sub-heading">Run on the whole tree</h3>
+      <div class="controls">
+        <div class="field">
+          <label for="oxygen-spacing">Grid spacing [um]</label>
+          <input type="number" id="oxygen-spacing" min="1" max="1000" step="5">
+        </div>
+        <div class="field">
+          <label for="oxygen-band">Band distance from the vessel walls [um]</label>
+          <input type="number" id="oxygen-band" min="0" max="10000" step="10">
+        </div>
+        <label class="check">
+          <input type="checkbox" id="oxygen-capillaries">Capillaries
+        </label>
+        <div class="field">
+          <label for="oxygen-device">Device of the grid solver</label>
+          <select id="oxygen-device"></select>
+        </div>
+        <div class="run-row">
+          <button id="oxygen-run" type="button">Run whole tree</button>
+          <button id="oxygen-recompute" type="button" hidden>Recompute</button>
+        </div>
+        <div id="oxygen-note" class="summary hint" hidden></div>
+      </div>
       <div id="oxygen-status" class="status" hidden></div>
       <div id="oxygen-convergence" class="convergence" hidden></div>
       <div id="oxygen-summary" class="summary" hidden></div>
