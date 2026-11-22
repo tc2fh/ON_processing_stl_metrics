@@ -483,6 +483,12 @@ def test_a_viewer_of_imaris_files_alone_shows_their_layers_and_cache(tmp_path: P
         level = app.files[0].level(0, 0)
         assert np.allclose(translation * level.scale, app.files[0].extent_min)
         assert request(url)[0] == 200
+        assert not state.layers["channel 0: image"].volume_rendering_mode  # slices in 3D by default
+        assert post(url, "imaging/volume", {"on": True}) == (200, {"ok": True}) and app.panel["imaging"]["volume"]
+        assert app.viewer.state.layers["channel 0: image"].volume_rendering_mode == "max"
+        assert post(url, "imaging/volume", {"on": "yes"})[0] == 400
+        assert post(url, "imaging/volume", {"on": False}) == (200, {"ok": True})
+        assert not app.viewer.state.layers["channel 0: image"].volume_rendering_mode
     finally:
         for ims in app.files:
             ims.close()
