@@ -1,6 +1,6 @@
 """Pieces shared by the dock panels of the napari viewer: colorbars, tube geometry and the killable solver process.
 
-colorbar_of finds the colorbar overlay of a layer. tube_mesh builds the tube surfaces of vessels. SolverRun runs one
+colorbar_of finds the colorbar overlay of a layer (tube geometry lives in scripts.viewer_core). SolverRun runs one
 job of scripts.solver_worker in a separate process (never a thread: a solver may never finish and a crash must not
 take the viewer down), polls it from a Qt timer and cleans up after it; spawn and terminate tie that process (and what
 it starts) to the viewer process. Both panels that solve (blood flow and oxygen) use it.
@@ -23,14 +23,11 @@ from ctypes import wintypes
 from pathlib import Path
 
 import napari
-import numpy as np
 from napari.components.overlays import ColorBarOverlay
 from qtpy.QtCore import QTimer
 from qtpy.QtWidgets import QWidget
 
 WORKSPACE = Path(__file__).resolve().parents[1]
-SIDES = 8
-VERTICES_PER_TUBE = 2 * SIDES
 
 
 def colorbar_of(layer: napari.layers.Layer) -> ColorBarOverlay:
@@ -43,51 +40,6 @@ def colorbar_of(layer: napari.layers.Layer) -> ColorBarOverlay:
         Its colorbar overlay.
     """
     return layer.face_colorbar if hasattr(layer, "face_colorbar") else layer.colorbar
-
-
-def tube_mesh(
-    start: np.ndarray, end: np.ndarray, start_radius: np.ndarray, end_radius: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build one open tube (a prism or cone frustum with SIDES sides) per segment.
-
-    Tube i owns vertices [i * VERTICES_PER_TUBE, (i + 1) * VERTICES_PER_TUBE) (the ring around its
-    start, then the ring around its end) and triangles [2 * SIDES * i, 2 * SIDES * (i + 1)).
-
-    Args:
-        start: (N, 3) segment start points.
-        end: (N, 3) segment end points.
-        start_radius: (N,) tube radius around the start point.
-        end_radius: (N,) tube radius around the end point.
-
-    Returns:
-        (N * VERTICES_PER_TUBE, 3) vertices and (2 * SIDES * N, 3) triangle vertex indices.
-    """
-    axis = end - start
-    length = np.linalg.norm(axis, axis=1, keepdims=True)
-    axis = np.where(length > 0, axis / np.where(length > 0, length, 1.0), [1.0, 0.0, 0.0])
-    helper = np.where(np.abs(axis[:, :1]) > 0.9, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0])
-    u = np.cross(axis, helper)
-    u /= np.linalg.norm(u, axis=1, keepdims=True)
-    v = np.cross(axis, u)
-    angle = np.linspace(0.0, 2.0 * np.pi, SIDES, endpoint=False)[None, :, None]
-    ring = np.cos(angle) * u[:, None, :] + np.sin(angle) * v[:, None, :]
-    vertices = np.concatenate(
-        [
-            start[:, None, :] + start_radius[:, None, None] * ring,
-            end[:, None, :] + end_radius[:, None, None] * ring,
-        ],
-        axis=1,
-    ).reshape(-1, 3)
-    side = np.arange(SIDES)
-    following = (side + 1) % SIDES
-    local = np.concatenate(
-        [
-            np.stack([side, following, SIDES + side], axis=1),
-            np.stack([following, SIDES + following, SIDES + side], axis=1),
-        ]
-    )
-    offsets = VERTICES_PER_TUBE * np.arange(len(start))
-    return vertices, (local[None] + offsets[:, None, None]).reshape(-1, 3)
 
 
 if sys.platform == "win32":

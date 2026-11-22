@@ -34,6 +34,11 @@ viewer = [
     "h5py>=3.12.0",
     "napari[pyqt6]>=0.10.0",
 ]
+web = [
+    "h5py>=3.12.0",
+    "neuroglancer>=2.40",
+    "playwright>=1.50",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

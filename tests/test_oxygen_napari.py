@@ -40,7 +40,7 @@ from scripts.oxygen_napari import (
 )
 from scripts.solver_worker import lumen_mask
 from scripts.view_netflow_napari import NetFlowPanel, build_viewer, colorbar_of
-from scripts.viewer_common import SIDES, VERTICES_PER_TUBE
+from scripts.viewer_core import SIDES, VERTICES_PER_TUBE
 from tests.test_view_netflow_napari import hand_network, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]

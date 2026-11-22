@@ -82,7 +82,8 @@ from scripts.ims_napari import view_box
 from scripts.netflow_to_greens import MAX_GRID_POINTS
 from scripts.oxygen_defaults import CAPILLARY_PARAMS, INLET_PO2, NERVE_PARAMS
 from scripts.solver_worker import MAX_LENGTH
-from scripts.viewer_common import SIDES, SolverRun, colorbar_of, tube_mesh
+from scripts.viewer_common import SolverRun, colorbar_of
+from scripts.viewer_core import check_tree, tree_summary, tube_mesh, vessel_tubes
 
 TISSUE, VESSEL, BOX = "tissue PO2 [mmHg]", "vessel PO2 [mmHg]", "oxygen box"
 WARN_SECONDS = 120.0  # an estimate above this is shown in orange; the solve may still be started and cancelled
@@ -116,17 +117,9 @@ SOURCE_BAR = "capillary source [cm3 O2/s per cell]"
 TREE_MARGIN = 100.0  # um of tissue around the vessels in a whole-tree run (the runner's default, passed explicitly)
 # Options of a whole-tree run that the panel never sets: the runner's value when absent (None, or False for a switch).
 TREE_UNSET = ("m0", "km", "box_like", "perfusion", "length_density", "shape", "sizing")
-# Arrays a whole-tree file must hold, and the ones a file with capillary territories holds besides.
-TREE_ARRAYS = ("po2", "origin", "spacing", "tissue", "lumen", "piece_segment", "piece_position", "piece_po2",
-               "segment_diameter", "summary")  # fmt: skip
-TIP_ARRAYS = ("capillary_source", "tip_node", "tip_flow", "tip_po2_in", "tip_po2_venous", "tip_uptake", "tip_volume",
-              "tip_cells")  # fmt: skip
 # Whole tree at 50 um on the CPU, measured once (capillaries, band 150 um, 4 threads on a shared 32-core machine):
 # 1055 s, 13 iterations, of which 1016 s in the tissue solves. The same run on the RTX 5090 takes about 51 s.
 CPU_TIME = "about 18 minutes at 50 um (the GPU needs about a minute)"
-MODEL_LIMIT = (
-    "Territory values are fed by fresh tip blood in every cell: hypoxia inside a territory cannot appear in this model."
-)
 
 
 class TextLabel(QLabel):
@@ -194,59 +187,6 @@ def estimate_seconds(start: np.ndarray, end: np.ndarray, grid_points: int, devic
     base, per_vessel, per_pair, per_tissue2 = COEFFICIENTS[device]
     tissue = TISSUE_FRACTION * grid_points
     return base + per_vessel * vessels + per_pair * vessels * tissue + per_tissue2 * tissue**2
-
-
-def segment_ends(network: netflow.Network) -> tuple[np.ndarray, np.ndarray]:
-    """Find the start and end point of every segment.
-
-    Args:
-        network: Any network (xyz um).
-
-    Returns:
-        (N, 3) start points and (N, 3) end points, one row per segment.
-    """
-    index = {int(name): i for i, name in enumerate(network.nodname)}
-    start = network.cnode[[index[int(n)] for n in network.segnodname[:, 0]]]
-    end = network.cnode[[index[int(n)] for n in network.segnodname[:, 1]]]
-    return start, end
-
-
-def vessel_tubes(
-    cut: netflow.Network, result: greens.OxygenResult, low: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build the tube mesh of the cut network colored by blood PO2 along each vessel.
-
-    The solver cuts a segment into n equal pieces and reports one point (the piece center) per piece, so each
-    piece becomes one tube whose end values are the means of neighboring points (the segment's end values at
-    the segment ends). Points are ordered along their segment from its start node by their position.
-
-    Args:
-        cut: Cut network (xyz um, origin at the box minimum).
-        result: Solver result for it (vessel point positions ax, segments mainseg, blood PO2 pv).
-        low: Box minimum in the viewer's (z, y, x) um.
-
-    Returns:
-        Vertices (z, y, x um), triangle indices and one PO2 per vertex.
-    """
-    start, end = segment_ends(cut)
-    axis = (end - start)[result.mainseg]
-    along = np.einsum("ij,ij->i", result.ax - start[result.mainseg], axis) / np.einsum("ij,ij->i", axis, axis)
-    order = np.lexsort((along, result.mainseg))
-    segment, pv = result.mainseg[order], result.pv[order]
-    count = np.bincount(segment, minlength=len(cut.segname))
-    piece = np.arange(len(pv)) - (np.cumsum(count) - count)[segment]
-    n = count[segment]
-    a, b = start[segment], end[segment]
-    vertices, faces = tube_mesh(
-        (a + (b - a) * (piece / n)[:, None])[:, ::-1] + low,
-        (a + (b - a) * ((piece + 1) / n)[:, None])[:, ::-1] + low,
-        cut.diam[segment] / 2,
-        cut.diam[segment] / 2,
-    )
-    first = np.where(piece > 0, (pv + np.roll(pv, 1)) / 2, pv)
-    last = np.where(piece < n - 1, (pv + np.roll(pv, -1)) / 2, pv)
-    values = np.concatenate([np.repeat(first[:, None], SIDES, axis=1), np.repeat(last[:, None], SIDES, axis=1)], axis=1)
-    return vertices, faces, values.ravel()
 
 
 def swap_layers(
@@ -334,56 +274,6 @@ def empty_layer(layer: napari.layers.Layer) -> None:
         layer.data = np.zeros((1, 1, 1), dtype=layer.data.dtype)
 
 
-def number(value: float | None, spec: str = ".3g") -> str:
-    """Format a number of a result summary, which holds null where a run diverged.
-
-    Args:
-        value: The number, or None.
-        spec: Format specification.
-
-    Returns:
-        The formatted number, or "n/a" for None.
-    """
-    return "n/a" if value is None else format(value, spec)
-
-
-def check_tree(data: dict, network: netflow.Network) -> None:
-    """Refuse a whole-tree result that is incomplete or does not belong to the network.
-
-    The file must hold the arrays of TREE_ARRAYS (and TIP_ARRAYS with territories), the segment count and diameters
-    must equal the network's, and every blood piece must lie on its segment within a quarter of the cell size (a
-    shifted or moved copy of the tree is refused).
-
-    Args:
-        data: Result of scripts.oxygen_whole_tree.load.
-        network: The network of the viewer.
-
-    Returns:
-        None.
-
-    Raises:
-        ValueError: With a one-line reason.
-    """
-    needed = TREE_ARRAYS + (TIP_ARRAYS if "territory" in data else ())
-    if missing := [name for name in needed if name not in data]:
-        raise ValueError(f"the file lacks {', '.join(missing)} (written by another version of the runner?)")
-    saved, diameters = data["segment_diameter"], network.diam
-    if saved.shape != diameters.shape:
-        raise ValueError(
-            f"it belongs to another tree: {len(saved)} segments in the file, {len(diameters)} in this viewer's network"
-        )
-    if not np.array_equal(saved, diameters):
-        raise ValueError("it belongs to another tree: its segment diameters differ from this viewer's network")
-    start, end = segment_ends(network)
-    segment, position = data["piece_segment"], data["piece_position"]
-    axis = (end - start)[segment]
-    length2 = np.maximum(np.einsum("ij,ij->i", axis, axis), 1e-12)
-    along = np.einsum("ij,ij->i", position - start[segment], axis) / length2
-    nearest = start[segment] + np.clip(along, 0.0, 1.0)[:, None] * axis
-    if (np.linalg.norm(position - nearest, axis=1) > 0.25 * data["spacing"]).any():
-        raise ValueError("it belongs to another tree: its vessels do not lie where this viewer's segments are")
-
-
 def whole_tree_layers(data: dict, network: netflow.Network) -> tuple[list[napari.layers.Layer], list[str]]:
     """Build the layers of a whole-tree result, one per entry of TREE_LAYERS (the last three only for a run with
     capillaries, the tips only if some tip carries flow). The tissue and vessel layers are visible, the others hidden.
@@ -465,70 +355,6 @@ def whole_tree_layers(data: dict, network: netflow.Network) -> tuple[list[napari
         if "colorbar" in layer.metadata:  # Labels have none
             colorbar_of(layer).visible = True
     return layers, names[: len(layers)]
-
-
-def tree_summary(data: dict) -> str:
-    """Describe a whole-tree result in a few lines, from its JSON summary and its tip arrays; numbers that a diverged
-    run left null read n/a.
-
-    Args:
-        data: Result of scripts.oxygen_whole_tree.load.
-
-    Returns:
-        The text: convergence, spacing, band, the parameters used (inlet PO2, maximum consumption, Michaelis constant,
-        and with capillaries perfusion, length density, shape and sizing), consuming volume, extraction, oxygen
-        uptake of the vessels and of the capillaries, tension statistics of the consuming cells (all, territory
-        cells, band cells outside territories), venous tension of the tips (5th percentile, median, 95th), the
-        solver's warnings and the fixed model limit.
-    """
-    summary, stats = data["summary"], data["summary"]["tissue"]
-    options, solute, capillary = summary["options"], summary["solute_params"], summary["capillary_params"]
-    if summary["converged"]:
-        lines = [f"converged after {summary['iterations']} iterations"]
-    else:
-        lines = [f"NOT CONVERGED after {summary['iterations']} iterations: do not interpret these values"]
-    consuming = "every cell outside vessels consumes"
-    if options["tissue_distance"] is not None:
-        consuming = f"cells within {options['tissue_distance']:g} um of a vessel consume"
-    lines.append(f"grid spacing {data['spacing']:g} um; {consuming}")
-    lines.append(
-        f"inlet PO2 {options['inlet_po2']:g} mmHg, maximum consumption {number(solute['tissparam'][0])} cm3 O2/cm3/s, "
-        f"Michaelis constant {number(solute['tissparam'][1])} mmHg"
-    )
-    if capillary is not None:
-        lines.append(
-            f"capillaries: perfusion {capillary['perfusion']:g} ml/100 ml/min, length density "
-            f"{capillary['length_density']:g} mm/mm3, shape {capillary['shape']}, sizing {capillary['sizing']}"
-        )
-    lines.append(f"consuming volume {number(stats['all']['volume_mm3'], '.1f')} mm3 ({stats['all']['count']:,} cells)")
-    extraction = None if summary["extraction"] is None else 100 * summary["extraction"]
-    lines.append(f"extraction {number(extraction, '.1f')} % of the inflowing oxygen")
-    lines.append(
-        f"oxygen uptake by the vessels {number(summary['uptake'])} cm3 O2/s, by the capillaries "
-        f"{number(summary['capillary_uptake'])} cm3 O2/s"
-    )
-    labels = {"all": "tissue", "territory": "territory cells", "band": "band cells outside territories"}
-    for group, values in stats.items():
-        below = None if values["fraction_below_10"] is None else 100 * values["fraction_below_10"]
-        lines.append(
-            f"{labels[group]}: no cell"
-            if values["count"] == 0
-            else f"{labels[group]}: mean {number(values['mean'], '.1f')}, median {number(values['median'], '.1f')} "
-            f"mmHg, {number(below, '.1f')} % below 10 mmHg"
-        )
-    if "tip_po2_venous" in data:
-        venous = data["tip_po2_venous"][np.isfinite(data["tip_po2_venous"])]
-        if venous.size:
-            p5, median, p95 = np.percentile(venous, [5, 50, 95])
-            lines.append(
-                f"venous PO2 of {venous.size} tips: 5th percentile {p5:.1f}, median {median:.1f}, 95th {p95:.1f} mmHg"
-            )
-        if not data["tip_flow"].size or not data["tip_flow"].max() > 0:
-            lines.append("no tip carries flow: there is no tips layer")
-    if summary["warnings"]:
-        lines.append(f"{len(summary['warnings'])} solver warning(s):")
-        lines += [f"- {warning}" for warning in summary["warnings"]]
-    return "\n".join([*lines, MODEL_LIMIT])
 
 
 class OxygenPanel(QScrollArea):

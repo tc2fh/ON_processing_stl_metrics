@@ -47,13 +47,8 @@ from scripts.ims_io import ImsFile
 from scripts.ims_napari import ImagingPanel, add_ims_labels, enable_async_slicing
 from scripts.oxygen_napari import OxygenPanel
 from scripts.swc_to_netflow import read_swc
-from scripts.viewer_common import (
-    SIDES,
-    VERTICES_PER_TUBE,
-    SolverRun,
-    colorbar_of,
-    tube_mesh,
-)
+from scripts.viewer_common import SolverRun, colorbar_of
+from scripts.viewer_core import SIDES, VERTICES_PER_TUBE, tube_mesh
 
 CLICK_TOLERANCE_PIXELS = 3
 

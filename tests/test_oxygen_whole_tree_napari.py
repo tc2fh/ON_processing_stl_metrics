@@ -26,7 +26,6 @@ import pytest
 from scripts import oxygen_napari, oxygen_whole_tree
 from scripts.oxygen_defaults import CAPILLARY_PARAMS, NERVE_PARAMS
 from scripts.oxygen_napari import (
-    MODEL_LIMIT,
     NOT_CONVERGED,
     PO2_BAR,
     SOURCE_BAR,
@@ -34,6 +33,7 @@ from scripts.oxygen_napari import (
     OxygenPanel,
 )
 from scripts.view_netflow_napari import build_viewer
+from scripts.viewer_core import MODEL_LIMIT
 from tests.test_oxygen_napari import (
     LOW_CONSUMPTION,
     ROOT,
