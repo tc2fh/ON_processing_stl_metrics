@@ -173,11 +173,11 @@ def test_flow_layers() -> None:
 
 
 def test_surface_and_skeleton_layers() -> None:
-    """The surface is one translucent object; the skeleton of a 4-point SWC has three tubes and a radius bar."""
+    """The surface is one see-through object; the skeleton of a 4-point SWC has three tubes and a radius bar."""
     surface = w.surface_layer(np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]), np.array([[0, 1, 2]]))
     state = surface.to_json()
     assert state["segments"] == ["1"]
-    assert state["objectAlpha"] == 0.3
+    assert state["meshSilhouetteRendering"] == w.SILHOUETTE and "objectAlpha" not in state
     coordinates = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
     skeleton, bar = w.skeleton_layer(coordinates, np.array([1.0, np.nan, 2.0, 3.0]), np.array([-1, 0, 1, 1]))
     source = skeleton.source[0].url

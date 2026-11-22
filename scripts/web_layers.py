@@ -49,6 +49,7 @@ PO2_BAR = "PO2 [mmHg]"
 SOURCE_BAR = "capillary source [cm3 O2/s per cell]"
 TREE_LAYERS = ("tissue PO2 [mmHg]", "vessel PO2 [mmHg]", "territories", "capillary source", "tips")
 NODE_BAR = "node pressure [mmHg]"
+SILHOUETTE = 3.0  # exponent of the see-through surfaces' silhouette rendering
 UM = neuroglancer.CoordinateSpace(names=["x", "y", "z"], units="um", scales=[1.0, 1.0, 1.0])
 NAN_TEST = "(floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u"  # isnan() is optimised away by some GLSL compilers
 
@@ -460,7 +461,9 @@ def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
 
 
 def surface_layer(vertices: np.ndarray, faces: np.ndarray) -> neuroglancer.SegmentationLayer:
-    """Show a surface mesh in translucent grey, as the napari viewer does.
+    """Show a surface mesh in see-through grey, like the napari viewer's translucent surface: silhouette rendering
+    (faces turned to the viewer fade, outlines stay), not a mesh alpha below 1, which lost the WebGL context in Chrome's
+    default ANGLE Direct3D 11 backend (RTX 5090, 2026-11-22).
 
     Args:
         vertices: (N, 3) vertices, um, x y z.
@@ -471,7 +474,7 @@ def surface_layer(vertices: np.ndarray, faces: np.ndarray) -> neuroglancer.Segme
     """
     return neuroglancer.SegmentationLayer(
         source=served(MeshSource({1: (vertices, faces)})), segments=[1], segment_colors={1: "#b4b4b4"},
-        object_alpha=0.3,
+        mesh_silhouette_rendering=SILHOUETTE,
     )
 
 
