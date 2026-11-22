@@ -1,0 +1,199 @@
+/* Dark control panel layout matching neuroglancer, with a scrollable side panel. */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  display: flex;
+  background: #141414;
+  color: #e6e6e6;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+#viewer {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: #000;
+  display: block;
+}
+
+#panel {
+  flex: 0 0 360px;
+  width: 360px;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+  background: #141414;
+  border-left: 1px solid #333;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: #e6e6e6;
+}
+
+#show {
+  flex: 0 0 28px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid #333;
+  border-radius: 0;
+  background: #222;
+  color: #e6e6e6;
+  font: inherit;
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  cursor: pointer;
+}
+
+.header {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+#title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+label {
+  display: block;
+  color: #9a9a9a;
+}
+
+.result-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#result {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 6px;
+  border: 1px solid #333;
+  border-radius: 3px;
+  background: #222;
+  color: #e6e6e6;
+  font: inherit;
+}
+
+#load,
+#toggle {
+  padding: 4px 10px;
+  border: 1px solid #444;
+  border-radius: 3px;
+  background: #222;
+  color: #e6e6e6;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+#load:disabled,
+#result:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+button:hover:not(:disabled) {
+  background: #2c2c2c;
+}
+
+:focus-visible {
+  outline: 2px solid #6aa9ff;
+  outline-offset: 1px;
+}
+
+.status {
+  color: #9a9a9a;
+  overflow-wrap: anywhere;
+}
+
+.status.error {
+  color: #e74c3c;
+}
+
+.convergence {
+  color: #e67e22;
+  font-weight: 700;
+}
+
+.colorbar {
+  margin-bottom: 10px;
+}
+
+.colorbar:last-child {
+  margin-bottom: 0;
+}
+
+.cb-label {
+  margin-bottom: 3px;
+  color: #9a9a9a;
+  overflow-wrap: anywhere;
+}
+
+.cb-bar {
+  height: 14px;
+  border: 1px solid #333;
+  border-radius: 2px;
+}
+
+.cb-ticks {
+  position: relative;
+  height: 17px;
+  margin-top: 2px;
+}
+
+.cb-tick {
+  position: absolute;
+  top: 0;
+  color: #9a9a9a;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.cb-tick-first {
+  left: 0;
+}
+
+.cb-tick-mid {
+  transform: translateX(-50%);
+}
+
+.cb-tick-last {
+  right: 0;
+}
+
+.summary {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

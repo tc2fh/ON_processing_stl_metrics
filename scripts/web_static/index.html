@@ -1,0 +1,30 @@
+<!doctype html>
+<!-- Control panel page: a neuroglancer viewer iframe beside a live state panel. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Oxygen viewer</title>
+  <link rel="stylesheet" href="static/panel.css">
+</head>
+<body>
+  <iframe id="viewer" title="Neuroglancer viewer" src="about:blank"></iframe>
+  <aside id="panel">
+    <div class="header">
+      <h1 id="title"></h1>
+      <button id="toggle" type="button" title="Hide the control panel">Hide panel</button>
+    </div>
+    <label for="result">Result</label>
+    <div class="result-row">
+      <select id="result"></select>
+      <button id="load" type="button">Load</button>
+    </div>
+    <div id="status" class="status" hidden></div>
+    <div id="convergence" class="convergence" hidden></div>
+    <div id="colorbars" class="colorbars" hidden></div>
+    <div id="summary" class="summary" hidden></div>
+  </aside>
+  <button id="show" type="button" title="Show the control panel" hidden>Show panel</button>
+  <script src="static/panel.js"></script>
+</body>
+</html>

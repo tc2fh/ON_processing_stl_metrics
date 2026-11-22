@@ -15,3 +15,6 @@ __pycache__/
 /Harvard_Manual_Optic_full_33mfaces/
 /cluster_results/
 /p.out
+
+# Screenshots written by the web viewer tests for human review
+/tests/artifacts/
