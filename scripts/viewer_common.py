@@ -1,9 +1,9 @@
-"""Pieces shared by the dock panels of the napari viewer: colorbars and the killable solver process.
+"""Pieces shared by the dock panels of the napari viewer: colorbars, tube geometry and the killable solver process.
 
-colorbar_of finds the colorbar overlay of a layer. SolverRun runs one job of scripts.solver_worker in a separate
-process (never a thread: a solver may never finish and a crash must not take the viewer down), polls it from a Qt timer
-and cleans up after it; scripts.viewer_core.spawn and terminate tie that process (and what it starts) to the viewer
-process. Both panels that solve (blood flow and oxygen) use it. Tube geometry lives in scripts.viewer_core too.
+colorbar_of finds the colorbar overlay of a layer. tube_mesh builds the tube surfaces of vessels. SolverRun runs one
+job of scripts.solver_worker in a separate process (never a thread: a solver may never finish and a crash must not
+take the viewer down), polls it from a Qt timer and cleans up after it; spawn and terminate tie that process (and what
+it starts) to the viewer process. Both panels that solve (blood flow and oxygen) use it.
 """
 
 from __future__ import annotations

@@ -56,8 +56,6 @@ from scripts.viewer_core import (
     SIDES,
     VERTICES_PER_TUBE,
     contrast_limits,
-    describe_segment,
-    quantity_values,
     tube_mesh,
 )
 
@@ -227,7 +225,15 @@ class NetFlowPanel(QWidget):
         coordinates = net.cnode[:, ::-1]
         start, end, radius = coordinates[result.ista[flowing]], coordinates[result.iend[flowing]], net.diam[flowing] / 2
         vertices, faces = tube_mesh(start, end, radius, radius)
-        values = quantity_values(result)
+        values = {
+            "flow": np.abs(net.q[flowing]),
+            "pressure": result.segpress[flowing],
+            "hematocrit": net.hd[flowing],
+            "shear": np.abs(result.tau[flowing]),
+            "velocity": result.velocity[flowing],
+            "viscosity": result.viscosity[flowing],
+            "diameter": net.diam[flowing],
+        }
         extent = np.ptp(coordinates, axis=0).max()
 
         nodes = len(net.nodname)
@@ -329,7 +335,21 @@ class NetFlowPanel(QWidget):
             Name, end nodes, diameter, length, signed flow, velocity, pressure, hematocrit, shear and viscosity with
             units.
         """
-        return describe_segment(self.result, segment, separator)
+        result, net = self.result, self.result.network
+        return separator.join(
+            [
+                f"segment {net.segname[segment]}",
+                f"nodes {net.nodname[result.ista[segment]]} -> {net.nodname[result.iend[segment]]}",
+                f"diameter {net.diam[segment]:.2f} um",
+                f"length {result.lseg[segment]:.1f} um",
+                f"flow {net.q[segment]:+.3f} nl/min",
+                f"velocity {result.velocity[segment]:.3f} mm/s",
+                f"pressure {result.segpress[segment]:.2f} mmHg",
+                f"hematocrit {net.hd[segment]:.3f}",
+                f"shear {abs(result.tau[segment]):.2f} dyn/cm2",
+                f"viscosity {result.viscosity[segment]:.2f} cP",
+            ]
+        )
 
     def pick(self, event: Event) -> int | None:
         """Find the flowing segment under the mouse with plain NumPy geometry.

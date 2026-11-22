@@ -1023,7 +1023,7 @@ def test_the_device_choice_offers_the_gpu_only_when_the_grid_solver_can_use_it(m
         fresh.deleteLater()
         assert ("No GPU for the grid solver" in panel.tree_note.text()) is not gpu
         if not gpu:
-            assert viewer_core.CPU_TIME in panel.tree_note.text() and "about" in viewer_core.CPU_TIME
+            assert oxygen_napari.CPU_TIME in panel.tree_note.text() and "about" in oxygen_napari.CPU_TIME
 
 
 def test_the_gpu_check_runs_in_another_process(monkeypatch) -> None:
@@ -1551,7 +1551,7 @@ def test_a_failure_between_the_two_moves_leaves_no_result_pair_that_does_not_bel
             raise OSError("disk full")
         replace(source, target)
 
-    monkeypatch.setattr(viewer_core.os, "replace", second_fails)
+    monkeypatch.setattr(oxygen_napari.os, "replace", second_fails)
     panel.recompute_button.click()
     wait_until(lambda: panel.tree_job.process is None, timeout=180.0)
     assert panel.tree_status.text() == "The result could not be saved: disk full"
