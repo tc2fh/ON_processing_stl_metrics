@@ -44,14 +44,9 @@ import contextlib
 import dataclasses
 import functools
 import itertools
-import json
-import os
 import shutil
-import subprocess
-import sys
 import tempfile
 import weakref
-import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,10 +75,22 @@ from qtpy.QtWidgets import (
 
 from scripts.ims_napari import view_box
 from scripts.netflow_to_greens import MAX_GRID_POINTS
-from scripts.oxygen_defaults import CAPILLARY_PARAMS, INLET_PO2, NERVE_PARAMS
+from scripts.oxygen_defaults import INLET_PO2, NERVE_PARAMS
 from scripts.solver_worker import MAX_LENGTH
 from scripts.viewer_common import SolverRun, colorbar_of
-from scripts.viewer_core import check_tree, tree_summary, tube_mesh, vessel_tubes
+from scripts.viewer_core import (
+    TREE_FOLDER,
+    check_tree,
+    grid_solver_has_gpu,
+    install_tree_result,
+    saved_tree_result,
+    tree_notes,
+    tree_result,
+    tree_run_arguments,
+    tree_summary,
+    tube_mesh,
+    vessel_tubes,
+)
 
 TISSUE, VESSEL, BOX = "tissue PO2 [mmHg]", "vessel PO2 [mmHg]", "oxygen box"
 WARN_SECONDS = 120.0  # an estimate above this is shown in orange; the solve may still be started and cancelled
@@ -112,14 +119,7 @@ RED = "color: #e74c3c"
 ORANGE = "color: #e67e22"
 TREE_PREFIX = "whole tree "
 TREE_LAYERS = (TISSUE, VESSEL, "territories", "capillary source", "tips")  # in this order
-TREE_FOLDER = "whole_tree_results"  # next to the tree's Network.dat
 SOURCE_BAR = "capillary source [cm3 O2/s per cell]"
-TREE_MARGIN = 100.0  # um of tissue around the vessels in a whole-tree run (the runner's default, passed explicitly)
-# Options of a whole-tree run that the panel never sets: the runner's value when absent (None, or False for a switch).
-TREE_UNSET = ("m0", "km", "box_like", "perfusion", "length_density", "shape", "sizing")
-# Whole tree at 50 um on the CPU, measured once (capillaries, band 150 um, 4 threads on a shared 32-core machine):
-# 1055 s, 13 iterations, of which 1016 s in the tissue solves. The same run on the RTX 5090 takes about 51 s.
-CPU_TIME = "about 18 minutes at 50 um (the GPU needs about a minute)"
 
 
 class TextLabel(QLabel):
@@ -237,27 +237,6 @@ def swap_layers(
         with contextlib.suppress(Exception):
             layers.selection = selection & set(layers)
         raise
-
-
-@functools.lru_cache(maxsize=1)
-def grid_solver_has_gpu() -> bool:
-    """Tell whether the grid solver can run on a GPU: cupy imports and sees a device.
-
-    This is asked of a throwaway process (once per viewer process, the answer is cached), so that the viewer
-    process itself never imports cupy or creates a CUDA context.
-
-    Returns:
-        True if `import cupy` works and reports at least one device in the viewer's own Python environment.
-    """
-    code = "import cupy; raise SystemExit(0 if cupy.cuda.runtime.getDeviceCount() > 0 else 1)"
-    try:
-        done = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, stdin=subprocess.DEVNULL, timeout=120, check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )  # fmt: skip
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return done.returncode == 0
 
 
 def empty_layer(layer: napari.layers.Layer) -> None:
@@ -859,8 +838,7 @@ class OxygenPanel(QScrollArea):
         Returns:
             TREE/whole_tree_results/spacing_S_band_B_capillary.npz (or _vessels without capillaries).
         """
-        kind = "capillary" if self.capillaries.isChecked() else "vessels"
-        return self.tree / TREE_FOLDER / f"spacing_{self.tree_spacing.value():g}_band_{self.band.value():g}_{kind}.npz"
+        return tree_result(self.tree, self.tree_spacing.value(), self.band.value(), self.capillaries.isChecked())
 
     def saved_result(self) -> tuple[dict | None, str]:
         """Look for a reusable saved result of the panel's whole-tree options.
@@ -875,37 +853,11 @@ class OxygenPanel(QScrollArea):
             "damaged", "older" (than the tree's files), "parameters" (other options or parameters) or "flow" (the
             NetFlow result of the viewer has been replaced).
         """
-        npz = self.tree_path()
-        js = npz.with_suffix(".json")
-        if not (npz.is_file() or js.is_file()):
-            return None, ""
-        try:
-            with np.load(npz) as file:
-                complete = "po2" in file.files
-            summary = json.loads(js.read_text(encoding="utf-8"))
-            options, solute, capillary = summary["options"], summary["solute_params"], summary["capillary_params"]
-        except (OSError, EOFError, ValueError, KeyError, zipfile.BadZipFile):
-            return None, "damaged"
-        if not complete or not isinstance(options, dict):
-            return None, "damaged"
-        inputs = (self.tree / "Network.dat", self.tree / "RheolParams.dat")
-        if not all(file.is_file() for file in inputs):
-            return None, "older"
-        if min(npz.stat().st_mtime, js.stat().st_mtime) <= max(file.stat().st_mtime for file in inputs):
-            return None, "older"
-        wanted = {
-            "spacing": self.tree_spacing.value(), "tissue_distance": self.band.value(),
-            "capillary": self.capillaries.isChecked(), "margin": TREE_MARGIN, "inlet_po2": INLET_PO2,
-            "float32": False, **dict.fromkeys(TREE_UNSET),
-        }  # fmt: skip
-        parameters = json.loads(json.dumps(dataclasses.asdict(NERVE_PARAMS)))
-        capillary_wanted = json.loads(json.dumps(dataclasses.asdict(CAPILLARY_PARAMS))) if wanted["capillary"] else None
-        if (
-            any(options.get(key, "missing") != value for key, value in wanted.items())
-            or solute != parameters
-            or capillary != capillary_wanted
-        ):
-            return None, "parameters"
+        summary, reason = saved_tree_result(
+            self.tree, self.tree_spacing.value(), self.band.value(), self.capillaries.isChecked()
+        )
+        if summary is None:
+            return None, reason
         return (summary, "") if self.flow.result is self.tree_flow else (None, "flow")
 
     def update_tree(self, *_: object) -> None:
@@ -924,36 +876,7 @@ class OxygenPanel(QScrollArea):
         self.recompute_button.setVisible(summary is not None)
         for widget in (self.tree_spacing, self.band, self.capillaries, self.tree_device):
             widget.setEnabled(not running)
-        notes = []
-        if self.tree is None:
-            notes.append(
-                "Running needs the folder of Network.dat to hold the RheolParams.dat the viewer was started with "
-                "(--params). Load result... still works."
-            )
-        else:
-            notes.append(
-                "The run uses the folder's own RheolParams.dat and the default inlet PO2 and consumption of "
-                "scripts/oxygen_defaults.py, not the fields of the box group."
-            )
-        if self.tree_device.count() == 1:
-            notes.append(
-                f"No GPU for the grid solver (cupy is not installed or sees no device): it runs on the CPU, {CPU_TIME}."
-            )
-        if summary is not None:
-            notes.append(
-                "A result for these options exists: it is shown, not computed again. Recompute runs the solver."
-                + ("" if summary["converged"] else " The saved result did NOT CONVERGE.")
-            )
-        notes.append(
-            {
-                "damaged": "Result files with this name exist but are incomplete: a new run replaces them.",
-                "older": "A result with this name is older than the tree's files and is not offered.",
-                "parameters": "An older result with other options or parameters exists under this name: a new run "
-                "replaces it.",
-                "flow": "The NetFlow result of this viewer was replaced: saved results are not offered as current.",
-            }.get(reason, "")
-        )
-        self.tree_note.setText("\n".join(note for note in notes if note))
+        self.tree_note.setText(tree_notes(self.tree is not None, self.tree_device.count() > 1, summary, reason))
 
     def run_tree(self, recompute: bool) -> None:
         """Show the saved result of the whole-tree options, or start the solver on the tree in a separate process, or
@@ -977,13 +900,10 @@ class OxygenPanel(QScrollArea):
             return
         out.parent.mkdir(parents=True, exist_ok=True)
         self.staging = Path(tempfile.mkdtemp(prefix=".running_", dir=out.parent))
-        argv = [
-            str(self.staging / out.name), "--tree", str(self.tree), "--spacing", f"{self.tree_spacing.value():g}",
-            "--tissue-distance", f"{self.band.value():g}", "--margin", f"{TREE_MARGIN:g}",
-            "--inlet-po2", f"{INLET_PO2:g}", "--device", self.tree_device.currentText(),
-        ]  # fmt: skip
-        if self.capillaries.isChecked():
-            argv.append("--capillary")
+        argv = tree_run_arguments(
+            self.staging / out.name, self.tree, self.tree_spacing.value(), self.band.value(),
+            self.capillaries.isChecked(), self.tree_device.currentText(),
+        )  # fmt: skip
         if self.tree_job.start("whole_tree", argv):  # a failure to start is reported by end_tree_run at once
             self.update_tree()
             self.show_elapsed(self.tree_status, "Running whole tree", 0)
@@ -1015,13 +935,8 @@ class OxygenPanel(QScrollArea):
         """
         try:
             if outcome is not None:
-                staged, final = Path(outcome), self.tree_path()
-                if not (staged.is_file() and staged.with_suffix(".json").is_file()):
-                    raise FileNotFoundError("the solver wrote no result files")
-                final.with_suffix(".json").unlink(missing_ok=True)
-                os.replace(staged, final)
-                os.replace(staged.with_suffix(".json"), final.with_suffix(".json"))
-                outcome = final
+                staged, outcome = outcome, self.tree_path()
+                install_tree_result(Path(staged), outcome)
         except OSError as problem:
             outcome, error, tooltip = None, f"The result could not be saved: {problem}", type(problem).__name__
         finally:

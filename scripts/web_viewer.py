@@ -11,8 +11,9 @@ viewer stays usable over a slow, high-latency link (for example a tunnel to this
 Panel sections: "Blood flow" shows the network's flow solution (one tube layer per quantity, of which one is visible
 at a time, boundary nodes and node pressures), describes the vessel clicked in the viewer and re-runs the simulation
 in a separate, killable process (scripts.solver_worker); "Oxygen: whole tree" shows a saved result of
-scripts.oxygen_whole_tree (the .npz files in TREE/whole_tree_results and the ones named with --result). Colour bars of
-the visible layers sit above both; the PO2 layers share one.
+scripts.oxygen_whole_tree (the .npz files in TREE/whole_tree_results and the ones named with --result) or runs it on the
+tree (when --params is the tree folder's RheolParams.dat); "Imaging" lists the Imaris files. Colour bars of the
+visible layers sit above the sections; the PO2 layers share one.
 
 Usage: python -m scripts.web_viewer --network TREE/Network.dat [--params RheolParams.dat] [--solver sor|direct]
     [--mesh STL]... [--skeleton SWC]... [--result OUT.npz]... [--port 8800] [--token TOKEN]
@@ -50,10 +51,17 @@ import tornado.web
 from scripts.ims_io import ImsFile
 from scripts.viewer_core import (
     QUANTITIES,
+    TREE_FOLDER,
     check_tree,
     describe_segment,
+    grid_solver_has_gpu,
+    install_tree_result,
+    saved_tree_result,
     spawn,
     terminate,
+    tree_notes,
+    tree_result,
+    tree_run_arguments,
     tree_summary,
 )
 from scripts.web_layers import (
@@ -71,7 +79,6 @@ from scripts.web_layers import (
 )
 
 STATIC = Path(__file__).resolve().parent / "web_static"
-TREE_FOLDER = "whole_tree_results"  # next to the tree's Network.dat (as in scripts.oxygen_napari)
 KEEPALIVE_SECONDS = 15.0  # an idle event stream gets a comment line this often, so proxies keep it open
 CLICK_PIXELS = 3.0  # a click this many pixels of a 2D view outside a vessel wall still picks it
 WARNING_LINES, WARNING_WIDTH = 3, 160  # the most solver warnings (and characters of each) a flow summary shows
@@ -503,26 +510,160 @@ class FlowSection:
 
 
 class OxygenSection:
-    """The "Oxygen: whole tree" section: load a saved whole-tree result and show its layers and summary."""
+    """The "Oxygen: whole tree" section: load a saved whole-tree result and show its layers and summary, or run the
+    grid solver (scripts.oxygen_whole_tree) on the tree, as the napari Oxygen panel's whole-tree group does.
 
-    def __init__(self, app: App, network: netflow.Network, results: dict[str, Path]) -> None:
-        """Offer results.
+    A run writes into a staging folder inside the tree's results folder and its two files are moved into place only
+    after it succeeded, so a cancelled or failed run cannot damage a saved result; a saved result of the chosen
+    options is shown instead of computing again (unless Recompute) while it is newer than the tree's files, holds the
+    options and parameters a run would use and the flow result is still the viewer's first.
+    """
+
+    def __init__(self, app: App, network: netflow.Network, results: dict[str, Path], tree: Path | None) -> None:
+        """Offer results and run options.
 
         Args:
             app: The App.
             network: The network every result must belong to.
             results: Offered result files by the name shown in the panel.
+            tree: Folder of the network that holds its Network.dat and the RheolParams.dat the viewer was started with,
+                for runs; None if the viewer has no such folder (loading still works).
 
         Returns:
             None.
         """
-        self.app, self.network, self.results = app, network, results
+        self.app, self.network, self.results, self.tree = app, network, results, tree
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.text = ""  # the summary of the shown result
+        self.run, self.staging, self.flow_replaced = WorkerRun(), None, False
+        devices = ["gpu", "cpu"] if grid_solver_has_gpu() else ["cpu"]
         app.panel["oxygen"] = {
             "results": list(results), "current": None, "busy": False, "status": "", "error": "", "converged": None,
-            "summary": "",
+            "summary": "", "spacing": 50.0, "band": 150.0, "capillaries": True, "devices": devices,
+            "device": devices[0], "can_run": tree is not None, "running": False, "saved": False, "note": "",
         }  # fmt: skip
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Tell whether a saved result of the chosen options can be shown instead of a run, and update the note.
+
+        Returns:
+            None.
+        """
+        with self.app.lock:
+            state = dict(self.app.panel["oxygen"])
+        summary, reason = None, ""
+        if self.tree is not None and not state["running"]:
+            summary, reason = saved_tree_result(self.tree, state["spacing"], state["band"], state["capillaries"])
+            if summary is not None and self.flow_replaced:
+                summary, reason = None, "flow"
+        note = tree_notes(self.tree is not None, "gpu" in state["devices"], summary, reason)
+        self.app.update("oxygen", saved=summary is not None, note=note)
+
+    def choose(self, options: dict) -> str:
+        """Take over run options from the panel.
+
+        Args:
+            options: {"spacing": um, "band": um, "capillaries": bool, "device": one of the offered devices}.
+
+        Returns:
+            "" if they are valid, else why not (nothing changes then).
+        """
+        try:
+            spacing, band = float(options["spacing"]), float(options["band"])
+            capillaries, device = options["capillaries"], options["device"]
+        except (KeyError, TypeError, ValueError):
+            return "the request lacks spacing, band, capillaries or device"
+        if not (1.0 <= spacing <= 1000.0 and 0.0 <= band <= 10000.0 and isinstance(capillaries, bool)):
+            return "the spacing must lie in 1 to 1000 um and the band in 0 to 10000 um"
+        if device not in self.app.panel["oxygen"]["devices"]:
+            return f"no device {device!r}"
+        if self.app.panel["oxygen"]["running"]:
+            return "a whole-tree run is in progress"
+        self.app.update("oxygen", spacing=spacing, band=band, capillaries=capillaries, device=device)
+        self.refresh()
+        return ""
+
+    def request_run(self, options: dict) -> str:
+        """Show the saved result of the options (unless `recompute`), or start the grid solver in a separate process.
+
+        Args:
+            options: As for choose, plus "recompute": bool.
+
+        Returns:
+            "" if a load or run started, else why not.
+        """
+        if self.tree is None:
+            return "running needs the folder of Network.dat with the RheolParams.dat the viewer was started with"
+        refusal = self.choose(options)
+        if refusal:
+            return refusal
+        state = self.app.panel["oxygen"]
+        out = tree_result(self.tree, state["spacing"], state["band"], state["capillaries"])
+        if not options.get("recompute") and state["saved"]:
+            return self.offer_and_load(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self.staging = Path(tempfile.mkdtemp(prefix=".running_", dir=out.parent))
+        argv = tree_run_arguments(self.staging / out.name, self.tree, state["spacing"], state["band"],
+                                  state["capillaries"], state["device"])  # fmt: skip
+        refusal = self.run.start(
+            "whole_tree", argv, lambda seconds: self.app.update("oxygen", status=f"Running whole tree... {seconds} s"),
+            lambda outcome, error: self.finish(outcome, error, out),
+        )  # fmt: skip
+        if refusal:
+            self.discard_staging()
+            return refusal
+        self.app.update("oxygen", running=True, saved=False, status="Running whole tree... 0 s", error="")
+        return ""
+
+    def finish(self, outcome: str | None, error: str, out: Path) -> None:
+        """Move a finished run's files into place and show its result, or report the error or the cancellation
+        (waiting thread).
+
+        Args:
+            outcome: The .npz the solver wrote in the staging folder, or None.
+            error: One-line failure, "" for success or cancellation.
+            out: Where the result belongs.
+
+        Returns:
+            None.
+        """
+        try:
+            if outcome is not None:
+                install_tree_result(Path(outcome), out)
+        except OSError as problem:
+            outcome, error = None, f"The result could not be saved: {problem}"
+        finally:
+            self.discard_staging()
+        self.app.update("oxygen", running=False, error=error, status="" if outcome or error else "Cancelled")
+        if outcome is not None:
+            self.offer_and_load(out)
+        self.refresh()
+
+    def offer_and_load(self, path: Path) -> str:
+        """Offer a result file in the list (if it is not there yet) and load it.
+
+        Args:
+            path: The result file.
+
+        Returns:
+            "" if the load started, else why not.
+        """
+        name = next((key for key, value in self.results.items() if value == path), path.name)
+        if name not in self.results:
+            self.results[name] = path
+            self.app.update("oxygen", results=list(self.results))
+        return self.request_load(name)
+
+    def discard_staging(self) -> None:
+        """Delete the staging folder of the whole-tree run, if there is one.
+
+        Returns:
+            None.
+        """
+        if self.staging is not None:
+            shutil.rmtree(self.staging, ignore_errors=True)
+            self.staging = None
 
     def request_load(self, name: str) -> str:
         """Start loading an offered result on the worker thread, unless one is loading.
@@ -575,8 +716,10 @@ class OxygenSection:
         Returns:
             None.
         """
+        self.flow_replaced = True
         if self.text:
             self.app.update("oxygen", summary=f"{self.text}\n{OUTDATED}")
+        self.refresh()
 
 
 class AppHandler(tornado.web.RequestHandler):
@@ -652,14 +795,14 @@ class EventsHandler(AppHandler):
 
 
 class ActionHandler(AppHandler):
-    """Run a panel action: oxygen/load, flow/run or flow/cancel."""
+    """Run a panel action: oxygen/load, oxygen/options, oxygen/run, oxygen/cancel, flow/run or flow/cancel."""
 
     def post(self, section: str, action: str) -> None:
         """Dispatch the action to its section.
 
         Args:
             section: "oxygen" or "flow".
-            action: "load", "run" or "cancel".
+            action: "load", "options", "run" or "cancel".
 
         Returns:
             None.
@@ -673,6 +816,13 @@ class ActionHandler(AppHandler):
         elif section == "oxygen" and action == "load" and self.app.oxygen is not None:
             name = body.get("name")
             self.answer(self.app.oxygen.request_load(name) if isinstance(name, str) else "the request names no result")
+        elif section == "oxygen" and action == "options" and self.app.oxygen is not None:
+            self.answer(self.app.oxygen.choose(body))
+        elif section == "oxygen" and action == "run" and self.app.oxygen is not None:
+            self.answer(self.app.oxygen.request_run(body))
+        elif section == "oxygen" and action == "cancel" and self.app.oxygen is not None:
+            self.app.oxygen.run.cancel()
+            self.answer("")
         elif section == "flow" and action == "run" and self.app.flow is not None:
             self.answer(self.app.flow.request_run(body))
         elif section == "flow" and action == "cancel" and self.app.flow is not None:
@@ -779,7 +929,10 @@ def serve(
     corners = [np.array([ims.extent_min[::-1], ims.extent_max[::-1]]) for ims in files]  # x y z
     if network_file is not None:
         app.flow = FlowSection(app, network, params, solver, first)
-        app.oxygen = OxygenSection(app, network, results)
+        # the whole-tree run solves the files of the folder: only if the viewer shows that Network.dat and params
+        folder = network_file.resolve().parent
+        runnable = params_file is not None and params_file.resolve() == folder / "RheolParams.dat"
+        app.oxygen = OxygenSection(app, network, results, folder if runnable else None)
         corners.append(np.array([network.cnode.min(axis=0), network.cnode.max(axis=0)]))
     if files:
         app.panel["imaging"] = {"files": [describe_ims(ims) for ims in files], "cache": ""}
@@ -800,7 +953,7 @@ def serve(
         (rf"{prefix}/", PageHandler, {"app": app}),
         (rf"{prefix}/static/(.*)", tornado.web.StaticFileHandler, {"path": str(STATIC)}),
         (rf"{prefix}/api/events", EventsHandler, {"app": app}),
-        (rf"{prefix}/api/(oxygen|flow)/(load|run|cancel)", ActionHandler, {"app": app}),
+        (rf"{prefix}/api/(oxygen|flow)/(load|options|run|cancel)", ActionHandler, {"app": app}),
     ]
     done = concurrent.futures.Future()
 

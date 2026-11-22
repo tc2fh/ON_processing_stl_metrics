@@ -7,6 +7,7 @@ server is started once per process (neuroglancer's server is global), so every t
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import http.client
 import io
@@ -478,3 +479,64 @@ def test_a_viewer_of_imaris_files_alone_shows_their_layers_and_cache(tmp_path: P
     finally:
         for ims in app.files:
             ims.close()
+
+
+@pytest.fixture(scope="module")
+def runner(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[App, str, Path]]:
+    """Start a viewer that can run the grid solver: the small synthetic tree of tests/test_oxygen_whole_tree.py with
+    its RheolParams.dat (a CPU run takes seconds).
+
+    Args:
+        tmp_path_factory: pytest's temp folders.
+
+    Yields:
+        The App, the panel URL and the tree folder.
+    """
+    from tests.test_oxygen_field import make_vessels
+    from tests.test_oxygen_whole_tree import DIAMETERS, POINTS, SEGMENTS
+
+    folder = tmp_path_factory.mktemp("runtree")
+    net, _ = make_vessels(POINTS, SEGMENTS, DIAMETERS, [2.4, 1.4, 1.0, 0.7, 0.7, 0.5, 0.5, 0.0])
+    net = dataclasses.replace(net, bcnodname=np.array([1, 5, 6, 7, 8]), bctyp=np.array([2, 0, 0, 0, 0]),
+                              bcprfl=np.array([2.4, 20, 20, 20, 20.0]), bchd=np.full(5, 0.4))  # fmt: skip
+    net.to_file(folder / "Network.dat")
+    netflow.RheolParams(consthd=0.4, phaseseparation=False).to_file(folder / "RheolParams.dat")
+    app, url = serve(folder / "Network.dat", folder / "RheolParams.dat", solver="direct", token="treerun")
+    yield app, url, folder
+
+
+def test_a_whole_tree_run_saves_shows_and_reuses_its_result(runner: tuple[App, str, Path]) -> None:
+    """Options are checked; a run moves its files into the results folder and shows them; the same options then show
+    the saved result without a run, Recompute runs again, and a cancelled run keeps the saved files."""
+    app, url, folder = runner
+    oxygen = app.panel["oxygen"]
+    assert oxygen["can_run"] and "cpu" in oxygen["devices"] and not oxygen["saved"]
+    options = {"spacing": 50.0, "band": 80.0, "capillaries": False, "device": "cpu"}
+    assert post(url, "oxygen/options", {**options, "spacing": 0.5})[0] == 400
+    assert post(url, "oxygen/options", {**options, "device": "tpu"})[0] == 400
+    assert post(url, "oxygen/options", options) == (200, {"ok": True})
+    assert app.panel["oxygen"]["band"] == 80.0 and "Result files" not in app.panel["oxygen"]["note"]
+    assert post(url, "oxygen/run", {**options, "recompute": False}) == (200, {"ok": True})
+    assert app.panel["oxygen"]["running"] and post(url, "oxygen/options", options)[0] == 400
+    wait(lambda: not app.panel["oxygen"]["running"] and not app.panel["oxygen"]["busy"], 300)
+    saved = folder / "whole_tree_results" / "spacing_50_band_80_vessels.npz"
+    oxygen = app.panel["oxygen"]
+    assert oxygen["error"] == "" and oxygen["current"] == saved.name and saved.is_file()
+    assert saved.with_suffix(".json").is_file() and not list(saved.parent.glob(".running_*"))
+    assert oxygen["saved"] and "A result for these options exists" in oxygen["note"]
+    stamp = saved.stat().st_mtime_ns
+    assert post(url, "oxygen/run", {**options, "recompute": False}) == (200, {"ok": True})  # shows the saved one
+    assert not app.panel["oxygen"]["running"]
+    wait(lambda: not app.panel["oxygen"]["busy"])
+    assert saved.stat().st_mtime_ns == stamp
+    assert post(url, "oxygen/run", {**options, "recompute": True}) == (200, {"ok": True})
+    wait(lambda: not app.panel["oxygen"]["running"] and not app.panel["oxygen"]["busy"], 300)
+    assert saved.stat().st_mtime_ns > stamp and app.panel["oxygen"]["error"] == ""
+    stamp = saved.stat().st_mtime_ns
+    assert post(url, "oxygen/run", {**options, "recompute": True}) == (200, {"ok": True})
+    assert post(url, "oxygen/cancel", {}) == (200, {"ok": True})
+    wait(lambda: not app.panel["oxygen"]["running"], 60)
+    assert app.panel["oxygen"]["status"] in ("Cancelled", "")  # a run may finish before the cancel arrives
+    assert saved.is_file() and not list(saved.parent.glob(".running_*"))
+    if app.panel["oxygen"]["status"] == "Cancelled":
+        assert saved.stat().st_mtime_ns == stamp

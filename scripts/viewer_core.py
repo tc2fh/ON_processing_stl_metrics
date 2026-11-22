@@ -1,21 +1,31 @@
-"""Napari-free pieces shared by the napari viewers and the web viewer: vessel tube geometry and whole-tree results.
+"""Napari-free pieces shared by the napari viewers and the web viewer: vessel geometry, flow and whole-tree results.
 
 tube_mesh builds the tube surfaces of vessels and vessel_tubes those of a network colored by blood PO2 along each
-vessel. check_tree refuses a whole-tree result (scripts.oxygen_whole_tree) that does not belong to a network and
-tree_summary describes one in a few lines. spawn starts a solver process that dies with the viewer (a Windows job
-object) and terminate kills it with everything it started. Nothing here imports napari or Qt.
+vessel; quantity_values, contrast_limits and describe_segment serve the flow display. check_tree refuses a whole-tree
+result (scripts.oxygen_whole_tree) that does not belong to a network and tree_summary describes one in a few lines;
+tree_result, saved_tree_result, tree_run_arguments, tree_notes and install_tree_result serve a whole-tree run started
+from a viewer. spawn starts a solver process that dies with the viewer (a Windows job object) and terminate kills it
+with everything it started. Nothing here imports napari or Qt.
 """
 
 from __future__ import annotations
 
 import ctypes
+import dataclasses
+import functools
+import json
+import os
 import subprocess
 import sys
+import zipfile
 from ctypes import wintypes
+from pathlib import Path
 
 import greens
 import netflow
 import numpy as np
+
+from scripts.oxygen_defaults import CAPILLARY_PARAMS, INLET_PO2, NERVE_PARAMS
 
 SIDES = 8
 VERTICES_PER_TUBE = 2 * SIDES
@@ -35,6 +45,19 @@ QUANTITIES = (
     ("diameter", "diameter [um]", False),
 )
 INFLOW_COLOR, OUTFLOW_COLOR, NO_FLOW_COLOR = "#2ecc71", "#e74c3c", "#95a5a6"
+TREE_FOLDER = "whole_tree_results"  # next to the tree's Network.dat
+TREE_MARGIN = 100.0  # um of tissue around the vessels in a whole-tree run (the runner's default, passed explicitly)
+# Options of a whole-tree run that the viewers never set: the runner's value when absent (None, or False for a switch).
+TREE_UNSET = ("m0", "km", "box_like", "perfusion", "length_density", "shape", "sizing")
+# Whole tree at 50 um on the CPU, measured once (capillaries, band 150 um, 4 threads on a shared 32-core machine):
+# 1055 s, 13 iterations, of which 1016 s in the tissue solves. The same run on the RTX 5090 takes about 51 s.
+CPU_TIME = "about 18 minutes at 50 um (the GPU needs about a minute)"
+REASONS = {  # why a saved whole-tree result is not offered
+    "damaged": "Result files with this name exist but are incomplete: a new run replaces them.",
+    "older": "A result with this name is older than the tree's files and is not offered.",
+    "parameters": "An older result with other options or parameters exists under this name: a new run replaces it.",
+    "flow": "The NetFlow result of this viewer was replaced: saved results are not offered as current.",
+}
 MODEL_LIMIT = (
     "Territory values are fed by fresh tip blood in every cell: hypoxia inside a territory cannot appear in this model."
 )
@@ -320,6 +343,167 @@ def tree_summary(data: dict) -> str:
         lines.append(f"{len(summary['warnings'])} solver warning(s):")
         lines += [f"- {warning}" for warning in summary["warnings"]]
     return "\n".join([*lines, MODEL_LIMIT])
+
+
+@functools.lru_cache(maxsize=1)
+def grid_solver_has_gpu() -> bool:
+    """Tell whether the grid solver can run on a GPU: cupy imports and sees a device.
+
+    This is asked of a throwaway process (once per viewer process, the answer is cached), so that the viewer
+    process itself never imports cupy or creates a CUDA context.
+
+    Returns:
+        True if `import cupy` works and reports at least one device in the viewer's own Python environment.
+    """
+    code = "import cupy; raise SystemExit(0 if cupy.cuda.runtime.getDeviceCount() > 0 else 1)"
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, stdin=subprocess.DEVNULL, timeout=120, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0
+
+
+def tree_result(tree: Path, spacing: float, band: float, capillary: bool) -> Path:
+    """Name the saved result of whole-tree options.
+
+    Args:
+        tree: Folder of the tree's Network.dat.
+        spacing: Grid spacing, um.
+        band: Band distance from the vessel walls, um.
+        capillary: Whether the run has capillaries.
+
+    Returns:
+        TREE/whole_tree_results/spacing_S_band_B_capillary.npz (or _vessels without capillaries).
+    """
+    return tree / TREE_FOLDER / f"spacing_{spacing:g}_band_{band:g}_{'capillary' if capillary else 'vessels'}.npz"
+
+
+def saved_tree_result(tree: Path, spacing: float, band: float, capillary: bool) -> tuple[dict | None, str]:
+    """Look for a reusable saved result of whole-tree options.
+
+    It is reusable if the .npz opens as an archive with the arrays, the .json parses, both are newer than the tree's
+    Network.dat and RheolParams.dat, and the options and the solute and capillary parameters in the JSON equal what a
+    run would use now (the device is not compared).
+
+    Args:
+        tree: Folder of the tree's Network.dat.
+        spacing: Grid spacing, um.
+        band: Band distance from the vessel walls, um.
+        capillary: Whether the run has capillaries.
+
+    Returns:
+        The JSON summary of the reusable result and "", or None and why there is none: "" (no result files),
+        "damaged", "older" (than the tree's files) or "parameters" (other options or parameters).
+    """
+    npz = tree_result(tree, spacing, band, capillary)
+    js = npz.with_suffix(".json")
+    if not (npz.is_file() or js.is_file()):
+        return None, ""
+    try:
+        with np.load(npz) as file:
+            complete = "po2" in file.files
+        summary = json.loads(js.read_text(encoding="utf-8"))
+        options, solute, capillaries = summary["options"], summary["solute_params"], summary["capillary_params"]
+    except (OSError, EOFError, ValueError, KeyError, zipfile.BadZipFile):
+        return None, "damaged"
+    if not complete or not isinstance(options, dict):
+        return None, "damaged"
+    inputs = (tree / "Network.dat", tree / "RheolParams.dat")
+    if not all(file.is_file() for file in inputs):
+        return None, "older"
+    if min(npz.stat().st_mtime, js.stat().st_mtime) <= max(file.stat().st_mtime for file in inputs):
+        return None, "older"
+    wanted = {
+        "spacing": spacing, "tissue_distance": band, "capillary": capillary, "margin": TREE_MARGIN,
+        "inlet_po2": INLET_PO2, "float32": False, **dict.fromkeys(TREE_UNSET),
+    }  # fmt: skip
+    parameters = json.loads(json.dumps(dataclasses.asdict(NERVE_PARAMS)))
+    capillary_wanted = json.loads(json.dumps(dataclasses.asdict(CAPILLARY_PARAMS))) if capillary else None
+    if (
+        any(options.get(key, "missing") != value for key, value in wanted.items())
+        or solute != parameters
+        or capillaries != capillary_wanted
+    ):
+        return None, "parameters"
+    return summary, ""
+
+
+def tree_run_arguments(out: Path, tree: Path, spacing: float, band: float, capillary: bool, device: str) -> list[str]:
+    """Write the command line of a whole-tree run (scripts.oxygen_whole_tree) with the viewers' fixed choices: the
+    runner's margin, the default inlet PO2 and the folder's own RheolParams.dat.
+
+    Args:
+        out: The .npz the run writes.
+        tree: Folder of the tree's Network.dat.
+        spacing: Grid spacing, um.
+        band: Band distance from the vessel walls, um.
+        capillary: Whether the run has capillaries.
+        device: "gpu" or "cpu".
+
+    Returns:
+        The arguments after the program name.
+    """
+    return [
+        str(out), "--tree", str(tree), "--spacing", f"{spacing:g}", "--tissue-distance", f"{band:g}",
+        "--margin", f"{TREE_MARGIN:g}", "--inlet-po2", f"{INLET_PO2:g}", "--device", device,
+        *(["--capillary"] if capillary else []),
+    ]  # fmt: skip
+
+
+def tree_notes(runnable: bool, gpu: bool, summary: dict | None, reason: str) -> str:
+    """Write the note under the whole-tree controls.
+
+    Args:
+        runnable: Whether the viewer knows the tree's folder with the RheolParams.dat it was started with.
+        gpu: Whether the grid solver can use a GPU.
+        summary: The reusable saved result's JSON summary, or None.
+        reason: Why there is none (see saved_tree_result, plus "flow": the viewer's flow result was replaced).
+
+    Returns:
+        One note per line.
+    """
+    notes = [
+        "The run uses the folder's own RheolParams.dat and the default inlet PO2 and consumption of "
+        "scripts/oxygen_defaults.py, not the fields of the box group."
+        if runnable
+        else "Running needs the folder of Network.dat to hold the RheolParams.dat the viewer was started with "
+        "(--params). Load result... still works."
+    ]
+    if not gpu:
+        notes.append(
+            f"No GPU for the grid solver (cupy is not installed or sees no device): it runs on the CPU, {CPU_TIME}."
+        )
+    if summary is not None:
+        notes.append(
+            "A result for these options exists: it is shown, not computed again. Recompute runs the solver."
+            + ("" if summary["converged"] else " The saved result did NOT CONVERGE.")
+        )
+    notes.append(REASONS.get(reason, ""))
+    return "\n".join(note for note in notes if note)
+
+
+def install_tree_result(staged: Path, final: Path) -> None:
+    """Move a finished run's two files into place. The old JSON of the same name goes first, the new JSON comes last,
+    so a crash in between leaves no pair that does not belong together.
+
+    Args:
+        staged: The .npz the solver wrote in its staging folder (its .json next to it).
+        final: Where the result belongs (tree_result).
+
+    Returns:
+        None.
+
+    Raises:
+        OSError: If the solver wrote no files or they cannot be moved.
+    """
+    if not (staged.is_file() and staged.with_suffix(".json").is_file()):
+        raise FileNotFoundError("the solver wrote no result files")
+    final.with_suffix(".json").unlink(missing_ok=True)
+    os.replace(staged, final)
+    os.replace(staged.with_suffix(".json"), final.with_suffix(".json"))
 
 
 if sys.platform == "win32":

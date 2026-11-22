@@ -23,7 +23,7 @@ import netflow
 import numpy as np
 import pytest
 
-from scripts import oxygen_napari, oxygen_whole_tree
+from scripts import oxygen_napari, oxygen_whole_tree, viewer_core
 from scripts.oxygen_defaults import CAPILLARY_PARAMS, NERVE_PARAMS
 from scripts.oxygen_napari import (
     NOT_CONVERGED,
@@ -1023,7 +1023,7 @@ def test_the_device_choice_offers_the_gpu_only_when_the_grid_solver_can_use_it(m
         fresh.deleteLater()
         assert ("No GPU for the grid solver" in panel.tree_note.text()) is not gpu
         if not gpu:
-            assert oxygen_napari.CPU_TIME in panel.tree_note.text() and "about" in oxygen_napari.CPU_TIME
+            assert viewer_core.CPU_TIME in panel.tree_note.text() and "about" in viewer_core.CPU_TIME
 
 
 def test_the_gpu_check_runs_in_another_process(monkeypatch) -> None:
@@ -1056,7 +1056,7 @@ def test_the_gpu_check_runs_in_another_process(monkeypatch) -> None:
             raise OSError("no process")
         return subprocess.CompletedProcess(command, outcome["code"])
 
-    monkeypatch.setattr(oxygen_napari.subprocess, "run", fake)
+    monkeypatch.setattr(viewer_core.subprocess, "run", fake)
     for code, expected in ((0, True), (1, False), (None, False)):
         outcome["code"] = code
         oxygen_napari.grid_solver_has_gpu.cache_clear()
@@ -1551,7 +1551,7 @@ def test_a_failure_between_the_two_moves_leaves_no_result_pair_that_does_not_bel
             raise OSError("disk full")
         replace(source, target)
 
-    monkeypatch.setattr(oxygen_napari.os, "replace", second_fails)
+    monkeypatch.setattr(viewer_core.os, "replace", second_fails)
     panel.recompute_button.click()
     wait_until(lambda: panel.tree_job.process is None, timeout=180.0)
     assert panel.tree_status.text() == "The result could not be saved: disk full"
