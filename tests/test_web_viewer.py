@@ -1,0 +1,428 @@
+"""End-to-end tests of the web viewer (scripts/web_viewer.py): the real server in this process, its HTTP routes, the
+panel state, flow re-runs, whole-tree results and, in headless Chromium, the rendered views and a click on a vessel.
+
+The network is NetFlow's shipped example; the whole-tree results are small synthetic files that pass check_tree. The
+server is started once per process (neuroglancer's server is global), so every test shares one viewer.
+"""
+
+from __future__ import annotations
+
+import gzip
+import http.client
+import json
+import shutil
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import netflow
+import numpy as np
+import pytest
+from playwright.sync_api import Page, sync_playwright
+
+from scripts.viewer_core import segment_ends
+from scripts.web_layers import (
+    NODE_BAR,
+    PO2_BAR,
+    SOURCE_BAR,
+    TREE_PREFIX,
+    colour_table,
+    lookup,
+)
+from scripts.web_viewer import OUTDATED, App, serve
+
+ROOT = Path(__file__).resolve().parents[1]
+NETWORK = ROOT / "NetFlowV2" / "network.dat"
+ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
+H = 100.0  # um, grid spacing of the synthetic results
+
+
+def write_result(path: Path, network: netflow.Network, converged: bool = True, diameter_scale: float = 1.0) -> None:
+    """Write a small whole-tree result (OUT.npz and OUT.json) that belongs to the network.
+
+    Tissue PO2 rises linearly in x from 10 to 60 mmHg; cells with x index 0 are outside the tissue. Each segment holds
+    three blood pieces; three tips carry flow; the first cells of the grid form the tips' territories.
+
+    Args:
+        path: The .npz to write (the .json goes next to it).
+        network: The network.
+        converged: The summary's convergence flag.
+        diameter_scale: Scales the saved segment diameters (not 1: a result of another tree).
+
+    Returns:
+        None.
+    """
+    low, high = network.cnode.min(axis=0) - 2 * H, network.cnode.max(axis=0) + 2 * H
+    shape = np.ceil((high - low) / H).astype(int)
+    x = (np.arange(shape[0]) + 0.5) / shape[0]
+    po2 = np.broadcast_to((10 + 50 * x)[:, None, None], shape).astype(np.float32).copy()
+    tissue = np.ones(shape, bool)
+    tissue[0] = False
+    start, end = segment_ends(network)
+    fraction = np.tile([1 / 6, 1 / 2, 5 / 6], len(start))
+    segment = np.repeat(np.arange(len(start)), 3)
+    territory = np.full(shape, -1, np.int32)
+    territory[1:4, 1:3, :] = np.arange(3)[:, None, None]  # tip i owns the cells of x index i + 1
+    data = {
+        "spacing": H, "po2": po2, "origin": low, "tissue": tissue, "lumen": np.zeros(shape, bool),
+        "piece_segment": segment, "piece_position": start[segment] + fraction[:, None] * (end - start)[segment],
+        "piece_po2": np.linspace(1.0, 74.0, len(segment)), "piece_length": np.ones(len(segment)),
+        "segment_diameter": network.diam * diameter_scale, "territory": territory,
+        "capillary_source": np.where(territory >= 0, 1e-9, 0.0), "tip_node": np.array([0, 1, 2]),
+        "tip_flow": np.array([1.0, 2.0, 4.0]), "tip_po2_in": np.full(3, 40.0),
+        "tip_po2_venous": np.array([20.0, 30.0, 40.0]),
+        "tip_uptake": np.full(3, 1e-9), "tip_volume": np.full(3, 1e6), "tip_cells": np.full(3, 2),
+    }  # fmt: skip
+    np.savez(path, **data)
+    stats = {"count": 10, "volume_mm3": 0.01, "mean": 30.0, "median": 30.0, "fraction_below_10": 0.0}
+    summary = {
+        "options": {"inlet_po2": 75.0, "tissue_distance": 150.0}, "converged": converged, "iterations": 3,
+        "solute_params": {"tissparam": [3.75e-4, 10.5, 0.0]},
+        "capillary_params": {"perfusion": 14.0, "length_density": 300.0, "shape": "grown", "sizing": "perfusion"},
+        "extraction": 0.5, "uptake": 1e-6, "capillary_uptake": 2e-6, "warnings": [],
+        "tissue": {"all": stats, "territory": stats, "band": stats},
+        "box": {"low": low.tolist(), "high": high.tolist()},
+    }  # fmt: skip
+    path.with_suffix(".json").write_text(json.dumps(summary), encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def viewer(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[App, str]]:
+    """Start the viewer on a copy of the example network with two good results (one not converged) in its results
+    folder and one result of another tree offered through --result.
+
+    Args:
+        tmp_path_factory: pytest's temp folders.
+
+    Yields:
+        The App and the panel URL.
+    """
+    tree = tmp_path_factory.mktemp("tree")
+    shutil.copy(NETWORK, tree / "Network.dat")
+    network = netflow.Network.from_file(NETWORK)
+    (tree / "whole_tree_results").mkdir()
+    write_result(tree / "whole_tree_results" / "good.npz", network)
+    write_result(tree / "whole_tree_results" / "late.npz", network, converged=False)
+    write_result(tree / "other.npz", network, diameter_scale=1.5)
+    yield serve(tree / "Network.dat", extra=(tree / "other.npz",), token="testtoken")
+
+
+def wait(condition: Callable[[], bool], timeout: float = 30.0) -> None:
+    """Wait until a condition holds.
+
+    Args:
+        condition: The condition.
+        timeout: Seconds before the test fails.
+
+    Returns:
+        None.
+    """
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
+
+
+def request(
+    url: str, method: str = "GET", body: bytes | None = None, headers: dict | None = None
+) -> tuple[int, dict, bytes]:
+    """Send one HTTP request to the viewer; an event stream is read until its first message.
+
+    Args:
+        url: Full URL on 127.0.0.1.
+        method: HTTP method.
+        body: Request body.
+        headers: Request headers.
+
+    Returns:
+        Status, response headers (lower-case names) and body (for an event stream: the first data line's JSON).
+    """
+    host, path = url.removeprefix("http://").split("/", 1)
+    connection = http.client.HTTPConnection(host, timeout=10)
+    connection.request(method, "/" + path, body=body, headers=headers or {})
+    response = connection.getresponse()
+    found = {key.lower(): value for key, value in response.getheaders()}
+    if found.get("content-type") == "text/event-stream":
+        line = response.readline()
+        connection.close()
+        return response.status, found, line.removeprefix(b"data: ").strip()
+    data = response.read()
+    connection.close()
+    return response.status, found, data
+
+
+def post(app_url: str, action: str, payload: object) -> tuple[int, dict]:
+    """POST a panel action.
+
+    Args:
+        app_url: The panel URL.
+        action: For example "oxygen/load".
+        payload: JSON body (bytes are sent as they are).
+
+    Returns:
+        Status and the answer's JSON.
+    """
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    status, _, data = request(f"{app_url}api/{action}", "POST", body, {"Content-Type": "application/json"})
+    return status, json.loads(data)
+
+
+def layers(app: App) -> dict[str, bool]:
+    """List the viewer's layers with their visibility, in order.
+
+    Args:
+        app: The App.
+
+    Returns:
+        Layer name to visible.
+    """
+    return {layer.name: layer.visible is not False for layer in app.viewer.state.layers}
+
+
+def load(app: App, url: str, name: str) -> None:
+    """Load an offered result through the panel's route and wait until the load ended.
+
+    Args:
+        app: The App.
+        url: The panel URL.
+        name: The result name.
+
+    Returns:
+        None.
+    """
+    assert post(url, "oxygen/load", {"name": name}) == (200, {"ok": True})
+    wait(lambda: not app.panel["oxygen"]["busy"])
+
+
+def test_the_page_needs_the_token(viewer: tuple[App, str]) -> None:
+    """The panel page answers under the viewer's token only, and its URL stays on 127.0.0.1."""
+    _app, url = viewer
+    assert url.startswith("http://127.0.0.1:") and url.endswith("/app/testtoken/")
+    status, headers, body = request(url)
+    assert status == 200 and headers["content-type"].startswith("text/html") and b"static/panel.js" in body
+    assert request(url.replace("testtoken", "wrong"))[0] == 404
+
+
+def test_the_event_stream_sends_the_whole_state_at_once(viewer: tuple[App, str]) -> None:
+    """The first event carries both sections and the colour bar of the visible flow layer."""
+    _app, url = viewer
+    status, _, data = request(f"{url}api/events")
+    state = json.loads(data)
+    assert status == 200 and state["viewer_url"] == "/v/testtoken/"
+    assert state["flow"]["summary"].startswith("1130 / 1130 segments flowing\nconverged")
+    assert sorted(state["oxygen"]["results"]) == ["good.npz", "late.npz", "other.npz"]
+    assert [bar["label"] for bar in state["colorbars"]][:1] == ["flow, log10 [nl/min]"]
+
+
+def test_refused_actions_answer_400_with_a_reason(viewer: tuple[App, str]) -> None:
+    """Unknown results, bodies that are not JSON objects, bad flow options and unknown actions are refused."""
+    _, url = viewer
+    assert post(url, "oxygen/load", {"name": "nothing.npz"})[0] == 400
+    assert post(url, "oxygen/load", b"not json") == (400, {"error": "the request body is not a JSON object"})
+    assert post(url, "oxygen/load", [1, 2])[0] == 400
+    status, answer = post(url, "flow/run", {"solver": "sor", "viscosity": True, "phase_separation": True,
+                                            "hematocrit": 2.0})  # fmt: skip
+    assert status == 400 and "hematocrit" in answer["error"]
+    assert post(url, "flow/run", {"solver": "lu"})[0] == 400
+    assert post(url, "flow/load", {}) == (400, {"error": "no action flow/load"})
+
+
+def test_a_result_of_another_tree_is_refused_and_changes_nothing(viewer: tuple[App, str]) -> None:
+    """Loading a result whose diameters differ keeps the shown result and says why."""
+    app, url = viewer
+    load(app, url, "good.npz")
+    before = layers(app)
+    load(app, url, "other.npz")
+    oxygen = app.panel["oxygen"]
+    assert oxygen["current"] == "good.npz" and "other.npz cannot be shown" in oxygen["error"]
+    assert "another tree" in oxygen["error"] and layers(app) == before
+
+
+def test_a_loaded_result_shows_its_layers_summary_and_one_po2_bar(viewer: tuple[App, str]) -> None:
+    """The whole-tree layers follow the flow layers, tissue and vessels visible; the PO2 layers share one bar."""
+    app, url = viewer
+    load(app, url, "good.npz")
+    oxygen, shown = app.panel["oxygen"], layers(app)
+    assert oxygen["current"] == "good.npz" and oxygen["converged"] is True and oxygen["error"] == ""
+    assert oxygen["summary"].startswith("good.npz\nconverged after 3 iterations")
+    tree = [name for name in shown if name.startswith(TREE_PREFIX)]
+    assert tree == [TREE_PREFIX + name for name in ("tissue PO2 [mmHg]", "vessel PO2 [mmHg]", "territories",
+                                                    "capillary source", "tips")]  # fmt: skip
+    assert [shown[name] for name in tree] == [True, True, False, False, False]
+    labels = [bar["label"] for bar in app.panel["colorbars"]]
+    assert labels.count(PO2_BAR) == 1 and SOURCE_BAR not in labels
+    bar = next(bar for bar in app.panel["colorbars"] if bar["label"] == PO2_BAR)
+    assert (bar["low"], bar["high"], len(bar["stops"])) == (0.0, 75.0, len(colour_table("po2")))
+
+
+def test_a_not_converged_result_marks_its_layer_names(viewer: tuple[App, str]) -> None:
+    """The layers of a result that did not converge carry NOT CONVERGED and the panel flags it."""
+    app, url = viewer
+    load(app, url, "late.npz")
+    assert app.panel["oxygen"]["converged"] is False
+    assert all(name.endswith("NOT CONVERGED") for name in layers(app) if name.startswith(TREE_PREFIX))
+    load(app, url, "good.npz")
+    assert not any(name.endswith("NOT CONVERGED") for name in layers(app))
+
+
+def test_colour_bars_follow_visibility_and_one_quantity_is_shown_at_a_time(viewer: tuple[App, str]) -> None:
+    """Hiding every PO2 layer removes the PO2 bar, showing the capillary source adds its bar, and showing a second
+    flow quantity hides the first."""
+    app, url = viewer
+    load(app, url, "good.npz")
+    with app.viewer.txn() as state:
+        for layer in state.layers:
+            if layer.name.startswith(TREE_PREFIX):
+                layer.visible = layer.name == TREE_PREFIX + "capillary source"
+    wait(lambda: [bar["label"] for bar in app.panel["colorbars"]] == ["flow, log10 [nl/min]", SOURCE_BAR])
+    source = app.panel["colorbars"][1]
+    assert source["low"] == -source["high"] < 0
+    with app.viewer.txn() as state:
+        state.layers["pressure [mmHg]"].visible = True
+    wait(lambda: not layers(app)["flow, log10 [nl/min]"] and layers(app)["pressure [mmHg]"])
+    wait(lambda: app.panel["colorbars"][0]["label"] == "pressure [mmHg]")
+    with app.viewer.txn() as state:
+        state.layers["flow, log10 [nl/min]"].visible = True
+        for layer in state.layers:
+            layer.visible = layer.visible is not False or layer.name in (TREE_PREFIX + "tissue PO2 [mmHg]",
+                                                                         TREE_PREFIX + "vessel PO2 [mmHg]")
+            if layer.name == TREE_PREFIX + "capillary source":
+                layer.visible = False
+    wait(lambda: layers(app)["flow, log10 [nl/min]"] and not layers(app)["pressure [mmHg]"])
+
+
+def test_a_flow_run_replaces_the_flow_layers_in_place_and_outdates_the_oxygen_result(viewer: tuple[App, str]) -> None:
+    """Run with other settings: the controls are taken over, the layers keep their places and the shown oxygen
+    result is marked OUTDATED; a cancelled run reports Cancelled."""
+    app, url = viewer
+    load(app, url, "good.npz")
+    order = list(layers(app))
+    options = {"solver": "direct", "viscosity": False, "phase_separation": False, "hematocrit": 0.3}
+    assert post(url, "flow/run", options) == (200, {"ok": True})
+    assert app.panel["flow"]["running"] and post(url, "flow/run", options)[0] == 400  # one run at a time
+    wait(lambda: not app.panel["flow"]["running"], 120)
+    flow = app.panel["flow"]
+    assert flow["error"] == "" and flow["status"] == "" and "solver: direct" in flow["summary"]
+    assert {key: flow[key] for key in options} == options
+    assert list(layers(app)) == order
+    assert app.panel["oxygen"]["summary"].endswith(OUTDATED)
+    assert post(url, "flow/run", options) == (200, {"ok": True})
+    assert post(url, "flow/cancel", {}) == (200, {"ok": True})
+    wait(lambda: not app.panel["flow"]["running"], 60)
+    assert app.panel["flow"]["status"] in ("Cancelled", "")  # a run may finish before the cancel arrives
+
+
+def test_meshes_are_gzipped_and_event_streams_are_not(viewer: tuple[App, str]) -> None:
+    """A vessel mesh comes gzip-encoded to a client that accepts it and decodes to the served bytes."""
+    app, url = viewer
+    key = str(app.viewer.state.layers["flow, log10 [nl/min]"].source[0].url).removeprefix("python://volume/")
+    volume = app.viewer.volume_manager.volumes[key.split(".", 1)[1]]
+    segment = min(volume.meshes)
+    base = url.split("/app/", 1)[0]
+    status, headers, body = request(f"{base}/neuroglancer/mesh/{key}/{segment}", headers={"Accept-Encoding": "gzip"})
+    assert status == 200 and headers.get("content-encoding") == "gzip"
+    assert gzip.decompress(body) == volume.get_object_mesh(segment)
+    _, headers, _ = request(f"{url}api/events", headers={"Accept-Encoding": "gzip"})
+    assert "content-encoding" not in headers
+
+
+@pytest.fixture(scope="module")
+def page(viewer: tuple[App, str]) -> Iterator[Page]:
+    """Open the panel page in headless Chromium (on the machine's GPU where there is one).
+
+    Args:
+        viewer: The App and the panel URL.
+
+    Yields:
+        The page, after its first state arrived.
+    """
+    _, url = viewer
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(args=["--use-angle=d3d11", "--enable-gpu", "--ignore-gpu-blocklist"])
+        tab = browser.new_page(viewport={"width": 1400, "height": 900})
+        tab.errors = []
+        tab.on("console", lambda message: message.type == "error" and tab.errors.append(message.text))
+        tab.on("pageerror", lambda error: tab.errors.append(str(error)))
+        tab.goto(url)
+        tab.locator("#flow-summary").wait_for()
+        yield tab
+        browser.close()
+
+
+def view(app: App, page: Page, layout: str, centre: np.ndarray, scale: float) -> tuple[np.ndarray, dict]:
+    """Show one 2D view centred on a point and return a screenshot of that view once it settled.
+
+    Args:
+        app: The App.
+        page: The panel page.
+        layout: "xy", "xz" or "yz".
+        centre: Point in um, x y z.
+        scale: um per screen pixel.
+
+    Returns:
+        The view's pixels, (height, width, 3) uint8 (its centre is the point), and its box on the page.
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    with app.viewer.txn() as state:
+        state.layout = layout
+        state.position = centre
+        state.cross_section_scale = scale
+    panel = page.frame_locator("#viewer").locator(".neuroglancer-panel").first
+    previous = None
+    for _ in range(100):  # until two shots in a row agree: chunks and meshes have arrived
+        time.sleep(0.3)
+        shot = np.asarray(Image.open(BytesIO(panel.screenshot())).convert("RGB"))
+        if previous is not None and np.array_equal(shot, previous):
+            break
+        previous = shot
+    return shot, panel.bounding_box()
+
+
+def test_the_tissue_slice_shows_the_po2_colours_and_nan_as_black(viewer: tuple[App, str], page: Page) -> None:
+    """In the xy view, a tissue cell has the colour of its PO2 in the PO2 table and a cell outside the tissue is
+    black; the screenshot is kept for review."""
+    app, url = viewer
+    load(app, url, "good.npz")
+    with app.viewer.txn() as state:
+        for layer in state.layers:
+            layer.visible = layer.name == TREE_PREFIX + "tissue PO2 [mmHg]"
+    network = netflow.Network.from_file(NETWORK)
+    low = network.cnode.min(axis=0) - 2 * H
+    shape = np.ceil((network.cnode.max(axis=0) + 2 * H - low) / H).astype(int)
+    for i, expected in ((5, lookup(colour_table("po2"), 10 + 50 * (5.5 / shape[0]), 0.0, 75.0)[0]), (0, np.zeros(3))):
+        centre = low + (np.array([i, 3, 1]) + 0.5) * H
+        shot, _ = view(app, page, "xy", centre, H / 60)  # a cell covers 60 x 60 pixels
+        y, x = shot.shape[0] // 2, shot.shape[1] // 2
+        middle = shot[y - 30 : y + 30, x - 30 : x + 30]
+        colour = np.median(middle.reshape(-1, 3), axis=0)
+        assert np.abs(colour - 255 * expected).max() <= 3, (i, colour, 255 * expected)
+    ARTIFACTS.mkdir(exist_ok=True)
+    with app.viewer.txn() as state:
+        state.layout = "4panel"
+        for layer in state.layers:
+            layer.visible = layer.name in ("flow, log10 [nl/min]", "boundary nodes") or layer.name.startswith(
+                TREE_PREFIX + "tissue") or layer.name.startswith(TREE_PREFIX + "vessel")  # fmt: skip
+        state.position = (network.cnode.min(axis=0) + network.cnode.max(axis=0)) / 2
+        state.cross_section_scale = float(np.ptp(network.cnode, axis=0).max()) / 500
+    time.sleep(3)
+    page.screenshot(path=str(ARTIFACTS / "web_viewer.png"))
+    assert page.errors == []
+
+
+def test_a_click_on_a_vessel_describes_it_in_the_panel(viewer: tuple[App, str], page: Page) -> None:
+    """Clicking the middle of a vessel in the xy view puts that segment's description into the flow section."""
+    app, _ = viewer
+    network = app.flow.result.network
+    start, end = segment_ends(network)
+    segment = int(np.argmax(network.diam))
+    with app.viewer.txn() as state:
+        for layer in state.layers:
+            layer.visible = layer.name == "flow, log10 [nl/min]"
+    _, box = view(app, page, "xy", (start[segment] + end[segment]) / 2, network.diam[segment] / 40)
+    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    wait(lambda: app.panel["flow"]["details"].startswith(f"segment {network.segname[segment]}\n"), 10)
+    page.locator("#flow-details").filter(has_text=f"segment {network.segname[segment]}").wait_for()
+    assert NODE_BAR in layers(app)
