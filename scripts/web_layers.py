@@ -5,7 +5,8 @@ arrays, so nothing is reversed (napari's (z, y, x) order exists only in the napa
 python:// source of the neuroglancer server (MeshSource, neuroglancer.LocalVolume), which the browser resolves relative
 to the page, so the viewer works unchanged behind a proxy or tunnel. Neuroglancer meshes carry one colour per object,
 not per vertex, so the vessel tubes are grouped into objects by blood PO2: object k holds the pieces whose PO2 lies in
-[k - 1, k) mmHg (ids above the colour limit share the top colour), and hovering a vessel shows that id. Colour tables
+[k - 1, k) mmHg (ids above the colour limit share the top colour), and hovering a vessel shows that id. Meshes appear
+in the 3D view only, so the same objects also carry the vessels' centrelines, which the 2D views draw. Colour tables
 are linear interpolations of STOPS samples, the same in the shaders, in the mesh colours and in the panel's colour
 bars, so one colour means one value everywhere.
 """
@@ -140,6 +141,37 @@ class MeshSource(neuroglancer.LocalVolume):
         return self.meshes[object_id]
 
 
+class LineSource(neuroglancer.skeleton.SkeletonSource):
+    """A python:// skeleton source of given line segments: neuroglancer draws skeletons in the 2D views too (where
+    they cross the slice), unlike meshes, so the vessels' centrelines show the vessels there."""
+
+    def __init__(self, lines: dict[int, np.ndarray]) -> None:
+        """Keep the segments.
+
+        Args:
+            lines: Segment id (> 0) to (N, 2, 3) start and end points in um, x y z.
+
+        Returns:
+            None.
+        """
+        super().__init__(UM)
+        self.lines = lines
+
+    def get_skeleton(self, object_id: int) -> neuroglancer.skeleton.Skeleton | None:
+        """Return the skeleton of a segment (the server's skeleton route calls this on a worker thread).
+
+        Args:
+            object_id: Segment id.
+
+        Returns:
+            Its line segments as a skeleton, or None for an id without lines.
+        """
+        if object_id not in self.lines:
+            return None
+        ends = self.lines[object_id]
+        return neuroglancer.skeleton.Skeleton(ends.reshape(-1, 3), np.arange(2 * len(ends)).reshape(-1, 2))
+
+
 def whole_tree_layers(
     data: dict, network: netflow.Network
 ) -> tuple[list[tuple[str, neuroglancer.Layer, bool]], dict[str, float | None]]:
@@ -191,15 +223,17 @@ def whole_tree_layers(
     vertices = vertices[:, ::-1]  # vessel_tubes writes napari's (z, y, x)
     tube_po2 = values.reshape(-1, VERTICES_PER_TUBE).mean(axis=1)
     bins = np.clip(np.floor(tube_po2), 0, None).astype(np.int64) + 1
-    meshes = {}
+    rings = vertices.reshape(len(tube_po2), 2, -1, 3).mean(axis=2)  # the centres of each tube's two rings
+    meshes, lines = {}, {}
     for key in np.unique(bins):
         tubes = np.flatnonzero(bins == key)
         own = (tubes[:, None] * VERTICES_PER_TUBE + np.arange(VERTICES_PER_TUBE)).ravel()
         triangles = faces.reshape(len(tube_po2), -1, 3)[tubes].reshape(-1, 3)
         meshes[int(key)] = (vertices[own], np.searchsorted(own, triangles))
+        lines[int(key)] = rings[tubes]
     ids = sorted(meshes)
     vessels = neuroglancer.SegmentationLayer(
-        source=MeshSource(meshes), segments=ids, hide_segment_zero=True,
+        source=[MeshSource(meshes), LineSource(lines)], segments=ids, hide_segment_zero=True,
         segment_colors=dict(zip(ids, hex_colours(lookup(po2_table, np.array(ids) - 0.5, 0.0, inlet)), strict=True)),
     )  # fmt: skip
     layers = [(names[0], tissue, True), (names[1], vessels, True)]
