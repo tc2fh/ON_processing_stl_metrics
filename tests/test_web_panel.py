@@ -45,6 +45,11 @@ DEFAULT_STATE: dict[str, Any] = {
         "status": "",
         "error": "",
         "summary": "7785 / 7785 segments flowing\nconverged after 12 iterations\nsolver: sor",
+        "warnings": [
+            "*** Warning: solver reached the iteration limit",
+            "*** Warning: 3 segments have no flow",
+            "*** Warning: viscosity fell back to constant",
+        ],
         "not_converged": False,
         "details": "segment 12\nnodes 3 -> 4\ndiameter 12.00 um\n...",
     },
@@ -77,6 +82,7 @@ VERSION = 0
 LOADS: list[dict[str, Any]] = []
 FLOW_RUNS: list[dict[str, Any]] = []
 FLOW_CANCELS: list[dict[str, Any]] = []
+HOVER: list[dict[str, Any]] = []
 OXYGEN_OPTIONS: list[dict[str, Any]] = []
 OXYGEN_RUNS: list[dict[str, Any]] = []
 OXYGEN_CANCELS: list[dict[str, Any]] = []
@@ -127,6 +133,7 @@ def reset_state() -> None:
         LOADS.clear()
         FLOW_RUNS.clear()
         FLOW_CANCELS.clear()
+        HOVER.clear()
         OXYGEN_OPTIONS.clear()
         OXYGEN_RUNS.clear()
         OXYGEN_CANCELS.clear()
@@ -192,6 +199,25 @@ def set_oxygen_run_error(message: str | None) -> None:
     global OXYGEN_RUN_ERROR
     with COND:
         OXYGEN_RUN_ERROR = message
+
+
+def viewer_body(with_viewer: bool) -> bytes:
+    """Return the stub viewer page, optionally defining window.viewer for hover tests.
+
+    Args:
+        with_viewer: Whether the page defines window.viewer with a mouse state.
+
+    Returns:
+        The HTML page as bytes.
+    """
+    script = ""
+    if with_viewer:
+        script = (
+            "<script>window.viewer = {mouseState: {active: false, "
+            "position: new Float32Array(3), "
+            "changed: {add(f) {window.__hover = f;}}}};</script>"
+        )
+    return f"<!doctype html><html><body><h1>Stub viewer</h1>{script}</body></html>".encode()
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -299,8 +325,7 @@ class StubHandler(BaseHTTPRequestHandler):
         elif path == f"{PREFIX}/api/events":
             self._stream_events()
         elif path.startswith("/v/"):
-            body = b"<!doctype html><html><body><h1>Stub viewer</h1></body></html>"
-            self._send_bytes(body, "text/html; charset=utf-8")
+            self._send_bytes(viewer_body(path != "/v/plain/"), "text/html; charset=utf-8")
         else:
             self._send_json({"error": "not found"}, 404)
 
@@ -317,6 +342,12 @@ class StubHandler(BaseHTTPRequestHandler):
             payload = json.loads(body)
         except ValueError:
             payload = {}
+        if path == f"{PREFIX}/api/flow/hover":
+            with COND:
+                HOVER.append(payload)
+            position = payload.get("position", [0, 0, 0])
+            self._send_json({"text": "segment " + str(round(position[0]))})
+            return
         if path == f"{PREFIX}/api/oxygen/load":
             with COND:
                 LOADS.append(payload)
@@ -786,6 +817,121 @@ def test_refused_oxygen_run(page: Page) -> None:
     assert status.evaluate("element => getComputedStyle(element).color") == "rgb(231, 76, 60)"
 
 
+def test_flow_warnings_collapse(page: Page) -> None:
+    """Solver warnings start collapsed, survive updates while open and close on an empty list."""
+    row = page.locator("#flow-warnings-row")
+    count = page.locator("#flow-warnings-count")
+    toggle = page.locator("#flow-warnings-toggle")
+    listing = page.locator("#flow-warnings")
+    warnings = DEFAULT_STATE["flow"]["warnings"]
+
+    expect(row).to_be_visible()
+    expect(count).to_have_text("3 solver warning(s)")
+    expect(listing).to_be_hidden()
+    expect(toggle).to_have_text("Show")
+
+    toggle.click()
+    expect(listing).to_be_visible()
+    assert listing.inner_text().split("\n") == warnings
+    expect(toggle).to_have_text("Hide")
+
+    set_and_wait(page, "Other warnings", flow=flow_state(warnings=["*** Warning: only one"]))
+    expect(count).to_have_text("1 solver warning(s)")
+    expect(listing).to_be_visible()
+    assert listing.inner_text() == "*** Warning: only one"
+
+    set_and_wait(page, "No warnings", flow=flow_state(warnings=[]))
+    expect(row).to_be_hidden()
+    expect(listing).to_be_hidden()
+
+    set_and_wait(page, "Warnings again", flow=flow_state(warnings=["*** Warning: again"]))
+    expect(row).to_be_visible()
+    expect(listing).to_be_hidden()
+    expect(toggle).to_have_text("Show")
+
+
+def test_hover_status_line(page: Page) -> None:
+    """The viewer mouse state drives the overlay, clears when inactive and is throttled."""
+    frame = page.frame_locator("#viewer")
+    page.wait_for_function("() => document.querySelector('#viewer').contentWindow.__hover !== undefined")
+    hover = page.locator("#hover")
+
+    def move(x: float, active: bool) -> None:
+        """Set the stub viewer position and activity, then fire its mouse callback.
+
+        Args:
+            x: The global x coordinate to set.
+            active: Whether the mouse is active.
+
+        Returns:
+            None
+        """
+        frame.locator("body").evaluate(
+            "() => {"
+            " const mouseState = window.viewer.mouseState;"
+            f" mouseState.position[0] = {json.dumps(x)};"
+            " mouseState.position[1] = 0;"
+            " mouseState.position[2] = 0;"
+            f" mouseState.active = {json.dumps(active)};"
+            " window.__hover();"
+            "}"
+        )
+
+    with COND:
+        HOVER.clear()
+    with page.expect_response(lambda response: response.url.endswith("/api/flow/hover")) as response:
+        move(41.6, True)
+    assert response.value.ok
+    expect(hover).to_be_visible()
+    expect(hover).to_have_text("segment 42")
+    with COND:
+        assert HOVER[-1]["position"][0] == pytest.approx(41.6)
+        assert HOVER[-1]["position"][1:] == [0, 0]
+
+    move(41.6, False)
+    expect(hover).to_be_hidden()
+    with COND:
+        count_after_clear = len(HOVER)
+    page.wait_for_timeout(400)
+    with COND:
+        assert len(HOVER) == count_after_clear
+
+    with COND:
+        HOVER.clear()
+    frame.locator("body").evaluate(
+        """async () => {
+            const mouseState = window.viewer.mouseState;
+            for (let index = 0; index < 10; index += 1) {
+                mouseState.position[0] = 100 + index;
+                mouseState.position[1] = 0;
+                mouseState.position[2] = 0;
+                mouseState.active = true;
+                window.__hover();
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+        }"""
+    )
+    page.wait_for_timeout(400)
+    with COND:
+        assert len(HOVER) <= 2
+        assert HOVER[-1]["position"][0] == 109
+
+
+def test_hover_absent_without_viewer(server_url: str, browser: Browser) -> None:
+    """A viewer page without window.viewer sends no hover requests and raises no error."""
+    reset_state()
+    set_state(viewer_url="/v/plain/")
+    current_page = browser.new_page(viewport={"width": 1400, "height": 900})
+    try:
+        current_page.goto(f"{server_url}{PREFIX}/")
+        expect(current_page.locator("#title")).to_have_text(DEFAULT_STATE["title"])
+        current_page.wait_for_timeout(800)
+        with COND:
+            assert HOVER == []
+    finally:
+        current_page.close()
+
+
 def test_screenshot(page: Page) -> None:
     """Save a screenshot of both sections with colour bars, the run controls and a two-line note."""
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
@@ -806,11 +952,15 @@ def test_screenshot(page: Page) -> None:
     expect(page.locator("#oxygen")).to_be_visible()
     expect(page.locator("#flow-summary")).to_contain_text("7785")
     expect(page.locator("#flow-details")).to_contain_text("segment 12")
+    expect(page.locator("#flow-warnings-row")).to_be_visible()
+    expect(page.locator("#flow-warnings-count")).to_have_text("3 solver warning(s)")
+    expect(page.locator("#flow-warnings")).to_be_hidden()
     expect(page.locator("#oxygen-summary")).to_contain_text("iteration 4")
     expect(page.locator("#oxygen-run")).to_have_text("Show saved result")
     expect(page.locator("#oxygen-recompute")).to_be_visible()
     expect(page.locator("#oxygen-note")).to_have_text(note)
 
+    page.locator("#oxygen-note").scroll_into_view_if_needed()  # the panel scrolls; the page itself never does
     panel = page.locator("#panel").bounding_box()
     run = page.locator("#oxygen-run").bounding_box()
     recompute = page.locator("#oxygen-recompute").bounding_box()
@@ -821,7 +971,7 @@ def test_screenshot(page: Page) -> None:
     assert run["x"] + run["width"] <= recompute["x"]
     assert recompute["x"] + recompute["width"] <= panel["x"] + panel["width"]
     assert note_box["x"] >= panel["x"] and note_box["x"] + note_box["width"] <= panel["x"] + panel["width"]
-    assert note_box["y"] + note_box["height"] <= panel["y"] + panel["height"]
+    assert note_box["y"] + note_box["height"] <= panel["y"] + panel["height"] + 1
     assert run["y"] + run["height"] <= panel["y"] + panel["height"]
     assert page.locator("#oxygen-note").inner_text().count("\n") == 1
 

@@ -8,7 +8,10 @@
   <link rel="stylesheet" href="static/panel.css">
 </head>
 <body>
-  <iframe id="viewer" title="Neuroglancer viewer" src="about:blank"></iframe>
+  <div id="viewer-area">
+    <iframe id="viewer" title="Neuroglancer viewer" src="about:blank"></iframe>
+    <div id="hover" hidden></div>
+  </div>
   <aside id="panel">
     <div class="header">
       <h1 id="title"></h1>
@@ -18,6 +21,11 @@
     <section id="flow" class="section" hidden>
       <h2 class="section-heading">Blood flow</h2>
       <div id="flow-summary" class="summary"></div>
+      <div id="flow-warnings-row" class="warnings-row" hidden>
+        <span id="flow-warnings-count"></span>
+        <button id="flow-warnings-toggle" type="button">Show</button>
+      </div>
+      <div id="flow-warnings" hidden></div>
       <div id="flow-status" class="status" hidden></div>
       <div class="controls">
         <div class="field">

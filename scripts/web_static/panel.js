@@ -13,10 +13,15 @@
     const showButton = document.getElementById("show");
     const toggleButton = document.getElementById("toggle");
     const viewer = document.getElementById("viewer");
+    const hover = document.getElementById("hover");
     const title = document.getElementById("title");
     const colorbars = document.getElementById("colorbars");
     const flowSection = document.getElementById("flow");
     const flowSummary = document.getElementById("flow-summary");
+    const flowWarningsRow = document.getElementById("flow-warnings-row");
+    const flowWarningsCount = document.getElementById("flow-warnings-count");
+    const flowWarningsToggle = document.getElementById("flow-warnings-toggle");
+    const flowWarnings = document.getElementById("flow-warnings");
     const flowStatus = document.getElementById("flow-status");
     const flowSolver = document.getElementById("flow-solver");
     const flowViscosity = document.getElementById("flow-viscosity");
@@ -53,6 +58,13 @@
     let lastDevices = null;
     let lastOptions = null;
     let optionsTimer = 0;
+    let warningsOpen = false;
+    let hoverPollTimer = 0;
+    let hoverTimer = 0;
+    let hoverLatest = null;
+    let hoverLastSent = 0;
+    let hoverRequest = 0;
+    let hoverSubscribed = false;
 
     /** Read the saved hidden flag, tolerating unavailable localStorage.
      * @returns {boolean} True when the panel should start hidden.
@@ -156,6 +168,110 @@
       line.hidden = message === "";
     }
 
+    /** Show text in the hover line, hiding the line when the text is empty.
+     * @param {string} text - The line to show, or "" to hide it.
+     * @returns {void}
+     */
+    function showHover(text) {
+      hover.textContent = text;
+      hover.hidden = text === "";
+    }
+
+    /** Send the latest hover position and show its answer unless a newer request replaced it.
+     * @returns {Promise<void>} Resolves when the request has been handled.
+     */
+    async function sendHover() {
+      hoverTimer = 0;
+      const position = hoverLatest;
+      hoverLatest = null;
+      if (!position || !state || !state.flow) {
+        return;
+      }
+      hoverLastSent = Date.now();
+      const counter = ++hoverRequest;
+      try {
+        const response = await fetch("api/flow/hover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ position }),
+        });
+        const payload = await response.json();
+        if (counter !== hoverRequest) {
+          return;
+        }
+        if (!response.ok) {
+          showHover("");
+          return;
+        }
+        const text = payload && typeof payload.text === "string" ? payload.text : "";
+        showHover(text);
+      } catch (error) {
+        if (counter === hoverRequest) {
+          showHover("");
+        }
+      }
+    }
+
+    /** Follow the viewer mouse state, clearing when inactive and throttling hover requests.
+     * @returns {void}
+     */
+    function onHoverChange() {
+      try {
+        const mouseState = viewer.contentWindow.viewer.mouseState;
+        if (!mouseState.active) {
+          hoverLatest = null;
+          clearTimeout(hoverTimer);
+          hoverTimer = 0;
+          hoverRequest += 1;
+          showHover("");
+          return;
+        }
+        const position = mouseState.position;
+        if (!position || position.length < 3) {
+          return;
+        }
+        hoverLatest = [Number(position[0]), Number(position[1]), Number(position[2])];
+        if (!hoverTimer) {
+          const wait = Math.max(0, hoverLastSent + 250 - Date.now());
+          hoverTimer = setTimeout(sendHover, wait);
+        }
+      } catch (error) {
+        // The viewer internals may change; hover is optional.
+      }
+    }
+
+    /** Poll the iframe after its load for window.viewer, then subscribe to mouse state changes.
+     * @returns {void}
+     */
+    function watchHover() {
+      if (hoverSubscribed) {
+        return;
+      }
+      clearTimeout(hoverPollTimer);
+      hoverPollTimer = 0;
+      const deadline = Date.now() + 60000;
+      /** Poll once for the viewer object and reschedule until the deadline.
+       * @returns {void}
+       */
+      function poll() {
+        hoverPollTimer = 0;
+        try {
+          const mouseState = viewer.contentWindow.viewer.mouseState;
+          if (mouseState && mouseState.changed && typeof mouseState.changed.add === "function") {
+            mouseState.changed.add(onHoverChange);
+            hoverSubscribed = true;
+            return;
+          }
+        } catch (error) {
+          // The iframe may be navigating; keep polling.
+        }
+        if (Date.now() < deadline) {
+          hoverPollTimer = setTimeout(poll, 200);
+        }
+      }
+      poll();
+    }
+
     /** Render the blood flow section and hide it when the state has no flow data.
      * @param {object|null} flow - The blood flow section state, or null when hidden.
      * @returns {void}
@@ -165,6 +281,7 @@
         flowSection.hidden = true;
         lastSolvers = null;
         lastFlow = null;
+        showHover("");
         return;
       }
       flowSection.hidden = false;
@@ -172,6 +289,17 @@
       flowSummary.textContent = flow.summary;
       flowSummary.hidden = flow.summary === "";
       flowSummary.classList.toggle("warning", flow.not_converged === true);
+
+      const warnings = Array.isArray(flow.warnings) ? flow.warnings : [];
+      if (warnings.length === 0) {
+        warningsOpen = false;
+      }
+      flowWarningsRow.hidden = warnings.length === 0;
+      flowWarningsCount.textContent = `${warnings.length} solver warning(s)`;
+      flowWarningsCount.classList.toggle("warning", flow.not_converged === true);
+      flowWarnings.textContent = warnings.join("\n");
+      flowWarnings.hidden = warnings.length === 0 || !warningsOpen;
+      flowWarningsToggle.textContent = warningsOpen ? "Hide" : "Show";
 
       const solvers = JSON.stringify(flow.solvers);
       if (solvers !== lastSolvers) {
@@ -527,6 +655,14 @@
     flowRun.addEventListener("click", () => {
       runFlow();
     });
+
+    flowWarningsToggle.addEventListener("click", () => {
+      warningsOpen = !warningsOpen;
+      flowWarnings.hidden = !warningsOpen;
+      flowWarningsToggle.textContent = warningsOpen ? "Hide" : "Show";
+    });
+
+    viewer.addEventListener("load", watchHover);
 
     oxygenLoad.addEventListener("click", () => {
       loadSelected();
