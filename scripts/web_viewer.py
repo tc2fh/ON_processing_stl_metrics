@@ -1146,7 +1146,7 @@ def serve(
     # exists now; later loops (subprocesses, for example a test's browser) need the policy they had
     asyncio.set_event_loop_policy(policy)
     server = neuroglancer.server.global_server
-    app = App(viewer, "NetFlow viewer")
+    app = App(viewer, "NetFlow viewer" if network_file is not None else "Imaris viewer")
     app.files = files
     shown: list[Shown] = [layer for index, ims in enumerate(files) for layer in ims_layers(ims, index >= len(images))]
     shown += [(name, surface_layer(mesh.vertices, mesh.faces), True, None) for name, mesh in surfaces]

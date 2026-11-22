@@ -471,9 +471,9 @@ def test_a_viewer_of_imaris_files_alone_shows_their_layers_and_cache(tmp_path: P
         assert [line.split(":")[0] for line in app.panel["imaging"]["files"]] == ["image.ims", "labels.ims"]
         wait(lambda: app.panel["imaging"]["cache"].startswith("Cache: "))
         state = app.viewer.state
-        assert [layer.name for layer in state.layers] == ["image: channel 0", "image: channel 1", "labels: labels"]
+        assert [layer.name for layer in state.layers] == ["channel 0: image", "channel 1: image", "labels: labels"]
         assert [layer.type for layer in state.layers] == ["image", "image", "segmentation"]
-        translation = np.array(state.layers["image: channel 0"].source[0].transform.matrix)[:, 3]
+        translation = np.array(state.layers["channel 0: image"].source[0].transform.matrix)[:, 3]
         level = app.files[0].level(0, 0)
         assert np.allclose(translation * level.scale, app.files[0].extent_min)
         assert request(url)[0] == 200

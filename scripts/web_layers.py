@@ -465,7 +465,7 @@ def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
         volume = ImsVolume(ims, 0, labels=True)
         source = neuroglancer.LayerDataSource(volume, transform=volume.placement,
                                               subsources={"bounds": False, "meshes": False})  # fmt: skip
-        return [(f"{ims.path.stem}: labels", neuroglancer.SegmentationLayer(source=source), True, None)]
+        return [(f"labels: {ims.path.stem}", neuroglancer.SegmentationLayer(source=source), True, None)]
     shown = []
     for channel, info in enumerate(ims.channels):
         volume = ImsVolume(ims, channel, labels=False)
@@ -484,7 +484,7 @@ def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
             source=served(volume, volume.placement), shader=shader, blend="additive", opacity=1.0,
             volume_rendering_mode="max" if channel == 0 else False,  # napari renders the first channel in 3D too
         )
-        shown.append((f"{ims.path.stem}: {info.name}", layer, True, None))
+        shown.append((f"{info.name}: {ims.path.stem}", layer, True, None))  # the channel first: the list cuts names
     return shown
 
 
