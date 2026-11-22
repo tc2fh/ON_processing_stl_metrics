@@ -423,12 +423,34 @@ class ImsVolume(neuroglancer.LocalVolume):
         raise ValueError("Invalid data format requested.")
 
 
+def channel_range(ims: ImsFile, channel: int) -> tuple[float, float]:
+    """Take a channel's colour range from the data, as one would set the contrast by hand: the 1st and 99.9th
+    percentile of its non-zero voxels at the coarsest level (zero is the padding and the background outside the
+    sample).
+
+    Args:
+        ims: The open file.
+        channel: Channel index.
+
+    Returns:
+        (low, high) intensities, or the file's color_range when the level has no non-zero voxel or both percentiles
+        are equal.
+    """
+    level = np.asarray(ims.level(channel, ims.levels - 1))
+    values = level[level != 0]
+    if values.size:
+        low, high = (float(v) for v in np.percentile(values, [1.0, 99.9]))
+        if low != high:
+            return low, high
+    return ims.channels[channel].color_range
+
+
 def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
     """Build the layers of an Imaris file as the napari viewer shows it: one additive image layer per channel in the
-    file's colour and colour range, or one label layer (2D views only: meshing a label volume would need all of it in
-    memory). Chunks are flat (2D views read planes, not cubes: 16 times less data on the real files), and the 3D view
-    shows the slices; volume rendering (neuroglancer's Rendering tab of a layer) doubled the first load over a
-    200 ms link, so it is left to the user.
+    file's colour and a colour range taken from the data (channel_range), or one label layer (2D views only: meshing a
+    label volume would need all of it in memory). Chunks are flat (2D views read planes, not cubes: 16 times less data
+    on the real files), and the 3D view shows the slices; volume rendering (neuroglancer's Rendering tab of a layer)
+    doubled the first load over a 200 ms link, so it is left to the user.
 
     Args:
         ims: The open file.
@@ -448,7 +470,7 @@ def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
         dtype = np.dtype(volume.data.dtype)
         top = float(np.iinfo(dtype).max) if dtype.kind in "iu" else float(info.color_range[1])
         colour = hex_colours(np.array([info.color]))[0]
-        low, high = (float(v) for v in info.color_range)
+        low, high = channel_range(ims, channel)
         shader = (
             f"#uicontrol invlerp normalized(range=[{low!r}, {high!r}], window=[0, {top!r}])\n"
             f'#uicontrol vec3 color color(default="{colour}")\n'

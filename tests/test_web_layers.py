@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import h5py
 import matplotlib
 import netflow
 import neuroglancer
@@ -14,7 +15,9 @@ import numpy as np
 import pytest
 
 import scripts.web_layers as w
+from scripts.ims_io import ImsFile
 from scripts.viewer_core import QUANTITIES, VERTICES_PER_TUBE
+from tests.test_ims_io import write_ims
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -184,3 +187,51 @@ def test_surface_and_skeleton_layers() -> None:
     assert sum(len(decoded(source, key)[0]) for key in source.meshes) == 3 * VERTICES_PER_TUBE
     assert bar["label"] == "skeleton radius [um]"
     assert bar["low"] < bar["high"]
+
+
+def test_channel_range_takes_the_percentiles_of_the_coarsest_level(tmp_path: Path) -> None:
+    """channel_range is the 1st and 99.9th percentile of the coarsest true level's non-zero voxels."""
+    path = tmp_path / "percentiles.ims"
+    truth = write_ims(path)
+    ims = ImsFile(path)
+    try:
+        for channel in range(len(ims.channels)):
+            values = truth[ims.levels - 1, channel]
+            expected = np.percentile(values[values != 0], [1.0, 99.9])
+            assert w.channel_range(ims, channel) == pytest.approx(tuple(expected))
+    finally:
+        ims.close()
+
+
+def test_channel_range_falls_back_to_the_file_range(tmp_path: Path) -> None:
+    """A coarsest level without non-zero voxels falls back to the file's color_range."""
+    path = tmp_path / "zeros.ims"
+    write_ims(path)
+    coarsest = 2
+    with h5py.File(path, "r+") as file:
+        file[f"DataSet/ResolutionLevel {coarsest}/TimePoint 0/Channel 1/Data"][...] = 0
+    ims = ImsFile(path)
+    try:
+        assert ims.channels[1].color_range == (10.0, 3500.0)
+        assert w.channel_range(ims, 1) == ims.channels[1].color_range
+        assert w.channel_range(ims, 0) != ims.channels[0].color_range
+    finally:
+        ims.close()
+
+
+def test_ims_layers_shaders_carry_the_data_range(tmp_path: Path) -> None:
+    """Every image layer of ims_layers has the invlerp range that channel_range gives."""
+    path = tmp_path / "shaders.ims"
+    write_ims(path)
+    ims = ImsFile(path)
+    try:
+        ranges = [w.channel_range(ims, channel) for channel in range(len(ims.channels))]
+        shown = w.ims_layers(ims, labels=False)
+        assert len(shown) == len(ranges)
+        for (_, layer, _, _), (low, high) in zip(shown, ranges, strict=True):
+            found = re.search(r"range=\[([^,]+), ([^\]]+)\]", layer.shader)
+            assert found is not None
+            assert (float(found.group(1)), float(found.group(2))) == (low, high)
+            assert "window=[0, " in layer.shader
+    finally:
+        ims.close()
