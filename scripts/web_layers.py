@@ -449,8 +449,9 @@ def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
     """Build the layers of an Imaris file as the napari viewer shows it: one additive image layer per channel in the
     file's colour and a colour range taken from the data (channel_range), or one label layer (2D views only: meshing a
     label volume would need all of it in memory). Chunks are flat (2D views read planes, not cubes: 16 times less data
-    on the real files), and the 3D view shows the slices; volume rendering (neuroglancer's Rendering tab of a layer)
-    doubled the first load over a 200 ms link, so it is left to the user.
+    on the real files). As napari, the 3D view volume-renders the first channel (maximum projection, at the coarse
+    level neuroglancer picks; dark voxels see-through): 6 s more first load over a 200 ms link on the 329 GB file,
+    where all channels doubled it.
 
     Args:
         ims: The open file.
@@ -474,10 +475,14 @@ def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
         shader = (
             f"#uicontrol invlerp normalized(range=[{low!r}, {high!r}], window=[0, {top!r}])\n"
             f'#uicontrol vec3 color color(default="{colour}")\n'
-            "void main() {\n  emitRGB(color * normalized());\n}\n"
+            # in the 3D view's volume rendering dark voxels are see-through, so the vessels behind keep their colours
+            "void main() {\n  float n = normalized();\n"
+            "  if (VOLUME_RENDERING) { emitRGBA(vec4(color * n, n)); } else { emitRGB(color * n); }\n}\n"
         )
-        layer = neuroglancer.ImageLayer(source=served(volume, volume.placement), shader=shader, blend="additive",
-                                        opacity=1.0)  # fmt: skip
+        layer = neuroglancer.ImageLayer(
+            source=served(volume, volume.placement), shader=shader, blend="additive", opacity=1.0,
+            volume_rendering_mode="max" if channel == 0 else False,  # napari renders the first channel in 3D too
+        )
         shown.append((f"{ims.path.stem}: {info.name}", layer, True, None))
     return shown
 
