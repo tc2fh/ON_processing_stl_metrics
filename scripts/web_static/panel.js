@@ -1,4 +1,4 @@
-/* Live control panel: renders state pushed over SSE and posts load requests. */
+/* Live control panel: renders flow and oxygen state pushed over SSE and posts actions. */
 (() => {
   "use strict";
 
@@ -8,23 +8,37 @@
   function start() {
     const HIDDEN_KEY = "oxygen-panel-hidden";
     const CONNECTION_LOST = "Connection lost, reconnecting...";
+    const DETAILS_HINT = "Click a vessel in the viewer to show its details.";
     const panel = document.getElementById("panel");
     const showButton = document.getElementById("show");
     const toggleButton = document.getElementById("toggle");
     const viewer = document.getElementById("viewer");
     const title = document.getElementById("title");
-    const select = document.getElementById("result");
-    const loadButton = document.getElementById("load");
-    const statusLine = document.getElementById("status");
-    const convergence = document.getElementById("convergence");
     const colorbars = document.getElementById("colorbars");
-    const summary = document.getElementById("summary");
+    const flowSection = document.getElementById("flow");
+    const flowSummary = document.getElementById("flow-summary");
+    const flowStatus = document.getElementById("flow-status");
+    const flowSolver = document.getElementById("flow-solver");
+    const flowViscosity = document.getElementById("flow-viscosity");
+    const flowPhase = document.getElementById("flow-phase");
+    const flowHematocrit = document.getElementById("flow-hematocrit");
+    const flowRun = document.getElementById("flow-run");
+    const flowDetails = document.getElementById("flow-details");
+    const oxygenSection = document.getElementById("oxygen");
+    const oxygenSelect = document.getElementById("oxygen-result");
+    const oxygenLoad = document.getElementById("oxygen-load");
+    const oxygenStatus = document.getElementById("oxygen-status");
+    const oxygenConvergence = document.getElementById("oxygen-convergence");
+    const oxygenSummary = document.getElementById("oxygen-summary");
 
     let state = null;
     let viewerSet = false;
     let disconnected = false;
-    let localError = "";
-    let lastResults = "";
+    let flowLocalError = "";
+    let oxygenLocalError = "";
+    let lastSolvers = null;
+    let lastFlow = null;
+    let lastResults = null;
     let lastCurrent = null;
 
     /** Read the saved hidden flag, tolerating unavailable localStorage.
@@ -104,26 +118,158 @@
       return block;
     }
 
-    /** Show the error, progress or connection message in the status line.
+    /** Show a section's error, progress or connection message in its status line.
+     * @param {HTMLElement} line - The section's status line.
+     * @param {object|null} section - The section's state, or null when hidden.
+     * @param {string} localError - The error of the section's last refused action, or "".
      * @returns {void}
      */
-    function renderStatus() {
+    function renderStatus(line, section, localError) {
       let message = "";
       let isError = false;
-      if (disconnected) {
-        message = CONNECTION_LOST;
-      } else if (localError) {
+      if (localError) {
         message = localError;
         isError = true;
-      } else if (state && state.error) {
-        message = state.error;
+      } else if (section && section.error) {
+        message = section.error;
         isError = true;
-      } else if (state && state.status) {
-        message = state.status;
+      } else if (section && section.status) {
+        message = section.status;
+      } else if (disconnected) {
+        message = CONNECTION_LOST;
       }
-      statusLine.textContent = message;
-      statusLine.classList.toggle("error", isError);
-      statusLine.hidden = message === "";
+      line.textContent = message;
+      line.classList.toggle("error", isError);
+      line.hidden = message === "";
+    }
+
+    /** Render the blood flow section and hide it when the state has no flow data.
+     * @param {object|null} flow - The blood flow section state, or null when hidden.
+     * @returns {void}
+     */
+    function renderFlow(flow) {
+      if (!flow) {
+        flowSection.hidden = true;
+        lastSolvers = null;
+        lastFlow = null;
+        return;
+      }
+      flowSection.hidden = false;
+
+      flowSummary.textContent = flow.summary;
+      flowSummary.hidden = flow.summary === "";
+      flowSummary.classList.toggle("warning", flow.not_converged === true);
+
+      const solvers = JSON.stringify(flow.solvers);
+      if (solvers !== lastSolvers) {
+        // rebuilt only when the list changes, so an open drop-down survives other updates
+        const kept = flowSolver.value;
+        flowSolver.replaceChildren();
+        for (const name of flow.solvers) {
+          const option = document.createElement("option");
+          option.value = name;
+          option.textContent = name;
+          flowSolver.appendChild(option);
+        }
+        flowSolver.value = flow.solvers.includes(kept) ? kept : flow.solver;
+        lastSolvers = solvers;
+      }
+
+      // a control follows the state only when that field changed, so unsent edits survive
+      if (lastFlow === null || flow.solver !== lastFlow.solver) {
+        flowSolver.value = flow.solver;
+      }
+      if (lastFlow === null || flow.viscosity !== lastFlow.viscosity) {
+        flowViscosity.checked = flow.viscosity;
+      }
+      if (lastFlow === null || flow.phase_separation !== lastFlow.phase_separation) {
+        flowPhase.checked = flow.phase_separation;
+      }
+      if (lastFlow === null || flow.hematocrit !== lastFlow.hematocrit) {
+        flowHematocrit.value = String(flow.hematocrit);
+      }
+      lastFlow = {
+        solver: flow.solver,
+        viscosity: flow.viscosity,
+        phase_separation: flow.phase_separation,
+        hematocrit: flow.hematocrit,
+      };
+
+      if (flow.running) {
+        flowLocalError = "";
+      }
+      flowSolver.disabled = flow.running;
+      flowViscosity.disabled = flow.running;
+      flowPhase.disabled = flow.running;
+      flowHematocrit.disabled = flow.running;
+      flowRun.disabled = false;
+      flowRun.textContent = flow.running ? "Cancel" : "Run";
+
+      if (flow.details === "") {
+        flowDetails.textContent = DETAILS_HINT;
+        flowDetails.classList.add("hint");
+      } else {
+        flowDetails.textContent = flow.details;
+        flowDetails.classList.remove("hint");
+      }
+
+      renderStatus(flowStatus, flow, flowLocalError);
+    }
+
+    /** Render the oxygen section and hide it when the state has no oxygen data.
+     * @param {object|null} oxygen - The oxygen section state, or null when hidden.
+     * @returns {void}
+     */
+    function renderOxygen(oxygen) {
+      if (!oxygen) {
+        oxygenSection.hidden = true;
+        lastResults = null;
+        lastCurrent = null;
+        return;
+      }
+      oxygenSection.hidden = false;
+
+      const results = JSON.stringify(oxygen.results);
+      if (results !== lastResults) {
+        // rebuilt only when the list changes, so an open drop-down survives other updates
+        const kept = oxygenSelect.value;
+        oxygenSelect.replaceChildren();
+        for (const name of oxygen.results) {
+          const option = document.createElement("option");
+          option.value = name;
+          option.textContent = name;
+          oxygenSelect.appendChild(option);
+        }
+        if (oxygen.results.length === 0) {
+          const option = document.createElement("option");
+          option.textContent = "No results found";
+          option.disabled = true;
+          oxygenSelect.appendChild(option);
+        }
+        oxygenSelect.value = oxygen.results.includes(kept)
+          ? kept
+          : oxygen.current || oxygen.results[0] || "";
+        lastResults = results;
+      }
+      if (oxygen.current !== lastCurrent && oxygen.current !== null && oxygen.results.includes(oxygen.current)) {
+        oxygenSelect.value = oxygen.current;
+      }
+      lastCurrent = oxygen.current;
+      if (oxygen.busy) {
+        oxygenLocalError = "";
+      }
+
+      oxygenSelect.disabled = oxygen.busy;
+      oxygenLoad.disabled = oxygen.busy;
+      oxygenLoad.textContent = oxygen.busy ? "Loading..." : "Load";
+
+      oxygenConvergence.textContent = "NOT CONVERGED: do not interpret these values";
+      oxygenConvergence.hidden = oxygen.converged !== false;
+
+      oxygenSummary.textContent = oxygen.summary;
+      oxygenSummary.hidden = oxygen.summary === "";
+
+      renderStatus(oxygenStatus, oxygen, oxygenLocalError);
     }
 
     /** Render the whole panel from one server state object.
@@ -138,67 +284,27 @@
       }
       title.textContent = next.title;
 
-      const results = JSON.stringify(next.results);
-      if (results !== lastResults) {
-        // rebuilt only when the list changes, so an open drop-down survives other updates
-        const kept = select.value;
-        select.replaceChildren();
-        for (const name of next.results) {
-          const option = document.createElement("option");
-          option.value = name;
-          option.textContent = name;
-          select.appendChild(option);
-        }
-        if (next.results.length === 0) {
-          const option = document.createElement("option");
-          option.textContent = "No results found";
-          option.disabled = true;
-          select.appendChild(option);
-        }
-        select.value = next.results.includes(kept) ? kept : next.current || next.results[0] || "";
-        lastResults = results;
-      }
-      if (next.current !== lastCurrent && next.current !== null && next.results.includes(next.current)) {
-        select.value = next.current;
-      }
-      lastCurrent = next.current;
-      if (next.busy) {
-        localError = "";
-      }
-
-      select.disabled = next.busy;
-      loadButton.disabled = next.busy;
-      loadButton.textContent = next.busy ? "Loading..." : "Load";
-
-      convergence.textContent = "NOT CONVERGED: do not interpret these values";
-      convergence.hidden = next.converged !== false;
-
       colorbars.replaceChildren();
       for (const bar of next.colorbars) {
         colorbars.appendChild(renderColorbar(bar));
       }
       colorbars.hidden = next.colorbars.length === 0;
 
-      summary.textContent = next.summary;
-      summary.hidden = next.summary === "";
-
-      renderStatus();
+      renderFlow(next.flow);
+      renderOxygen(next.oxygen);
     }
 
-    /** POST the selected result name and show any immediate load failure.
-     * @returns {Promise<void>} Resolves when the request has been handled.
+    /** POST a JSON action and return its error text, or an empty string on success.
+     * @param {string} url - The relative action URL.
+     * @param {object} body - The JSON body to send.
+     * @returns {Promise<string>} Resolves with the error message, or "" on success.
      */
-    async function loadSelected() {
-      const name = select.value;
-      if (!name) {
-        return;
-      }
-      localError = "";
+    async function postAction(url, body) {
       try {
-        const response = await fetch("api/load", {
+        const response = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name }),
+          body: JSON.stringify(body),
         });
         let payload = null;
         try {
@@ -207,15 +313,57 @@
           payload = null;
         }
         if (!response.ok) {
-          localError = payload && payload.error ? payload.error : `Load failed (HTTP ${response.status})`;
-          renderStatus();
-        } else if (payload && payload.error) {
-          localError = payload.error;
-          renderStatus();
+          return payload && payload.error ? payload.error : `Request failed (HTTP ${response.status})`;
         }
+        if (payload && payload.error) {
+          return payload.error;
+        }
+        return "";
       } catch (error) {
-        localError = "Load failed: network error";
-        renderStatus();
+        return "Request failed: network error";
+      }
+    }
+
+    /** Run or cancel blood flow with the current control values.
+     * @returns {Promise<void>} Resolves when the request has been handled.
+     */
+    async function runFlow() {
+      const flow = state ? state.flow : null;
+      if (!flow) {
+        return;
+      }
+      flowLocalError = "";
+      let error = "";
+      if (flow.running) {
+        error = await postAction("api/flow/cancel", {});
+      } else {
+        const value = Number(flowHematocrit.value);
+        error = await postAction("api/flow/run", {
+          solver: flowSolver.value,
+          viscosity: flowViscosity.checked,
+          phase_separation: flowPhase.checked,
+          hematocrit: Number.isFinite(value) ? value : flow.hematocrit,
+        });
+      }
+      if (error) {
+        flowLocalError = error;
+        renderStatus(flowStatus, state && state.flow, flowLocalError);
+      }
+    }
+
+    /** POST the selected oxygen result name and show any immediate load failure.
+     * @returns {Promise<void>} Resolves when the request has been handled.
+     */
+    async function loadSelected() {
+      const name = oxygenSelect.value;
+      if (!name) {
+        return;
+      }
+      oxygenLocalError = "";
+      const error = await postAction("api/oxygen/load", { name });
+      if (error) {
+        oxygenLocalError = error;
+        renderStatus(oxygenStatus, state && state.oxygen, oxygenLocalError);
       }
     }
 
@@ -230,7 +378,11 @@
       storePanelHidden(false);
     });
 
-    loadButton.addEventListener("click", () => {
+    flowRun.addEventListener("click", () => {
+      runFlow();
+    });
+
+    oxygenLoad.addEventListener("click", () => {
       loadSelected();
     });
 
@@ -244,7 +396,8 @@
     events.onerror = () => {
       if (events.readyState !== EventSource.OPEN) {
         disconnected = true;
-        renderStatus();
+        renderStatus(flowStatus, state && state.flow, flowLocalError);
+        renderStatus(oxygenStatus, state && state.oxygen, oxygenLocalError);
       }
     };
   }

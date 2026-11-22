@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Web viewer of whole-tree oxygen results: neuroglancer for the views and a small control panel, in one process.
+"""Web viewer of vessel networks, blood flow and oxygen results: neuroglancer for the views and a control panel.
 
-The neuroglancer Python server (tornado, bound to 127.0.0.1 only) serves the neuroglancer client, its python:// data
-sources and, through handlers added to its own application, the panel: the page /app/TOKEN/ (TOKEN is the viewer's
-random token, so the URL is the only key) shows neuroglancer in an iframe beside the panel. The panel receives its whole
-state as Server-Sent Events whenever it changes and asks for a result with one POST; loading runs on a worker thread
-and swaps the "whole tree ..." layers in one state transaction. Rotating, zooming and slicing run in the browser
-without round trips, so the viewer stays usable over a slow, high-latency link (for example a tunnel to this port).
+The web counterpart of scripts/view_netflow_napari.py. One process: the neuroglancer Python server (tornado, bound to
+127.0.0.1 only) serves the neuroglancer client, its python:// data sources and, through routes added to its own
+application, the panel page /app/TOKEN/ (TOKEN is the viewer's token, so the URL is the only key), which shows
+neuroglancer in an iframe beside the panel. The panel receives its whole state as Server-Sent Events whenever it
+changes and acts through small POSTs. Rotating, zooming and slicing run in the browser without round trips, so the
+viewer stays usable over a slow, high-latency link (for example a tunnel to this port).
 
-Usage: python -m scripts.web_viewer --network TREE/Network.dat [--result OUT.npz] [--port 8800] [--token TOKEN]
-The results offered are the .npz files in TREE/whole_tree_results (written by scripts.oxygen_whole_tree) and the ones
-named with --result.
+Panel sections: "Blood flow" shows the network's flow solution (one tube layer per quantity, of which one is visible
+at a time, boundary nodes and node pressures), describes the vessel clicked in the viewer and re-runs the simulation
+in a separate, killable process (scripts.solver_worker); "Oxygen: whole tree" shows a saved result of
+scripts.oxygen_whole_tree (the .npz files in TREE/whole_tree_results and the ones named with --result). Colour bars of
+the visible layers sit above both; the PO2 layers share one.
+
+Usage: python -m scripts.web_viewer --network TREE/Network.dat [--params RheolParams.dat] [--solver sor|direct]
+    [--mesh STL]... [--skeleton SWC]... [--result OUT.npz]... [--port 8800] [--token TOKEN]
 """
 
 from __future__ import annotations
@@ -18,9 +23,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import concurrent.futures
+import dataclasses
 import json
+import os
+import pickle
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[1]
@@ -30,22 +43,40 @@ if str(WORKSPACE) not in sys.path:
 import netflow
 import neuroglancer
 import neuroglancer.server
+import numpy as np
 import tornado.iostream
 import tornado.web
 
-from scripts.viewer_core import check_tree, tree_summary
+from scripts.viewer_core import (
+    QUANTITIES,
+    check_tree,
+    describe_segment,
+    spawn,
+    terminate,
+    tree_summary,
+)
 from scripts.web_layers import (
-    PO2_BAR,
-    SOURCE_BAR,
+    NODE_BAR,
     TREE_PREFIX,
+    UM,
+    Shown,
     colour_table,
+    flow_layers,
     hex_colours,
+    skeleton_layer,
+    surface_layer,
     whole_tree_layers,
 )
 
 STATIC = Path(__file__).resolve().parent / "web_static"
 TREE_FOLDER = "whole_tree_results"  # next to the tree's Network.dat (as in scripts.oxygen_napari)
 KEEPALIVE_SECONDS = 15.0  # an idle event stream gets a comment line this often, so proxies keep it open
+CLICK_PIXELS = 3.0  # a click this many pixels of a 2D view outside a vessel wall still picks it
+WARNING_LINES, WARNING_WIDTH = 3, 160  # the most solver warnings (and characters of each) a flow summary shows
+FLOW_NAMES = [name for _, name, _ in QUANTITIES]
+FLOW_LAYERS = (*FLOW_NAMES, "boundary nodes", NODE_BAR)
+VIEW_PIXELS = 600  # the network's longest side spans this many pixels of a 2D view at the start
+OUTDATED = "OUTDATED: the NetFlow result has changed since this result was shown."
 
 
 class Compress(tornado.web.GZipContentEncoding):
@@ -78,50 +109,160 @@ class Compress(tornado.web.GZipContentEncoding):
         return ctype == "application/octet-stream" or super()._compressible_type(ctype)
 
 
-class App:
-    """One viewer: the neuroglancer viewer, the network, the results on offer and the panel state.
+class WorkerRun:
+    """One job of scripts.solver_worker at a time in a separate process, fed and read through files in a fresh temp
+    folder; a thread waits for it, so nothing blocks. The process dies with the viewer (scripts.viewer_core.spawn),
+    and the folder (also the solver's own TEMP) is deleted after the run ended in any way."""
 
-    The panel state is changed under `lock` by any thread; `publish` then wakes every event stream on the server's
-    event loop. At most one load runs at a time.
-    """
-
-    def __init__(self, viewer: neuroglancer.Viewer, network: netflow.Network, results: dict[str, Path]) -> None:
-        """Set up an empty panel.
-
-        Args:
-            viewer: The neuroglancer viewer (its server runs).
-            network: The network every result must belong to.
-            results: Offered result files by the name shown in the panel.
+    def __init__(self) -> None:
+        """Create an idle runner.
 
         Returns:
             None.
         """
-        self.viewer, self.network, self.results = viewer, network, results
-        self.loop = neuroglancer.server.global_server.loop
         self.lock = threading.Lock()
-        self.version = 0
-        self.listeners: set[asyncio.Event] = set()  # one per open event stream, used on the event loop only
-        self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        self.limits: dict[str, float | None] = {"inlet": None, "source": None}
-        self.panel = {
-            "title": "Oxygen: whole tree", "viewer_url": f"/v/{viewer.token}/", "results": list(results),
-            "current": None, "busy": False, "status": "", "error": "", "converged": None, "summary": "",
-            "colorbars": [],
-        }  # fmt: skip
-        viewer.shared_state.add_changed_callback(self.follow_visibility)
+        self.process: subprocess.Popen | None = None
+        self.job: int | None = None
+        self.cancelled = False
 
-    def update(self, **fields: object) -> None:
-        """Change panel fields and wake the event streams if anything changed.
+    def start(
+        self, kind: str, arguments: tuple, tick: Callable[[int], None], done: Callable[[object, str], None]
+    ) -> str:
+        """Start a job unless one runs.
 
         Args:
-            **fields: New values of panel state fields.
+            kind: Job kind of scripts.solver_worker ("netflow", "oxygen", "whole_tree").
+            arguments: Its picklable arguments.
+            tick: Called about every second while the job runs, with the elapsed whole seconds (waiting thread).
+            done: Called once when the job ended, with (outcome, "") on success, (None, one-line error) on failure
+                and (None, "") when cancelled (waiting thread).
+
+        Returns:
+            "" if the job runs, else why not.
+        """
+        with self.lock:
+            if self.process is not None:
+                return "a run is in progress"
+            folder = Path(tempfile.mkdtemp(prefix=f"{kind}_"))
+            command = [sys.executable, "-m", "scripts.solver_worker", str(folder / "job.pkl"),
+                       str(folder / "result.pkl")]  # fmt: skip
+            try:
+                (folder / "tmp").mkdir()
+                with open(folder / "job.pkl", "wb") as file:
+                    pickle.dump((kind, arguments), file)
+                environment = {**os.environ, "TEMP": str(folder / "tmp"), "TMP": str(folder / "tmp")}
+                with open(folder / "stderr.txt", "wb") as errors:
+                    self.process, self.job = spawn(
+                        command, cwd=WORKSPACE, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=errors,
+                    )  # fmt: skip
+            except Exception as error:  # noqa: BLE001 - whatever fails here must become a message
+                shutil.rmtree(folder, ignore_errors=True)
+                return f"the solver could not be started: {error}"
+            self.cancelled = False
+            threading.Thread(target=self.wait, args=(folder, tick, done), daemon=True).start()
+            return ""
+
+    def wait(self, folder: Path, tick: Callable[[int], None], done: Callable[[object, str], None]) -> None:
+        """Wait for the process, then take over its result, error or death and clean up (waiting thread).
+
+        Args:
+            folder: The run's temp folder.
+            tick: See start.
+            done: See start.
+
+        Returns:
+            None.
+        """
+        started, process = time.monotonic(), self.process
+        while True:
+            try:
+                code = process.wait(timeout=1.0)
+                break
+            except subprocess.TimeoutExpired:
+                tick(int(time.monotonic() - started))
+        outcome, error = None, ""
+        if not self.cancelled:
+            try:
+                with open(folder / "result.pkl", "rb") as file:
+                    succeeded, payload = pickle.load(file)  # written by the worker into this run's own folder
+                outcome, error = (payload, "") if succeeded else (None, f"Run failed: {payload[1]}")
+            except FileNotFoundError:
+                lines = (folder / "stderr.txt").read_text(errors="replace").strip().splitlines()
+                error = f"Run failed: solver process exited with code {code}" + (f": {lines[-1]}" if lines else "")
+            except Exception as problem:  # noqa: BLE001 - an unreadable result must end the run with a message
+                error = f"Run failed: the result could not be read: {problem}"
+        with self.lock:
+            job, self.process, self.job = self.job, None, None
+        terminate(process, job)  # its descendants too, and closes the job handle
+        for _ in range(100):  # a dying process may hold a file for a moment
+            shutil.rmtree(folder, ignore_errors=True)
+            if not folder.exists():
+                break
+            time.sleep(0.05)
+        done(outcome, error)
+
+    def cancel(self) -> None:
+        """Kill the running job, if any; its done callback then reports the cancellation.
 
         Returns:
             None.
         """
         with self.lock:
-            changed = any(self.panel[key] != value for key, value in fields.items())
-            self.panel.update(fields)
+            if self.process is not None:
+                self.cancelled = True
+                self.process.kill()
+
+
+class App:
+    """One viewer: the neuroglancer viewer and the panel state.
+
+    The panel state is changed under `lock` by any thread; every change wakes the event streams on the server's
+    event loop. Layers are replaced in single state transactions (replace), and every neuroglancer state change
+    updates the colour bars of the visible layers (follow_state). A click in the viewer describes the vessel under
+    the mouse (pick).
+    """
+
+    def __init__(self, viewer: neuroglancer.Viewer, title: str) -> None:
+        """Set up an empty panel.
+
+        Args:
+            viewer: The neuroglancer viewer (its server runs).
+            title: Panel title.
+
+        Returns:
+            None.
+        """
+        self.viewer, self.loop = viewer, neuroglancer.server.global_server.loop
+        self.lock = threading.Lock()
+        self.version = 0
+        self.listeners: set[asyncio.Event] = set()  # one per open event stream, used on the event loop only
+        self.bars: dict[str, dict] = {}  # the colour bar of every layer that has one, by layer name
+        self.visible: set[str] = set()
+        self.flow: FlowSection | None = None
+        self.oxygen: OxygenSection | None = None
+        self.panel = {
+            "title": title, "viewer_url": f"/v/{viewer.token}/", "colorbars": [], "flow": None, "oxygen": None
+        }  # fmt: skip
+        viewer.shared_state.add_changed_callback(self.follow_state)
+        viewer.actions.add("pick-vessel", self.pick)
+        with viewer.config_state.txn() as config:
+            config.input_event_bindings.data_view["click0"] = "pick-vessel"
+
+    def update(self, section: str | None, **fields: object) -> None:
+        """Change panel fields and wake the event streams if anything changed.
+
+        Args:
+            section: "flow" or "oxygen" for fields of that section, None for top-level fields.
+            **fields: New values.
+
+        Returns:
+            None.
+        """
+        with self.lock:
+            target = self.panel if section is None else self.panel[section]
+            changed = any(target[key] != value for key, value in fields.items())
+            target.update(fields)
             self.version += changed
         if changed:
             self.loop.call_soon_threadsafe(lambda: [event.set() for event in self.listeners])
@@ -135,28 +276,233 @@ class App:
         with self.lock:
             return self.version, json.dumps(self.panel)
 
-    def follow_visibility(self) -> None:
-        """Show the colour bars of the visible layers: one PO2 bar for all PO2 layers (tissue, vessels, tips) and the
-        capillary source bar. Called on every neuroglancer state change, so it reads the raw state only.
+    def replace(self, old: Callable[[str], bool], shown: list[Shown]) -> None:
+        """Replace layers in one state transaction: the new ones take the place of the first layer whose name passes
+        `old` (or go to the end), those layers go, and a new layer named like a removed one keeps its visibility.
+
+        Args:
+            old: Tells whether a layer (by name) goes.
+            shown: The new layers.
 
         Returns:
             None.
         """
-        shown = {
+        with self.viewer.txn() as state:
+            kept = list(state.layers)
+            visible = {layer.name: layer.visible is not False for layer in kept}
+            place = next((i for i, layer in enumerate(kept) if old(layer.name)), len(kept))
+            new = [neuroglancer.ManagedLayer(name, layer, visible=visible.get(name, shown_visible))
+                   for name, layer, shown_visible, _ in shown]  # fmt: skip
+            state.layers.clear()
+            state.layers.extend(
+                [layer for layer in kept[:place] if not old(layer.name)] + new
+                + [layer for layer in kept[place:] if not old(layer.name)]
+            )
+        self.bars = {name: bar for name, bar in self.bars.items() if not old(name)}
+        self.bars.update({name: bar for name, _, _, bar in shown if bar is not None})
+        self.follow_state()
+
+    def follow_state(self) -> None:
+        """Keep at most one flow quantity layer visible (the one shown last) and show the colour bars of the visible
+        layers in layer order, one per label (the PO2 layers share one). Called on every neuroglancer state change,
+        so it reads the raw state only.
+
+        Returns:
+            None.
+        """
+        names = [
             layer.get("name", "") for layer in self.viewer.shared_state.raw_state.get("layers", [])
             if layer.get("visible", True)
+        ]  # fmt: skip
+        quantities = [name for name in names if name in FLOW_NAMES]
+        if len(quantities) > 1:
+            keep = next((name for name in quantities if name not in self.visible), quantities[0])
+            self.loop.call_soon_threadsafe(self.hide, [name for name in quantities if name != keep])
+        self.visible = set(names)
+        bars, labels = [], set()
+        for name in names:
+            bar = self.bars.get(name)
+            if bar is not None and bar["label"] not in labels:
+                labels.add(bar["label"])
+                stops = hex_colours(colour_table(bar["table"]))
+                bars.append({"label": bar["label"], "low": bar["low"], "high": bar["high"], "stops": stops})
+        self.update(None, colorbars=bars)
+
+    def hide(self, names: list[str]) -> None:
+        """Hide layers (event loop, after the state change that made them visible).
+
+        Args:
+            names: Layer names.
+
+        Returns:
+            None.
+        """
+        with self.viewer.txn() as state:
+            for layer in state.layers:
+                if layer.name in names:
+                    layer.visible = False
+
+    def pick(self, action: neuroglancer.viewer_config_state.ActionState) -> None:
+        """Describe the vessel clicked in the viewer in the flow section (neuroglancer action, event loop).
+
+        Args:
+            action: The action state: mouse position in global coordinates and the viewer state.
+
+        Returns:
+            None.
+        """
+        position = action.mouse_voxel_coordinates
+        if self.flow is None or position is None:
+            return
+        um = np.array(action.viewer_state.dimensions.scales, dtype=float) / 1e-6  # um per global unit
+        tolerance = CLICK_PIXELS * float(action.viewer_state.cross_section_scale or 1.0) * float(um.max())
+        self.flow.pick(np.asarray(position, dtype=float) * um, tolerance)
+
+
+class FlowSection:
+    """The "Blood flow" section: layers and summary of the shown flow result, clicked vessel details, re-runs."""
+
+    def __init__(
+        self, app: App, network: netflow.Network, params: netflow.RheolParams, solver: str, result: netflow.FlowResult
+    ) -> None:
+        """Show a first result.
+
+        Args:
+            app: The App.
+            network: The network (um).
+            params: Rheology parameters that initialise the controls.
+            solver: Solver that produced the result, "sor" or "direct".
+            result: Simulation result of the network with these parameters.
+
+        Returns:
+            None.
+        """
+        self.app, self.network, self.params, self.run = app, network, params, WorkerRun()
+        app.panel["flow"] = {
+            "solvers": ["sor", "direct"], "solver": solver, "viscosity": bool(params.varyviscosity),
+            "phase_separation": bool(params.phaseseparation), "hematocrit": float(params.consthd), "running": False,
+            "status": "", "error": "", "summary": "", "not_converged": False, "details": "",
         }  # fmt: skip
-        bars = []
-        if self.limits["inlet"] is not None and any(
-            name.startswith(TREE_PREFIX + role) for name in shown for role in ("tissue", "vessel", "tips")
-        ):
-            stops = hex_colours(colour_table("po2"))
-            bars.append({"label": PO2_BAR, "low": 0.0, "high": self.limits["inlet"], "stops": stops})
-        if self.limits["source"] is not None and any(name.startswith(TREE_PREFIX + "capillary") for name in shown):
-            stops = hex_colours(colour_table("diverging"))
-            bars.append({"label": SOURCE_BAR, "low": -self.limits["source"], "high": self.limits["source"],
-                         "stops": stops})  # fmt: skip
-        self.update(colorbars=bars)
+        self.show(result, solver)
+
+    def show(self, result: netflow.FlowResult, solver: str) -> None:
+        """Make a result the shown one: its layers (same visibility as before), summary and picking geometry.
+
+        Args:
+            result: The flow result.
+            solver: The solver that produced it.
+
+        Returns:
+            None.
+        """
+        self.app.replace(lambda name: name in FLOW_LAYERS, flow_layers(result))
+        net, flowing = result.network, result.flowing
+        self.result, self.segments = result, np.flatnonzero(flowing)
+        self.start, self.end = net.cnode[result.ista[flowing]], net.cnode[result.iend[flowing]]
+        self.radius = net.diam[flowing] / 2
+        warnings = getattr(result, "warnings", None) or []
+        summary = (
+            f"{np.count_nonzero(net.q[flowing])} / {len(flowing)} segments flowing\n"
+            f"{'converged' if result.converged else 'NOT converged'} after {result.iterations} iterations\n"
+            f"solver: {solver}"
+        )
+        if warnings:  # the first few, shortened: a long solve can warn on every iteration
+            shown = [line if len(line) <= WARNING_WIDTH else line[: WARNING_WIDTH - 3] + "..." for line in warnings]
+            summary += f"\n{len(warnings)} solver warning(s):\n" + "\n".join(shown[:WARNING_LINES])
+            summary += f"\n... and {len(warnings) - WARNING_LINES} more" if len(warnings) > WARNING_LINES else ""
+        self.app.update("flow", summary=summary, not_converged=not result.converged, details="")
+
+    def request_run(self, options: dict) -> str:
+        """Start a re-simulation with the panel's settings in a separate process.
+
+        Args:
+            options: {"solver": "sor" | "direct", "viscosity": bool, "phase_separation": bool, "hematocrit": float}.
+
+        Returns:
+            "" if it started, else why not.
+        """
+        try:
+            solver, hematocrit = options["solver"], float(options["hematocrit"])
+            viscosity, phase = options["viscosity"], options["phase_separation"]
+        except (KeyError, TypeError, ValueError):
+            return "the request lacks solver, viscosity, phase_separation or hematocrit"
+        if solver not in ("sor", "direct") or not isinstance(viscosity, bool) or not isinstance(phase, bool):
+            return "invalid solver or switches"
+        if not 0.01 <= hematocrit <= 0.95:
+            return "the hematocrit must lie between 0.01 and 0.95"
+        params = dataclasses.replace(self.params, varyviscosity=viscosity, phaseseparation=phase, consthd=hematocrit)
+        refusal = self.run.start(
+            "netflow", (self.network, params, solver),
+            lambda seconds: self.app.update("flow", status=f"Running... {seconds} s"),
+            lambda outcome, error: self.finish(outcome, error, solver),
+        )  # fmt: skip
+        if not refusal:
+            self.app.update("flow", running=True, status="Running... 0 s", error="", solver=solver,
+                            viscosity=viscosity, phase_separation=phase, hematocrit=hematocrit)  # fmt: skip
+        return refusal
+
+    def finish(self, outcome: netflow.FlowResult | None, error: str, solver: str) -> None:
+        """Show a finished re-simulation, its error or the cancellation (waiting thread).
+
+        Args:
+            outcome: The new result, or None.
+            error: One-line failure, "" for success or cancellation.
+            solver: The solver of the run.
+
+        Returns:
+            None.
+        """
+        if outcome is not None:
+            try:
+                self.show(outcome, solver)
+            except Exception as problem:  # noqa: BLE001 - the previous result stays shown
+                error = f"The result could not be shown: {problem}"
+            else:
+                if self.app.oxygen is not None:
+                    self.app.oxygen.flow_changed()
+        status = "" if outcome is not None or error else "Cancelled"
+        self.app.update("flow", running=False, error=error, status=status)
+
+    def pick(self, point: np.ndarray, tolerance: float) -> None:
+        """Describe the flowing vessel at a clicked point: the one whose wall is nearest (inside counts as negative).
+
+        Args:
+            point: The clicked point, um, x y z (on a 2D view's plane, or on a surface in the 3D view).
+            tolerance: How far outside a wall (um) a click still picks the vessel.
+
+        Returns:
+            None.
+        """
+        axis = self.end - self.start
+        length2 = np.maximum(np.einsum("ij,ij->i", axis, axis), 1e-12)
+        along = np.clip(np.einsum("ij,ij->i", point - self.start, axis) / length2, 0.0, 1.0)
+        outside = np.linalg.norm(point - (self.start + along[:, None] * axis), axis=1) - self.radius
+        best = int(np.argmin(outside))
+        if outside[best] <= tolerance:
+            self.app.update("flow", details=describe_segment(self.result, int(self.segments[best]), "\n"))
+
+
+class OxygenSection:
+    """The "Oxygen: whole tree" section: load a saved whole-tree result and show its layers and summary."""
+
+    def __init__(self, app: App, network: netflow.Network, results: dict[str, Path]) -> None:
+        """Offer results.
+
+        Args:
+            app: The App.
+            network: The network every result must belong to.
+            results: Offered result files by the name shown in the panel.
+
+        Returns:
+            None.
+        """
+        self.app, self.network, self.results = app, network, results
+        self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.text = ""  # the summary of the shown result
+        app.panel["oxygen"] = {
+            "results": list(results), "current": None, "busy": False, "status": "", "error": "", "converged": None,
+            "summary": "",
+        }  # fmt: skip
 
     def request_load(self, name: str) -> str:
         """Start loading an offered result on the worker thread, unless one is loading.
@@ -169,11 +515,11 @@ class App:
         """
         if name not in self.results:
             return f"unknown result {name!r}"
-        with self.lock:
-            if self.panel["busy"]:
+        with self.app.lock:
+            if self.app.panel["oxygen"]["busy"]:
                 return "a result is loading: wait until it is shown"
-            self.panel["busy"] = True
-        self.update(status=f"Loading {name}...", error="")
+            self.app.panel["oxygen"]["busy"] = True
+        self.app.update("oxygen", status=f"Loading {name}...", error="")
         self.executor.submit(self.load, name)
         return ""
 
@@ -195,25 +541,26 @@ class App:
             check_tree(data, self.network)
             text = f"{name}\n{tree_summary(data)}"
             converged = bool(data["summary"]["converged"])
-            layers, limits = whole_tree_layers(data, self.network)
-            with self.viewer.txn() as state:
-                for old in [layer.name for layer in state.layers if layer.name.startswith(TREE_PREFIX)]:
-                    del state.layers[old]
-                for layer_name, layer, visible in layers:
-                    state.layers.append(name=layer_name, layer=layer, visible=visible)
-                state.layout = "4panel"
-                state.cross_section_background_color = "#000000"
+            self.app.replace(lambda layer: layer.startswith(TREE_PREFIX), whole_tree_layers(data, self.network))
         except Exception as error:  # noqa: BLE001 - whatever fails, the viewer keeps its previous result
             reason = f"the file lacks the entry {error}" if isinstance(error, KeyError) else str(error)
-            self.update(busy=False, status="", error=f"{name} cannot be shown: {reason}")
+            self.app.update("oxygen", busy=False, status="", error=f"{name} cannot be shown: {reason}")
             return
-        self.limits = limits
-        self.update(busy=False, status="", current=name, converged=converged, summary=text)
-        self.follow_visibility()
+        self.text = text
+        self.app.update("oxygen", busy=False, status="", current=name, converged=converged, summary=text)
+
+    def flow_changed(self) -> None:
+        """Mark the shown result as outdated: the flow it was computed from is no longer the shown one.
+
+        Returns:
+            None.
+        """
+        if self.text:
+            self.app.update("oxygen", summary=f"{self.text}\n{OUTDATED}")
 
 
 class AppHandler(tornado.web.RequestHandler):
-    """Base of the panel's handlers: holds the App."""
+    """Base of the panel's handlers: holds the App and answers actions."""
 
     def initialize(self, app: App) -> None:
         """Keep the app.
@@ -226,12 +573,24 @@ class AppHandler(tornado.web.RequestHandler):
         """
         self.app = app
 
+    def answer(self, refusal: str) -> None:
+        """Answer an action: {"ok": true}, or status 400 with {"error": refusal}.
+
+        Args:
+            refusal: Why the action was refused, or "".
+
+        Returns:
+            None.
+        """
+        self.set_status(400 if refusal else 200)
+        self.finish({"error": refusal} if refusal else {"ok": True})
+
 
 class PageHandler(AppHandler):
     """Serve the panel page."""
 
     def get(self) -> None:
-        """Send index.html, never cached (it names the current static files).
+        """Send index.html, never cached.
 
         Returns:
             None.
@@ -272,41 +631,84 @@ class EventsHandler(AppHandler):
             self.app.listeners.discard(event)
 
 
-class LoadHandler(AppHandler):
-    """Start loading a result."""
+class ActionHandler(AppHandler):
+    """Run a panel action: oxygen/load, flow/run or flow/cancel."""
 
-    def post(self) -> None:
-        """Answer {"ok": true}, or status 400 with {"error": reason}.
+    def post(self, section: str, action: str) -> None:
+        """Dispatch the action to its section.
+
+        Args:
+            section: "oxygen" or "flow".
+            action: "load", "run" or "cancel".
 
         Returns:
             None.
         """
         try:
-            name = json.loads(self.request.body)["name"]
-        except (ValueError, KeyError, TypeError):
-            name = None
-        refusal = self.app.request_load(name) if isinstance(name, str) else "the request names no result"
-        self.set_status(400 if refusal else 200)
-        self.finish({"error": refusal} if refusal else {"ok": True})
+            body = json.loads(self.request.body or b"{}")
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            self.answer("the request body is not a JSON object")
+        elif section == "oxygen" and action == "load" and self.app.oxygen is not None:
+            name = body.get("name")
+            self.answer(self.app.oxygen.request_load(name) if isinstance(name, str) else "the request names no result")
+        elif section == "flow" and action == "run" and self.app.flow is not None:
+            self.answer(self.app.flow.request_run(body))
+        elif section == "flow" and action == "cancel" and self.app.flow is not None:
+            self.app.flow.run.cancel()
+            self.answer("")
+        else:
+            self.answer(f"no action {section}/{action}")
 
 
-def serve(network_file: Path, extra: list[Path], port: int, token: str | None) -> tuple[App, str]:
-    """Start the server and the viewer for a network, offering its saved results and the extra ones.
+def serve(
+    network_file: Path,
+    params_file: Path | None = None,
+    solver: str = "sor",
+    meshes: tuple[Path, ...] = (),
+    skeletons: tuple[Path, ...] = (),
+    extra: tuple[Path, ...] = (),
+    port: int = 0,
+    token: str | None = None,
+) -> tuple[App, str]:
+    """Load and simulate everything, then start the server and the viewer.
 
     Args:
         network_file: Network.dat of the tree.
-        extra: Further result files (one whose file name is taken is offered under its full path).
+        params_file: RheolParams.dat, or None for NetFlow's defaults.
+        solver: "sor" or "direct".
+        meshes: Surface meshes (STL or other trimesh formats), shown translucent grey.
+        skeletons: SWC skeletons, shown as thin tubes coloured by radius.
+        extra: Whole-tree result files besides those in the tree's results folder (one whose file name is taken is
+            offered under its full path).
         port: Port on 127.0.0.1 (0 picks a free one).
         token: The viewer's token (the key in every URL), or None for a random one.
 
     Returns:
         The App and the panel URL.
+
+    Raises:
+        OSError: If an input cannot be read.
+        ValueError: If an input is malformed or the network cannot be simulated.
     """
+    import trimesh  # imported here: only meshes need it
+
+    from scripts.swc_to_netflow import read_swc
+
     network = netflow.Network.from_file(network_file)
+    params = netflow.RheolParams.from_file(params_file) if params_file else netflow.RheolParams()
+    first = netflow.simulate(network, params, solver=solver)
+    surfaces = [(path.stem, trimesh.load(path, force="mesh")) for path in meshes]
+    swc = [(path, read_swc(path)) for path in skeletons]
+    for path, (_, _, parent) in swc:
+        if (parent < 0).all():
+            raise ValueError(f"{path}: skeleton has no edges")
     found = sorted((network_file.resolve().parent / TREE_FOLDER).glob("*.npz"))
     results = {path.name: path for path in found}
     for path in map(Path.resolve, extra):
         results[path.name if results.get(path.name, path) == path else str(path)] = path
+
     neuroglancer.set_server_bind_address("127.0.0.1", port)
     policy = asyncio.get_event_loop_policy()
     viewer = neuroglancer.Viewer(token=token, allow_credentials=False)
@@ -314,13 +716,28 @@ def serve(network_file: Path, extra: list[Path], port: int, token: str | None) -
     # exists now; later loops (subprocesses, for example a test's browser) need the policy they had
     asyncio.set_event_loop_policy(policy)
     server = neuroglancer.server.global_server
-    app = App(viewer, network, results)
+    app = App(viewer, "NetFlow viewer")
+    shown: list[Shown] = [(name, surface_layer(mesh.vertices, mesh.faces), True, None) for name, mesh in surfaces]
+    for path, (coordinates, radius, parent) in swc:
+        layer, bar = skeleton_layer(coordinates[:, ::-1], radius, parent)  # read_swc writes napari's (z, y, x)
+        shown.append((f"skeleton: {path.stem}", layer, True, bar))
+    app.replace(lambda name: False, shown)
+    app.flow = FlowSection(app, network, params, solver, first)
+    app.oxygen = OxygenSection(app, network, results)
+    low, high = network.cnode.min(axis=0), network.cnode.max(axis=0)
+    with viewer.txn() as state:  # the whole network in view, as napari's reset_view
+        state.dimensions = UM
+        state.position = (low + high) / 2
+        state.cross_section_scale = float((high - low).max()) / VIEW_PIXELS
+        state.projection_scale = 1.5 * float((high - low).max())
+        state.layout = "4panel"
+        state.cross_section_background_color = "#000000"
     prefix = f"/app/{viewer.token}"
     handlers = [
         (rf"{prefix}/", PageHandler, {"app": app}),
         (rf"{prefix}/static/(.*)", tornado.web.StaticFileHandler, {"path": str(STATIC)}),
         (rf"{prefix}/api/events", EventsHandler, {"app": app}),
-        (rf"{prefix}/api/load", LoadHandler, {"app": app}),
+        (rf"{prefix}/api/(oxygen|flow)/(load|run|cancel)", ActionHandler, {"app": app}),
     ]
     done = concurrent.futures.Future()
 
@@ -342,6 +759,8 @@ def serve(network_file: Path, extra: list[Path], port: int, token: str | None) -
 def main(argv: list[str] | None = None) -> None:
     """Parse the command line, start the viewer, load the first --result if any and serve until interrupted.
 
+    Input errors end with a one-line message and exit code 2.
+
     Args:
         argv: Command-line arguments (None: sys.argv).
 
@@ -350,16 +769,22 @@ def main(argv: list[str] | None = None) -> None:
     """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--network", type=Path, required=True, help="NetFlow Network.dat of the tree")
+    parser.add_argument("--params", type=Path, help="NetFlow RheolParams.dat (default: NetFlow's defaults)")
+    parser.add_argument("--solver", choices=("sor", "direct"), default="sor")
+    parser.add_argument("--mesh", type=Path, action="append", default=[], help="surface mesh (repeatable)")
+    parser.add_argument("--skeleton", type=Path, action="append", default=[], help="SWC skeleton (repeatable)")
     parser.add_argument("--result", type=Path, action="append", default=[], help="whole-tree OUT.npz (repeatable)")
     parser.add_argument("--port", type=int, default=8800, help="port on 127.0.0.1 (default 8800)")
     parser.add_argument("--token", help="fixed token in the URLs (default: random on every start)")
     args = parser.parse_args(argv)
     try:
-        app, url = serve(args.network, args.result, args.port, args.token)
-    except (OSError, ValueError) as error:
+        app, url = serve(args.network, args.params, args.solver, tuple(args.mesh), tuple(args.skeleton),
+                         tuple(args.result), args.port, args.token)  # fmt: skip
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
         parser.error(" ".join(str(error).split()))
     if args.result:
-        app.request_load(next(name for name, path in app.results.items() if path == args.result[0].resolve()))
+        first = args.result[0].resolve()
+        app.oxygen.request_load(next(name for name, path in app.oxygen.results.items() if path == first))
     print(f"Web viewer: {url}", flush=True)
     try:
         threading.Event().wait()

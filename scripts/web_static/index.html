@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Oxygen viewer</title>
+  <title>NetFlow viewer</title>
   <link rel="stylesheet" href="static/panel.css">
 </head>
 <body>
@@ -14,15 +14,46 @@
       <h1 id="title"></h1>
       <button id="toggle" type="button" title="Hide the control panel">Hide panel</button>
     </div>
-    <label for="result">Result</label>
-    <div class="result-row">
-      <select id="result"></select>
-      <button id="load" type="button">Load</button>
-    </div>
-    <div id="status" class="status" hidden></div>
-    <div id="convergence" class="convergence" hidden></div>
     <div id="colorbars" class="colorbars" hidden></div>
-    <div id="summary" class="summary" hidden></div>
+    <section id="flow" class="section" hidden>
+      <h2 class="section-heading">Blood flow</h2>
+      <div id="flow-summary" class="summary"></div>
+      <div id="flow-status" class="status" hidden></div>
+      <div class="controls">
+        <div class="field">
+          <label for="flow-solver">Solver</label>
+          <select id="flow-solver"></select>
+        </div>
+        <label class="check">
+          <input type="checkbox" id="flow-viscosity">Diameter-dependent viscosity
+        </label>
+        <label class="check">
+          <input type="checkbox" id="flow-phase">Phase separation
+        </label>
+        <div class="field">
+          <label for="flow-hematocrit">Constant hematocrit (used without phase separation)</label>
+          <input type="number" id="flow-hematocrit" min="0.01" max="0.95" step="0.05">
+        </div>
+        <button id="flow-run" type="button">Run</button>
+      </div>
+      <div class="field">
+        <label>Last clicked segment</label>
+        <div id="flow-details" class="summary"></div>
+      </div>
+    </section>
+    <section id="oxygen" class="section" hidden>
+      <h2 class="section-heading">Oxygen: whole tree</h2>
+      <div class="field">
+        <label for="oxygen-result">Result</label>
+        <div class="result-row">
+          <select id="oxygen-result"></select>
+          <button id="oxygen-load" type="button">Load</button>
+        </div>
+      </div>
+      <div id="oxygen-status" class="status" hidden></div>
+      <div id="oxygen-convergence" class="convergence" hidden></div>
+      <div id="oxygen-summary" class="summary" hidden></div>
+    </section>
   </aside>
   <button id="show" type="button" title="Show the control panel" hidden>Show panel</button>
   <script src="static/panel.js"></script>

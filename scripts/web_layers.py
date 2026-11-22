@@ -1,14 +1,19 @@
-"""Neuroglancer layers of the web viewer: colour tables, served meshes and the layers of a whole-tree oxygen result.
+"""Neuroglancer layers of the web viewer: colour tables, served meshes and the layers of flow and oxygen results.
 
 All layers live in one global coordinate space (x, y, z) in um, the order of the network files and of the result
 arrays, so nothing is reversed (napari's (z, y, x) order exists only in the napari viewers). Every data source is a
-python:// source of the neuroglancer server (MeshSource, neuroglancer.LocalVolume), which the browser resolves relative
-to the page, so the viewer works unchanged behind a proxy or tunnel. Neuroglancer meshes carry one colour per object,
-not per vertex, so the vessel tubes are grouped into objects by blood PO2: object k holds the pieces whose PO2 lies in
-[k - 1, k) mmHg (ids above the colour limit share the top colour), and hovering a vessel shows that id. Meshes appear
-in the 3D view only, so the same objects also carry the vessels' centrelines, which the 2D views draw. Colour tables
-are linear interpolations of STOPS samples, the same in the shaders, in the mesh colours and in the panel's colour
-bars, so one colour means one value everywhere.
+python:// source of the neuroglancer server (MeshSource, LineSource, neuroglancer.LocalVolume), which the browser
+resolves relative to the page, so the viewer works unchanged behind a proxy or tunnel.
+
+Neuroglancer meshes carry one colour per object, not per vertex, so coloured tubes and balls are grouped into objects
+by value: tube_layer cuts the colour range into bins and object k holds the tubes of bin k (values beyond the range
+fall into the end bins, whose colours they have anyway); hovering a tube shows that object id. For blood PO2 the bins
+are 1 mmHg wide, so object k holds PO2 in [k - 1, k). Meshes appear in the 3D view only, so the same objects also carry
+the tubes' centrelines, which the 2D views draw. Colour tables are linear interpolations of STOPS samples, the same in
+the shaders, in the mesh colours and in the panel's colour bars, so one colour means one value everywhere.
+
+Every builder returns Shown tuples (layer name, layer, initially visible, colour bar or None); a colour bar is
+{"label", "low", "high", "table"} with the name of a colour table.
 """
 
 from __future__ import annotations
@@ -20,30 +25,59 @@ import netflow
 import neuroglancer
 import numpy as np
 
-from scripts.viewer_core import VERTICES_PER_TUBE, vessel_tubes
+from scripts.viewer_core import (
+    INFLOW_COLOR,
+    NO_FLOW_COLOR,
+    OUTFLOW_COLOR,
+    QUANTITIES,
+    VERTICES_PER_TUBE,
+    contrast_limits,
+    quantity_values,
+    tube_mesh,
+    vessel_tubes,
+)
 
+Shown = tuple[str, neuroglancer.Layer, bool, dict | None]
 STOPS = 33  # colour table samples
+BINS = 64  # colour groups of a tube layer whose values are not PO2
 TREE_PREFIX = "whole tree "
 NOT_CONVERGED = " - NOT CONVERGED"
 PO2_BAR = "PO2 [mmHg]"
 SOURCE_BAR = "capillary source [cm3 O2/s per cell]"
 TREE_LAYERS = ("tissue PO2 [mmHg]", "vessel PO2 [mmHg]", "territories", "capillary source", "tips")
+NODE_BAR = "node pressure [mmHg]"
 UM = neuroglancer.CoordinateSpace(names=["x", "y", "z"], units="um", scales=[1.0, 1.0, 1.0])
 NAN_TEST = "(floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u"  # isnan() is optimised away by some GLSL compilers
+
+
+def served(source: neuroglancer.LocalVolume, transform: neuroglancer.CoordinateSpaceTransform | None = None
+           ) -> neuroglancer.LayerDataSource:
+    """Use a python:// volume as a layer's data source without its bounding box (napari draws none either); of a
+    MeshSource only the meshes are used, its empty volume is never downloaded.
+
+    Args:
+        source: The volume (a MeshSource too).
+        transform: Its placement, or None.
+
+    Returns:
+        The data source.
+    """
+    used = {"bounds": False} | ({"default": False} if isinstance(source, MeshSource) else {})
+    return neuroglancer.LayerDataSource(source, transform=transform, subsources=used)
 
 
 def colour_table(name: str) -> np.ndarray:
     """Sample a colour map at STOPS evenly spaced points.
 
     Args:
-        name: "po2" (viridis without its darkest tenth, readable on black) or "diverging" (RdBu, red negative).
+        name: "po2" (viridis without its darkest tenth, readable on black), "turbo" (turbo without its darkest tenth,
+            the napari viewer's flow colours) or "diverging" (RdBu, red for negative values).
 
     Returns:
         (STOPS, 3) RGB values in [0, 1], first entry for the low limit.
     """
-    if name == "po2":
-        return matplotlib.colormaps["viridis"](np.linspace(0.1, 1.0, STOPS))[:, :3]
-    return matplotlib.colormaps["RdBu"](np.linspace(0.0, 1.0, STOPS))[:, :3]
+    low, colours = {"po2": (0.1, "viridis"), "turbo": (0.1, "turbo"), "diverging": (0.0, "RdBu")}[name]
+    return matplotlib.colormaps[colours](np.linspace(low, 1.0, STOPS))[:, :3]
 
 
 def hex_colours(rgb: np.ndarray) -> list[str]:
@@ -75,7 +109,8 @@ def lookup(table: np.ndarray, values: np.ndarray, low: float, high: float) -> np
 
 
 def image_shader(table: np.ndarray, low: float, high: float) -> str:
-    """Write the shader of a float image layer: colour-table lookup, NaN (and infinite) cells transparent.
+    """Write the shader of a float image layer: colour-table lookup, NaN (and infinite) cells transparent; the 3D
+    maximum projection compares the normalised value.
 
     Args:
         table: (STOPS, 3) colour table.
@@ -93,7 +128,7 @@ def image_shader(table: np.ndarray, low: float, high: float) -> str:
         "  float v = getDataValue();\n"
         f"  if ({NAN_TEST}) {{ emitTransparent(); return; }}\n"
         f"  float t = clamp((v - {float(low)!r}) / {float(high - low)!r}, 0.0, 1.0) * {last}.0;\n"
-        f"  emitIntensity(t / {last}.0);\n"  # what the 3D maximum projection compares
+        f"  emitIntensity(t / {last}.0);\n"
         f"  int i = int(min(floor(t), {last - 1}.0));\n"
         "  emitRGB(mix(TABLE[i], TABLE[i + 1], t - float(i)));\n"
         "}\n"
@@ -103,8 +138,10 @@ def image_shader(table: np.ndarray, low: float, high: float) -> str:
 class MeshSource(neuroglancer.LocalVolume):
     """A python:// segmentation source that serves given triangle meshes instead of meshing its volume.
 
-    Its volume is a single empty voxel (segment 0, hidden), so it costs nothing in the 2D views; neuroglancer asks
-    for the mesh of every visible segment id through the server's mesh route, which calls get_object_mesh.
+    Neuroglancer asks for the mesh of every visible segment id through the server's mesh route, which calls
+    get_object_mesh. The volume (a virtual array of zeros: no memory, and never downloaded, see `served`) only spans
+    the meshes' bounding box in um, because neuroglancer keeps the 2D views' slice position inside the bounds of the
+    layers; it reads mesh vertices in metres relative to the volume's first voxel.
     """
 
     def __init__(self, meshes: dict[int, tuple[np.ndarray, np.ndarray]]) -> None:
@@ -116,10 +153,14 @@ class MeshSource(neuroglancer.LocalVolume):
         Returns:
             None.
         """
-        super().__init__(np.zeros((1, 1, 1), np.uint32), dimensions=UM, volume_type="segmentation")
+        every = np.concatenate([vertices for vertices, _ in meshes.values()])
+        low = np.floor(every.min(axis=0)).astype(np.int64)
+        shape = tuple(int(n) for n in np.ceil(every.max(axis=0)).astype(np.int64) - low + 1)
+        zeros = np.broadcast_to(np.uint32(0), shape)
+        super().__init__(zeros, dimensions=UM, voxel_offset=low, volume_type="segmentation")
         self.meshes = {
             key: np.uint32(len(vertices)).tobytes()
-            + (vertices * 1e-6).astype("<f4").tobytes()  # neuroglancer reads mesh vertices in metres
+            + ((vertices - low) * 1e-6).astype("<f4").tobytes()
             + faces.astype("<u4").tobytes()
             for key, (vertices, faces) in meshes.items()
         }
@@ -143,7 +184,7 @@ class MeshSource(neuroglancer.LocalVolume):
 
 class LineSource(neuroglancer.skeleton.SkeletonSource):
     """A python:// skeleton source of given line segments: neuroglancer draws skeletons in the 2D views too (where
-    they cross the slice), unlike meshes, so the vessels' centrelines show the vessels there."""
+    they cross the slice), unlike meshes, so the centrelines show the tubes there."""
 
     def __init__(self, lines: dict[int, np.ndarray]) -> None:
         """Keep the segments.
@@ -172,11 +213,189 @@ class LineSource(neuroglancer.skeleton.SkeletonSource):
         return neuroglancer.skeleton.Skeleton(ends.reshape(-1, 3), np.arange(2 * len(ends)).reshape(-1, 2))
 
 
-def whole_tree_layers(
-    data: dict, network: netflow.Network
-) -> tuple[list[tuple[str, neuroglancer.Layer, bool]], dict[str, float | None]]:
+def tube_layer(
+    start: np.ndarray, end: np.ndarray, radius: np.ndarray, values: np.ndarray, bar: dict, bins: int = BINS
+) -> neuroglancer.SegmentationLayer:
+    """Show tubes coloured by a value: one object per colour bin, with the tubes' meshes and centrelines.
+
+    Args:
+        start: (N, 3) tube start points, um, x y z.
+        end: (N, 3) tube end points.
+        radius: (N,) tube radii.
+        values: (N,) value of each tube.
+        bar: Its colour bar (limits and table); bin k of `bins` spans [low + (k - 1) w, low + k w), w = range / bins.
+        bins: Number of colour bins.
+
+    Returns:
+        The layer, every object shown.
+    """
+    low, high, table = bar["low"], bar["high"], colour_table(bar["table"])
+    vertices, faces = tube_mesh(start, end, radius, radius)
+    key = np.clip(np.floor((values - low) / (high - low) * bins), 0, bins - 1).astype(np.int64) + 1
+    meshes, lines = {}, {}
+    for k in np.unique(key):
+        tubes = np.flatnonzero(key == k)
+        own = (tubes[:, None] * VERTICES_PER_TUBE + np.arange(VERTICES_PER_TUBE)).ravel()
+        triangles = faces.reshape(len(start), -1, 3)[tubes].reshape(-1, 3)
+        meshes[int(k)] = (vertices[own], np.searchsorted(own, triangles))
+        lines[int(k)] = np.stack([start[tubes], end[tubes]], axis=1)
+    ids = sorted(meshes)
+    centres = low + (np.array(ids) - 0.5) * (high - low) / bins
+    return neuroglancer.SegmentationLayer(
+        source=[served(MeshSource(meshes)), LineSource(lines)], segments=ids, hide_segment_zero=True,
+        segment_colors=dict(zip(ids, hex_colours(lookup(table, centres, low, high)), strict=True)),
+    )  # fmt: skip
+
+
+def ball_layer(
+    centres: np.ndarray, radius: np.ndarray, keys: np.ndarray, colours: dict[int, str], cubes: np.ndarray | None = None
+) -> neuroglancer.SegmentationLayer:
+    """Show points as balls (or cubes), grouped into objects by key, each object in one colour.
+
+    Args:
+        centres: (N, 3) points, um, x y z.
+        radius: (N,) ball radii (half the cube side).
+        keys: (N,) object id (> 0) of each point.
+        colours: Object id to CSS colour.
+        cubes: (N,) True where the point is drawn as a cube, or None for balls only.
+
+    Returns:
+        The layer, every object shown.
+    """
+    ball = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], float)
+    faces = np.array([[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]])
+    for _ in range(2):  # subdivide the octahedron twice and push to the sphere: 66 vertices, 128 triangles
+        edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
+        edges, index = np.unique(edges, axis=0, return_inverse=True)
+        middle = ball[edges].mean(axis=1)
+        m = len(ball) + index.reshape(3, -1).T  # midpoints of edges 01, 12, 20 of each triangle
+        ball = np.vstack([ball, middle / np.linalg.norm(middle, axis=1, keepdims=True)])
+        a, b, c = faces.T
+        faces = np.concatenate([np.stack(t, axis=1) for t in (
+            (a, m[:, 0], m[:, 2]), (m[:, 0], b, m[:, 1]), (m[:, 2], m[:, 1], c), (m[:, 0], m[:, 1], m[:, 2]))])
+    cube = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], float)
+    cube_faces = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6],
+                           [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])  # fmt: skip
+    cubes = np.zeros(len(centres), bool) if cubes is None else cubes
+    meshes = {}
+    for k in np.unique(keys):
+        vertices, triangles, count = [], [], 0
+        for shape, shape_faces, chosen in ((ball, faces, ~cubes), (cube, cube_faces, cubes)):
+            points = np.flatnonzero((keys == k) & chosen)
+            if points.size:
+                vertices.append((centres[points, None] + radius[points, None, None] * shape).reshape(-1, 3))
+                own = count + len(shape) * np.arange(points.size)[:, None, None]
+                triangles.append((shape_faces[None] + own).reshape(-1, 3))
+                count += len(vertices[-1])
+        meshes[int(k)] = (np.concatenate(vertices), np.concatenate(triangles))
+    return neuroglancer.SegmentationLayer(
+        source=served(MeshSource(meshes)), segments=sorted(meshes), hide_segment_zero=True,
+        segment_colors={key: colours[key] for key in meshes},
+    )  # fmt: skip
+
+
+def colour_keys(values: np.ndarray, bar: dict, bins: int = BINS) -> tuple[np.ndarray, dict[int, str]]:
+    """Group values into colour bins as tube_layer does, for ball_layer.
+
+    Args:
+        values: (N,) values.
+        bar: Colour bar (limits and table).
+        bins: Number of colour bins.
+
+    Returns:
+        (N,) object ids (bin + 1) and the colour of every id.
+    """
+    low, high = bar["low"], bar["high"]
+    keys = np.clip(np.floor((values - low) / (high - low) * bins), 0, bins - 1).astype(np.int64) + 1
+    centres = low + (np.arange(1, bins + 1) - 0.5) * (high - low) / bins
+    return keys, dict(enumerate(hex_colours(lookup(colour_table(bar["table"]), centres, low, high)), start=1))
+
+
+def flow_layers(result: netflow.FlowResult) -> list[Shown]:
+    """Build the layers of a flow result as the napari NetFlow panel shows it: one tube layer per quantity of
+    QUANTITIES (only flow visible; log10 where marked; robust colour limits), the boundary nodes (cubes for pressure
+    conditions, balls for flow conditions; green inflow, red outflow, grey none) and the node pressures (hidden).
+
+    Args:
+        result: The flow result (network in um).
+
+    Returns:
+        The layers, named as in the napari viewer.
+    """
+    net, flowing = result.network, result.flowing
+    start, end = net.cnode[result.ista[flowing]], net.cnode[result.iend[flowing]]
+    radius = net.diam[flowing] / 2
+    values = quantity_values(result)
+    shown = []
+    for key, name, log in QUANTITIES:
+        data = np.log10(np.maximum(values[key], 1e-12)) if log else values[key]
+        low, high = contrast_limits(data)
+        bar = {"label": name, "low": low, "high": high, "table": "turbo"}
+        shown.append((name, tube_layer(start, end, radius, data, bar), key == "flow", bar))
+    extent = float(np.ptp(net.cnode, axis=0).max())
+    nodes = len(net.nodname)
+    flow_in = np.bincount(result.ista[flowing], net.q[flowing], nodes) - np.bincount(
+        result.iend[flowing], net.q[flowing], nodes
+    )
+    index = {int(name): i for i, name in enumerate(net.nodname)}
+    boundary = np.array([index[int(name)] for name in net.bcnodname], dtype=np.int64)
+    direction = np.where(flow_in[boundary] > 1e-9, 1, np.where(flow_in[boundary] < -1e-9, 2, 3))
+    shown.append((
+        "boundary nodes",
+        ball_layer(net.cnode[boundary], np.full(len(boundary), 0.006 * extent), direction,
+                   {1: INFLOW_COLOR, 2: OUTFLOW_COLOR, 3: NO_FLOW_COLOR}, cubes=net.bctyp == 0),
+        True, None,
+    ))  # fmt: skip
+    active = np.unique(np.concatenate([result.ista[flowing], result.iend[flowing]]))
+    low, high = contrast_limits(result.nodpress[active])
+    bar = {"label": NODE_BAR, "low": low, "high": high, "table": "turbo"}
+    keys, colours = colour_keys(result.nodpress[active], bar)
+    shown.append((NODE_BAR, ball_layer(net.cnode[active], np.full(len(active), 0.002 * extent), keys, colours),
+                  False, bar))  # fmt: skip
+    return shown
+
+
+def surface_layer(vertices: np.ndarray, faces: np.ndarray) -> neuroglancer.SegmentationLayer:
+    """Show a surface mesh in translucent grey, as the napari viewer does.
+
+    Args:
+        vertices: (N, 3) vertices, um, x y z.
+        faces: (M, 3) triangles.
+
+    Returns:
+        The layer.
+    """
+    return neuroglancer.SegmentationLayer(
+        source=served(MeshSource({1: (vertices, faces)})), segments=[1], segment_colors={1: "#b4b4b4"},
+        object_alpha=0.3,
+    )
+
+
+def skeleton_layer(coordinates: np.ndarray, radius: np.ndarray, parent: np.ndarray) -> tuple[neuroglancer.Layer, dict]:
+    """Show an SWC skeleton as thin tubes coloured by the SWC radius, as the napari viewer does (tube radius 0.15 % of
+    the skeleton's extent; each edge coloured by the mean radius of its two points).
+
+    Args:
+        coordinates: (N, 3) points, um, x y z.
+        radius: (N,) SWC radius per point (NaN allowed).
+        parent: (N,) parent index, negative for a root.
+
+    Returns:
+        The layer and its colour bar.
+    """
+    child = np.flatnonzero(parent >= 0)
+    low, high = contrast_limits(radius)
+    shown = np.where(np.isfinite(radius), radius, low)
+    thin = np.full(len(child), 0.0015 * max(float(np.ptp(coordinates, axis=0).max()), 1.0))
+    bar = {"label": "skeleton radius [um]", "low": low, "high": high, "table": "turbo"}
+    values = (shown[parent[child]] + shown[child]) / 2
+    return tube_layer(coordinates[parent[child]], coordinates[child], thin, values, bar), bar
+
+
+def whole_tree_layers(data: dict, network: netflow.Network) -> list[Shown]:
     """Build the neuroglancer layers of a whole-tree result, one per entry of TREE_LAYERS (the last three only for a
     run with capillaries, the tips only if some tip carries flow). Tissue and vessels are visible, the others hidden.
+    The PO2 layers share one colour bar (0 to the inlet PO2).
 
     The big arrays are served without copying: `po2` and `territory` are changed in place (cells that do not consume
     become NaN, territory indices are shifted by one so that 0 means outside), and so is `capillary_source` (NaN
@@ -188,56 +407,41 @@ def whole_tree_layers(
         network: The network the result belongs to (vessel and tip positions).
 
     Returns:
-        The (final name, layer, initially visible) triples in TREE_LAYERS order, and the colour limits of the result:
-        {"inlet": the PO2 limit, "source": the symmetric limit of the capillary source, or None without capillaries}.
+        The layers in TREE_LAYERS order.
     """
     summary, h = data["summary"], data["spacing"]
     inlet, ok = float(summary["options"]["inlet_po2"]), summary["converged"]
     names = [TREE_PREFIX + name + ("" if ok else NOT_CONVERGED) for name in TREE_LAYERS]
-    po2_table = colour_table("po2")
+    po2 = {"label": PO2_BAR, "low": 0.0, "high": inlet, "table": "po2"}
     cells = neuroglancer.CoordinateSpace(names=["x", "y", "z"], units="um", scales=[h, h, h])
     # neuroglancer voxel i spans [i, i + 1), centred at i + 0.5: the cell centred at origin + (i + 0.5) h
     shift = neuroglancer.CoordinateSpaceTransform(
         output_dimensions=cells, matrix=np.hstack([np.eye(3), (data["origin"] / h)[:, None]])
     )
 
-    def volume(array: np.ndarray, **options: object) -> neuroglancer.LayerDataSource:
+    def volume(array: np.ndarray) -> neuroglancer.LayerDataSource:
         """Serve a grid array (x, y, z) at the result's cells.
 
         Args:
             array: The array.
-            **options: Further neuroglancer.LocalVolume arguments.
 
         Returns:
             The layer's data source.
         """
-        served = neuroglancer.LocalVolume(array, dimensions=cells, **options)
-        return neuroglancer.LayerDataSource(served, transform=shift)
+        return served(neuroglancer.LocalVolume(array, dimensions=cells), shift)
 
     np.copyto(data["po2"], np.float32(np.nan), where=~data["tissue"])
     tissue = neuroglancer.ImageLayer(
-        source=volume(data["po2"]), shader=image_shader(po2_table, 0.0, inlet), volume_rendering_mode="max"
+        source=volume(data["po2"]), shader=image_shader(colour_table("po2"), 0.0, inlet), volume_rendering_mode="max"
     )
     pieces = SimpleNamespace(ax=data["piece_position"], mainseg=data["piece_segment"], pv=data["piece_po2"])
-    vertices, faces, values = vessel_tubes(network, pieces, np.zeros(3))
-    vertices = vertices[:, ::-1]  # vessel_tubes writes napari's (z, y, x)
-    tube_po2 = values.reshape(-1, VERTICES_PER_TUBE).mean(axis=1)
-    bins = np.clip(np.floor(tube_po2), 0, None).astype(np.int64) + 1
-    rings = vertices.reshape(len(tube_po2), 2, -1, 3).mean(axis=2)  # the centres of each tube's two rings
-    meshes, lines = {}, {}
-    for key in np.unique(bins):
-        tubes = np.flatnonzero(bins == key)
-        own = (tubes[:, None] * VERTICES_PER_TUBE + np.arange(VERTICES_PER_TUBE)).ravel()
-        triangles = faces.reshape(len(tube_po2), -1, 3)[tubes].reshape(-1, 3)
-        meshes[int(key)] = (vertices[own], np.searchsorted(own, triangles))
-        lines[int(key)] = rings[tubes]
-    ids = sorted(meshes)
-    vessels = neuroglancer.SegmentationLayer(
-        source=[MeshSource(meshes), LineSource(lines)], segments=ids, hide_segment_zero=True,
-        segment_colors=dict(zip(ids, hex_colours(lookup(po2_table, np.array(ids) - 0.5, 0.0, inlet)), strict=True)),
-    )  # fmt: skip
-    layers = [(names[0], tissue, True), (names[1], vessels, True)]
-    bars = {"inlet": inlet, "source": None}
+    vertices, _, values = vessel_tubes(network, pieces, np.zeros(3))
+    rings = vertices[:, ::-1].reshape(len(pieces.pv), 2, -1, 3)  # vessel_tubes writes napari's (z, y, x)
+    centre = rings.mean(axis=2)
+    radius = np.linalg.norm(rings[:, 0, 0] - centre[:, 0], axis=1)
+    tube_po2 = values.reshape(len(pieces.pv), -1).mean(axis=1)
+    vessels = tube_layer(centre[:, 0], centre[:, 1], radius, tube_po2, po2, bins=max(round(inlet), 1))
+    shown = [(names[0], tissue, True, po2), (names[1], vessels, True, po2)]
     if "territory" in data:
         territory = data["territory"]
         territory += 1
@@ -246,51 +450,24 @@ def whole_tree_layers(
         sample = np.abs(source[::3, ::3, ::3])  # the limits come from a sample: the full volume is large
         sample = sample[np.isfinite(sample)]
         limit = float(np.percentile(sample, 99.5)) if sample.size else 0.0
-        bars["source"] = limit if limit > 0 else 1.0
-        layers += [
-            (names[2], neuroglancer.SegmentationLayer(source=volume(territory.view(np.uint32))), False),
-            (names[3], neuroglancer.ImageLayer(
-                source=volume(source), shader=image_shader(colour_table("diverging"), -bars["source"],
-                                                           bars["source"])), False),
+        limit = limit if limit > 0 else 1.0
+        bar = {"label": SOURCE_BAR, "low": -limit, "high": limit, "table": "diverging"}
+        shown += [
+            (names[2], neuroglancer.SegmentationLayer(source=volume(territory.view(np.uint32))), False, None),
+            (names[3], neuroglancer.ImageLayer(source=volume(source),
+                                               shader=image_shader(colour_table("diverging"), -limit, limit)),
+             False, bar),
         ]  # fmt: skip
         flow = data["tip_flow"]
         if flow.size and flow.max() > 0:
-            layers.append((names[4], tip_layer(data, network, po2_table, inlet), False))
-    return layers, bars
-
-
-def tip_layer(data: dict, network: netflow.Network, table: np.ndarray, inlet: float) -> neuroglancer.SegmentationLayer:
-    """Show the capillary tips as small spheres, one segment per tip (id = tip index + 1), coloured by venous PO2 and
-    sized by tip flow as in the napari viewer (diameter 1.5 % of the box's longest side times sqrt(flow / max flow),
-    at least a tenth of that).
-
-    Args:
-        data: The whole-tree result (tip_node, tip_flow, tip_po2_venous, summary box).
-        network: The network (tip positions).
-        table: PO2 colour table.
-        inlet: PO2 colour limit.
-
-    Returns:
-        The tips layer.
-    """
-    sphere = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], float)
-    octahedron = np.array([[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]])
-    for _ in range(2):  # subdivide twice and push to the sphere: 66 vertices, 128 triangles
-        edges = np.sort(np.concatenate([octahedron[:, [0, 1]], octahedron[:, [1, 2]], octahedron[:, [2, 0]]]), axis=1)
-        edges, index = np.unique(edges, axis=0, return_inverse=True)
-        middle = sphere[edges].mean(axis=1)
-        m = len(sphere) + index.reshape(3, -1).T  # midpoints of edges 01, 12, 20 of each triangle
-        sphere = np.vstack([sphere, middle / np.linalg.norm(middle, axis=1, keepdims=True)])
-        a, b, c = octahedron.T
-        octahedron = np.concatenate([np.stack(t, axis=1) for t in (
-            (a, m[:, 0], m[:, 2]), (m[:, 0], b, m[:, 1]), (m[:, 2], m[:, 1], c), (m[:, 0], m[:, 1], m[:, 2]))])
-    box = np.array(data["summary"]["box"]["high"]) - np.array(data["summary"]["box"]["low"])
-    flow = data["tip_flow"]
-    radius = 0.0075 * box.max() * np.maximum(np.sqrt(flow / flow.max()), 0.1)
-    centres = network.cnode[data["tip_node"]]
-    meshes = {i + 1: (centres[i] + radius[i] * sphere, octahedron) for i in range(len(centres))}
-    colours = hex_colours(lookup(table, np.nan_to_num(data["tip_po2_venous"], nan=0.0), 0.0, inlet))
-    return neuroglancer.SegmentationLayer(
-        source=MeshSource(meshes), segments=sorted(meshes), hide_segment_zero=True,
-        segment_colors={key: colours[key - 1] for key in meshes},
-    )  # fmt: skip
+            # one object per tip, sized by tip flow as in the napari viewer: diameter 1.5 % of the box's longest side
+            # times sqrt(flow / max flow), at least a tenth of that
+            box = np.array(summary["box"]["high"]) - np.array(summary["box"]["low"])
+            size = 0.0075 * box.max() * np.maximum(np.sqrt(flow / flow.max()), 0.1)
+            venous = np.nan_to_num(data["tip_po2_venous"], nan=0.0)
+            colours = hex_colours(lookup(colour_table("po2"), venous, 0.0, inlet))
+            keys = np.arange(1, len(flow) + 1)
+            by_tip = dict(zip(keys.tolist(), colours, strict=True))
+            tips = ball_layer(network.cnode[data["tip_node"]], size, keys, by_tip)
+            shown.append((names[4], tips, False, po2))
+    return shown

@@ -19,48 +19,103 @@ ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
 PREFIX = "/app/token"  # the page is served under the viewer's token and uses relative URLs
 
 DEFAULT_STATE: dict[str, Any] = {
-    "title": "Oxygen: whole tree",
+    "title": "NetFlow viewer",
     "viewer_url": "/v/default/",
-    "results": [
-        "spacing_50_band_150_capillary.npz",
-        "spacing_100_band_150_vessels.npz",
-    ],
-    "current": "spacing_50_band_150_capillary.npz",
-    "busy": False,
-    "status": "",
-    "error": "",
-    "converged": True,
-    "summary": "spacing_50_band_150_capillary.npz\nconverged after 13 iterations\n...",
     "colorbars": [
+        {
+            "label": "flow, log10 [nl/min]",
+            "low": -3.2,
+            "high": 1.7,
+            "stops": ["#30123b", "#28bceb", "#a4fc3c"],
+        },
         {
             "label": "PO2 [mmHg]",
             "low": 0.0,
             "high": 75.0,
-            "stops": ["#3b528b", "#21918c", "#5ec962", "#fde725"],
-        }
+            "stops": ["#482475", "#21918c", "#fde725"],
+        },
     ],
+    "flow": {
+        "solvers": ["sor", "direct"],
+        "solver": "sor",
+        "viscosity": True,
+        "phase_separation": True,
+        "hematocrit": 0.45,
+        "running": False,
+        "status": "",
+        "error": "",
+        "summary": "7785 / 7785 segments flowing\nconverged after 12 iterations\nsolver: sor",
+        "not_converged": False,
+        "details": "segment 12\nnodes 3 -> 4\ndiameter 12.00 um\n...",
+    },
+    "oxygen": {
+        "results": [
+            "spacing_50_band_150_capillary.npz",
+            "spacing_100_band_150_vessels.npz",
+        ],
+        "current": "spacing_50_band_150_capillary.npz",
+        "busy": False,
+        "status": "",
+        "error": "",
+        "converged": True,
+        "summary": "spacing_50_band_150_capillary.npz\nconverged after 13 iterations\n...",
+    },
 }
 
 STATE: dict[str, Any] = copy.deepcopy(DEFAULT_STATE)
 COND = threading.Condition()
 VERSION = 0
 LOADS: list[dict[str, Any]] = []
+FLOW_RUNS: list[dict[str, Any]] = []
+FLOW_CANCELS: list[dict[str, Any]] = []
 LOAD_ERROR: str | None = None
+FLOW_ERROR: str | None = None
+
+
+def flow_state(**changes: Any) -> dict[str, Any]:
+    """Return a complete flow state with the given fields replaced.
+
+    Args:
+        **changes: Flow fields to replace.
+
+    Returns:
+        A copy of the default flow state with the changes applied.
+    """
+    flow = copy.deepcopy(DEFAULT_STATE["flow"])
+    flow.update(changes)
+    return flow
+
+
+def oxygen_state(**changes: Any) -> dict[str, Any]:
+    """Return a complete oxygen state with the given fields replaced.
+
+    Args:
+        **changes: Oxygen fields to replace.
+
+    Returns:
+        A copy of the default oxygen state with the changes applied.
+    """
+    oxygen = copy.deepcopy(DEFAULT_STATE["oxygen"])
+    oxygen.update(changes)
+    return oxygen
 
 
 def reset_state() -> None:
-    """Reset the stub state, version, recorded loads and load error.
+    """Reset the stub state, version, recorded actions and action errors.
 
     Returns:
         None
     """
-    global VERSION, LOAD_ERROR
+    global VERSION, LOAD_ERROR, FLOW_ERROR
     with COND:
         STATE.clear()
         STATE.update(copy.deepcopy(DEFAULT_STATE))
         VERSION += 1
         LOADS.clear()
+        FLOW_RUNS.clear()
+        FLOW_CANCELS.clear()
         LOAD_ERROR = None
+        FLOW_ERROR = None
         COND.notify_all()
 
 
@@ -81,7 +136,7 @@ def set_state(**changes: Any) -> None:
 
 
 def set_load_error(message: str | None) -> None:
-    """Set the error the load endpoint returns, or None for a successful load.
+    """Set the error the oxygen load endpoint returns, or None for success.
 
     Args:
         message: Error text for a 400 response, or None for success.
@@ -94,8 +149,22 @@ def set_load_error(message: str | None) -> None:
         LOAD_ERROR = message
 
 
+def set_flow_error(message: str | None) -> None:
+    """Set the error the flow run endpoint returns, or None for success.
+
+    Args:
+        message: Error text for a 400 response, or None for success.
+
+    Returns:
+        None
+    """
+    global FLOW_ERROR
+    with COND:
+        FLOW_ERROR = message
+
+
 class StubHandler(BaseHTTPRequestHandler):
-    """Serve the panel files, a fake viewer, the SSE stream and the load API."""
+    """Serve the panel files, a fake viewer, the SSE stream and the action APIs."""
 
     protocol_version = "HTTP/1.1"
 
@@ -205,24 +274,33 @@ class StubHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "not found"}, 404)
 
     def do_POST(self) -> None:
-        """Record a load request and answer with success or the configured error.
+        """Record an action request and answer with success or the configured error.
 
         Returns:
             None
         """
         path = self.path.split("?", 1)[0]
-        if path != f"{PREFIX}/api/load":
-            self._send_json({"error": "not found"}, 404)
-            return
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
         try:
             payload = json.loads(body)
         except ValueError:
             payload = {}
-        with COND:
-            LOADS.append(payload)
-            error = LOAD_ERROR
+        if path == f"{PREFIX}/api/oxygen/load":
+            with COND:
+                LOADS.append(payload)
+                error = LOAD_ERROR
+        elif path == f"{PREFIX}/api/flow/run":
+            with COND:
+                FLOW_RUNS.append(payload)
+                error = FLOW_ERROR
+        elif path == f"{PREFIX}/api/flow/cancel":
+            with COND:
+                FLOW_CANCELS.append(payload)
+            error = None
+        else:
+            self._send_json({"error": "not found"}, 404)
+            return
         if error is None:
             self._send_json({"ok": True})
         else:
@@ -310,49 +388,49 @@ def test_iframe_src_set_once(page: Page) -> None:
 
 
 def test_results_and_load(page: Page) -> None:
-    """The select lists results with current selected and Load posts its name."""
-    select = page.locator("#result")
+    """The oxygen select lists results with current selected and Load posts its name."""
+    select = page.locator("#oxygen-result")
     expect(select.locator("option")).to_have_count(2)
-    assert select.input_value() == DEFAULT_STATE["current"]
-    with page.expect_response(lambda response: response.url.endswith("/api/load")) as response:
-        page.click("#load")
+    assert select.input_value() == DEFAULT_STATE["oxygen"]["current"]
+    with page.expect_response(lambda response: response.url.endswith("/api/oxygen/load")) as response:
+        page.click("#oxygen-load")
     assert response.value.ok
-    assert LOADS[-1] == {"name": DEFAULT_STATE["current"]}
+    assert LOADS[-1] == {"name": DEFAULT_STATE["oxygen"]["current"]}
 
-    second = DEFAULT_STATE["results"][1]
+    second = DEFAULT_STATE["oxygen"]["results"][1]
     select.select_option(second)
-    with page.expect_response(lambda response: response.url.endswith("/api/load")):
-        page.click("#load")
+    with page.expect_response(lambda response: response.url.endswith("/api/oxygen/load")):
+        page.click("#oxygen-load")
     assert LOADS[-1] == {"name": second}
 
 
 def test_busy_disables_controls(page: Page) -> None:
-    """Busy state disables the controls and shows Loading, then re-enables them."""
-    set_and_wait(page, "Busy", busy=True, status="Loading spacing_50_band_150_capillary.npz...")
-    expect(page.locator("#result")).to_be_disabled()
-    expect(page.locator("#load")).to_be_disabled()
-    expect(page.locator("#load")).to_have_text("Loading...")
+    """Busy oxygen state disables the controls and shows Loading, then re-enables them."""
+    set_and_wait(page, "Busy", oxygen=oxygen_state(busy=True, status="Loading spacing_50_band_150_capillary.npz..."))
+    expect(page.locator("#oxygen-result")).to_be_disabled()
+    expect(page.locator("#oxygen-load")).to_be_disabled()
+    expect(page.locator("#oxygen-load")).to_have_text("Loading...")
 
-    set_and_wait(page, "Idle", busy=False, status="")
-    expect(page.locator("#result")).to_be_enabled()
-    expect(page.locator("#load")).to_be_enabled()
-    expect(page.locator("#load")).to_have_text("Load")
+    set_and_wait(page, "Idle", oxygen=oxygen_state(busy=False, status=""))
+    expect(page.locator("#oxygen-result")).to_be_enabled()
+    expect(page.locator("#oxygen-load")).to_be_enabled()
+    expect(page.locator("#oxygen-load")).to_have_text("Load")
 
 
 def test_error_and_failed_load(page: Page) -> None:
-    """Server errors and load API errors appear in red in the status line."""
-    status = page.locator("#status")
-    set_and_wait(page, "Error state", error="Solver failed", status="Loading...")
+    """Oxygen errors and load API errors appear in red in the oxygen status line."""
+    status = page.locator("#oxygen-status")
+    set_and_wait(page, "Error state", oxygen=oxygen_state(error="Solver failed", status="Loading..."))
     expect(status).to_be_visible()
     expect(status).to_have_text("Solver failed")
     assert status.evaluate("element => getComputedStyle(element).color") == "rgb(231, 76, 60)"
 
-    set_and_wait(page, "Clean state", error="", status="")
+    set_and_wait(page, "Clean state", oxygen=oxygen_state(error="", status=""))
     expect(status).to_be_hidden()
 
     set_load_error("Cannot load: file missing")
-    with page.expect_response(lambda response: response.url.endswith("/api/load")) as response:
-        page.click("#load")
+    with page.expect_response(lambda response: response.url.endswith("/api/oxygen/load")) as response:
+        page.click("#oxygen-load")
     assert response.value.status == 400
     expect(status).to_be_visible()
     expect(status).to_have_text("Cannot load: file missing")
@@ -360,58 +438,59 @@ def test_error_and_failed_load(page: Page) -> None:
 
 
 def test_convergence_banner(page: Page) -> None:
-    """The not-converged banner appears only when converged is false."""
-    banner = page.locator("#convergence")
+    """The oxygen not-converged banner appears only when converged is false."""
+    banner = page.locator("#oxygen-convergence")
     expect(banner).to_be_hidden()
 
-    set_and_wait(page, "Not converged", converged=False)
+    set_and_wait(page, "Not converged", oxygen=oxygen_state(converged=False))
     expect(banner).to_be_visible()
     expect(banner).to_have_text("NOT CONVERGED: do not interpret these values")
     assert banner.evaluate("element => getComputedStyle(element).color") == "rgb(230, 126, 34)"
 
-    set_and_wait(page, "Converged", converged=True)
+    set_and_wait(page, "Converged", oxygen=oxygen_state(converged=True))
     expect(banner).to_be_hidden()
 
-    set_and_wait(page, "No convergence", converged=None)
+    set_and_wait(page, "No convergence", oxygen=oxygen_state(converged=None))
     expect(banner).to_be_hidden()
 
 
 def test_colorbar(page: Page) -> None:
-    """The colour bar has a gradient and five formatted tick labels."""
+    """Each colour bar has a gradient and five formatted tick labels."""
     bars = page.locator("#colorbars .cb-bar")
-    expect(bars).to_have_count(1)
+    expect(bars).to_have_count(2)
     gradient = bars.first.evaluate("element => getComputedStyle(element).backgroundImage")
     assert "linear-gradient" in gradient
 
     labels = page.locator("#colorbars .cb-tick")
-    expect(labels).to_have_count(5)
-    assert labels.all_inner_texts() == ["0", "18.8", "37.5", "56.3", "75"]
+    expect(labels).to_have_count(10)
+    assert labels.all_inner_texts()[:5] == ["-3.2", "-1.98", "-0.75", "0.475", "1.7"]
     bar = bars.first.bounding_box()
-    first, last = labels.first.bounding_box(), labels.last.bounding_box()
+    first, last = labels.first.bounding_box(), labels.nth(4).bounding_box()
+    assert bar is not None and first is not None and last is not None
     assert abs(first["x"] - bar["x"]) <= 1 and abs(last["x"] + last["width"] - bar["x"] - bar["width"]) <= 1
 
 
 def test_summary_line_breaks(page: Page) -> None:
-    """The summary keeps line breaks and disappears when empty."""
-    summary = page.locator("#summary")
+    """The oxygen summary keeps line breaks and disappears when empty."""
+    summary = page.locator("#oxygen-summary")
     expect(summary).to_be_visible()
     assert "\n" in summary.inner_text()
 
-    set_and_wait(page, "No summary", summary="")
+    set_and_wait(page, "No summary", oxygen=oxygen_state(summary=""))
     expect(summary).to_be_hidden()
 
 
 def test_no_horizontal_scroll_and_vertical_panel(page: Page) -> None:
     """Long names wrap and long summaries scroll inside the panel only."""
     long_name = "spacing_" + "x" * 180 + ".npz"
-    set_and_wait(page, "Long name", results=[long_name], current=long_name)
-    expect(page.locator("#result option")).to_have_count(1)
+    set_and_wait(page, "Long name", oxygen=oxygen_state(results=[long_name], current=long_name))
+    expect(page.locator("#oxygen-result option")).to_have_count(1)
 
     panel = page.locator("#panel")
     assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
 
     long_summary = "\n".join(f"line {index}: " + "detail " * 30 for index in range(40))
-    set_and_wait(page, "Long summary", summary=long_summary)
+    set_and_wait(page, "Long summary", oxygen=oxygen_state(summary=long_summary))
     metrics = page.evaluate(
         "() => {"
         " const panel = document.querySelector('#panel');"
@@ -451,31 +530,112 @@ def test_hide_show_toggle(page: Page) -> None:
     assert abs(restored - before) <= 1
 
 
+def test_sections_hidden_when_null(page: Page) -> None:
+    """Each section disappears when its state object is null."""
+    expect(page.locator("#flow")).to_be_visible()
+    expect(page.locator("#oxygen")).to_be_visible()
+
+    set_and_wait(page, "No flow", flow=None)
+    expect(page.locator("#flow")).to_be_hidden()
+    expect(page.locator("#oxygen")).to_be_visible()
+
+    set_and_wait(page, "No oxygen", oxygen=None)
+    expect(page.locator("#oxygen")).to_be_hidden()
+
+
+def test_flow_controls_and_run(page: Page) -> None:
+    """Flow controls take state values, keep edits, and Run/Cancel post their payloads."""
+    solver = page.locator("#flow-solver")
+    viscosity = page.locator("#flow-viscosity")
+    phase = page.locator("#flow-phase")
+    hematocrit = page.locator("#flow-hematocrit")
+    run = page.locator("#flow-run")
+
+    expect(solver.locator("option")).to_have_count(2)
+    assert solver.input_value() == "sor"
+    expect(viscosity).to_be_checked()
+    expect(phase).to_be_checked()
+    assert hematocrit.input_value() == "0.45"
+
+    solver.select_option("direct")
+    viscosity.uncheck()
+    hematocrit.fill("0.3")
+    with page.expect_response(lambda response: response.url.endswith("/api/flow/run")) as response:
+        run.click()
+    assert response.value.ok
+    assert FLOW_RUNS[-1] == {
+        "solver": "direct",
+        "viscosity": False,
+        "phase_separation": True,
+        "hematocrit": 0.3,
+    }
+
+    set_and_wait(page, "Summary only", flow=flow_state(summary="new summary"))
+    assert solver.input_value() == "direct"
+    expect(viscosity).not_to_be_checked()
+    assert hematocrit.input_value() == "0.3"
+
+    set_and_wait(page, "Running", flow=flow_state(running=True, status="Running solver..."))
+    expect(solver).to_be_disabled()
+    expect(viscosity).to_be_disabled()
+    expect(phase).to_be_disabled()
+    expect(hematocrit).to_be_disabled()
+    expect(run).to_be_enabled()
+    expect(run).to_have_text("Cancel")
+
+    with page.expect_response(lambda response: response.url.endswith("/api/flow/cancel")) as response:
+        run.click()
+    assert response.value.ok
+    assert FLOW_CANCELS[-1] == {}
+
+
+def test_not_converged_and_details(page: Page) -> None:
+    """The flow summary warns when not converged and details show a hint when empty."""
+    summary = page.locator("#flow-summary")
+    details = page.locator("#flow-details")
+    expect(details).to_have_text(DEFAULT_STATE["flow"]["details"])
+
+    set_and_wait(page, "Not converged", flow=flow_state(not_converged=True))
+    assert summary.evaluate("element => getComputedStyle(element).color") == "rgb(230, 126, 34)"
+    assert summary.evaluate("element => getComputedStyle(element).fontWeight") == "700"
+
+    set_and_wait(page, "No details", flow=flow_state(details=""))
+    assert details.inner_text() == "Click a vessel in the viewer to show its details."
+    assert details.evaluate("element => getComputedStyle(element).color") == "rgb(154, 154, 154)"
+
+    set_and_wait(page, "Details", flow=flow_state(details="segment 7\nnodes 2 -> 5"))
+    assert details.inner_text() == "segment 7\nnodes 2 -> 5"
+
+
+def test_refused_flow_run(page: Page) -> None:
+    """A refused flow run shows its error in red in the flow status line."""
+    status = page.locator("#flow-status")
+    expect(status).to_be_hidden()
+
+    set_flow_error("Solver refused to start")
+    with page.expect_response(lambda response: response.url.endswith("/api/flow/run")) as response:
+        page.click("#flow-run")
+    assert response.value.status == 400
+    expect(status).to_be_visible()
+    expect(status).to_have_text("Solver refused to start")
+    assert status.evaluate("element => getComputedStyle(element).color") == "rgb(231, 76, 60)"
+
+
 def test_screenshot(page: Page) -> None:
-    """Save a screenshot of a full panel state for human review."""
+    """Save a screenshot of both sections with colour bars and long summaries for review."""
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    summary = "\n".join(f"iteration {index}: residual {index * 0.001:.3f}" for index in range(1, 21))
+    oxygen_summary = "\n".join(f"iteration {index}: residual {index * 0.001:.3f}" for index in range(1, 16))
     set_state(
-        title="Oxygen: whole tree",
-        results=[
-            "spacing_50_band_150_capillary.npz",
-            "spacing_100_band_150_vessels.npz",
-        ],
-        current="spacing_50_band_150_capillary.npz",
-        busy=False,
-        status="",
-        error="",
-        converged=False,
-        summary=summary,
-        colorbars=[
-            {
-                "label": "PO2 [mmHg]",
-                "low": 0.0,
-                "high": 75.0,
-                "stops": ["#3b528b", "#21918c", "#5ec962", "#fde725"],
-            }
-        ],
+        title="NetFlow viewer",
+        flow=flow_state(
+            summary="7785 / 7785 segments flowing\nconverged after 12 iterations",
+            details="segment 12\nnodes 3 -> 4, diameter 12.00 um",
+        ),
+        oxygen=oxygen_state(summary=oxygen_summary),
     )
-    expect(page.locator("#convergence")).to_be_visible()
-    expect(page.locator("#summary")).to_contain_text("iteration 20")
+    expect(page.locator("#flow")).to_be_visible()
+    expect(page.locator("#oxygen")).to_be_visible()
+    expect(page.locator("#flow-summary")).to_contain_text("7785")
+    expect(page.locator("#flow-details")).to_contain_text("segment 12")
+    expect(page.locator("#oxygen-summary")).to_contain_text("iteration 15")
     page.screenshot(path=str(ARTIFACTS / "web_panel.png"))
