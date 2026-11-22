@@ -67,7 +67,6 @@ from scripts.viewer_core import (
 from scripts.web_layers import (
     NODE_BAR,
     TREE_PREFIX,
-    UM,
     Shown,
     colour_table,
     flow_layers,
@@ -81,10 +80,11 @@ from scripts.web_layers import (
 STATIC = Path(__file__).resolve().parent / "web_static"
 KEEPALIVE_SECONDS = 15.0  # an idle event stream gets a comment line this often, so proxies keep it open
 CLICK_PIXELS = 3.0  # a click this many pixels of a 2D view outside a vessel wall still picks it
-WARNING_LINES, WARNING_WIDTH = 3, 160  # the most solver warnings (and characters of each) a flow summary shows
 FLOW_NAMES = [name for _, name, _ in QUANTITIES]
 FLOW_LAYERS = (*FLOW_NAMES, "boundary nodes", NODE_BAR)
-VIEW_PIXELS = 600  # the network's longest side spans this many pixels of a 2D view at the start
+VIEW_PIXELS = 420  # the data's longest side spans this many pixels of a 2D view at the start
+STEP_UM = 50.0  # the 2D views' slice step without images: one cell of the default whole-tree grid
+VIEWS = ("xy", "xz", "yz")  # the 2D views beside the large 3D view
 GIB = 2**30
 LIST_PIXELS = 310  # width of neuroglancer's layer list on the left: one row per layer, as napari's
 CACHE_SECONDS = 2.0  # how often the panel's Imaris cache line is refreshed
@@ -313,6 +313,15 @@ class App:
                 [layer for layer in kept[:place] if not old(layer.name)] + new
                 + [layer for layer in kept[place:] if not old(layer.name)]
             )
+            names = [layer.name for layer in state.layers]
+            groups = [state.layout] if isinstance(state.layout, neuroglancer.StackLayout) else []
+            while groups:  # the views of a row or column layout list their layers; a plain layout shows them all
+                group = groups.pop()
+                for child in group.children:
+                    if isinstance(child, neuroglancer.StackLayout):
+                        groups.append(child)
+                    else:
+                        child.layers = names
         self.bars = {name: bar for name, bar in self.bars.items() if not old(name)}
         self.bars.update({name: bar for name, _, _, bar in shown if bar is not None})
         self.follow_state()
@@ -378,12 +387,25 @@ class App:
         Returns:
             None.
         """
-        position = action.mouse_voxel_coordinates
-        if self.flow is None or position is None:
-            return
-        um = np.array(action.viewer_state.dimensions.scales, dtype=float) / 1e-6  # um per global unit
-        tolerance = CLICK_PIXELS * float(action.viewer_state.cross_section_scale or 1.0) * float(um.max())
-        self.flow.pick(np.asarray(position, dtype=float) * um, tolerance)
+        segment = self.vessel_at(action.mouse_voxel_coordinates, action.viewer_state)
+        if segment is not None:
+            self.update("flow", details=describe_segment(self.flow.result, segment, "\n"))
+
+    def vessel_at(self, position: object, state: neuroglancer.ViewerState) -> int | None:
+        """Find the flowing vessel at a mouse position, within CLICK_PIXELS of the 2D views' zoom.
+
+        Args:
+            position: Mouse position in global coordinates (three numbers), or None.
+            state: The viewer state (its global dimensions and zoom).
+
+        Returns:
+            The vessel's segment index, or None (also without a flow section or position).
+        """
+        if self.flow is None or position is None or len(position) < 3:
+            return None
+        um = np.array(state.dimensions.scales, dtype=float) / 1e-6  # um per global unit
+        tolerance = CLICK_PIXELS * float(state.cross_section_scale or 1.0) * float(um.max())
+        return self.flow.pick(np.asarray(position[:3], dtype=float) * um, tolerance)
 
 
 class FlowSection:
@@ -408,7 +430,7 @@ class FlowSection:
         app.panel["flow"] = {
             "solvers": ["sor", "direct"], "solver": solver, "viscosity": bool(params.varyviscosity),
             "phase_separation": bool(params.phaseseparation), "hematocrit": float(params.consthd), "running": False,
-            "status": "", "error": "", "summary": "", "not_converged": False, "details": "",
+            "status": "", "error": "", "summary": "", "warnings": [], "not_converged": False, "details": "",
         }  # fmt: skip
         self.show(result, solver)
 
@@ -427,17 +449,13 @@ class FlowSection:
         self.result, self.segments = result, np.flatnonzero(flowing)
         self.start, self.end = net.cnode[result.ista[flowing]], net.cnode[result.iend[flowing]]
         self.radius = net.diam[flowing] / 2
-        warnings = getattr(result, "warnings", None) or []
         summary = (
             f"{np.count_nonzero(net.q[flowing])} / {len(flowing)} segments flowing\n"
             f"{'converged' if result.converged else 'NOT converged'} after {result.iterations} iterations\n"
             f"solver: {solver}"
         )
-        if warnings:  # the first few, shortened: a long solve can warn on every iteration
-            shown = [line if len(line) <= WARNING_WIDTH else line[: WARNING_WIDTH - 3] + "..." for line in warnings]
-            summary += f"\n{len(warnings)} solver warning(s):\n" + "\n".join(shown[:WARNING_LINES])
-            summary += f"\n... and {len(warnings) - WARNING_LINES} more" if len(warnings) > WARNING_LINES else ""
-        self.app.update("flow", summary=summary, not_converged=not result.converged, details="")
+        warnings = [str(line) for line in getattr(result, "warnings", None) or []]
+        self.app.update("flow", summary=summary, warnings=warnings, not_converged=not result.converged, details="")
 
     def request_run(self, options: dict) -> str:
         """Start a re-simulation with the panel's settings in a separate process.
@@ -490,23 +508,22 @@ class FlowSection:
         status = "" if outcome is not None or error else "Cancelled"
         self.app.update("flow", running=False, error=error, status=status)
 
-    def pick(self, point: np.ndarray, tolerance: float) -> None:
-        """Describe the flowing vessel at a clicked point: the one whose wall is nearest (inside counts as negative).
+    def pick(self, point: np.ndarray, tolerance: float) -> int | None:
+        """Find the flowing vessel at a point: the one whose wall is nearest (inside counts as negative).
 
         Args:
-            point: The clicked point, um, x y z (on a 2D view's plane, or on a surface in the 3D view).
-            tolerance: How far outside a wall (um) a click still picks the vessel.
+            point: The point, um, x y z (on a 2D view's plane, or on a surface in the 3D view).
+            tolerance: How far outside a wall (um) the vessel is still found.
 
         Returns:
-            None.
+            Its index into the network's segment arrays, or None.
         """
         axis = self.end - self.start
         length2 = np.maximum(np.einsum("ij,ij->i", axis, axis), 1e-12)
         along = np.clip(np.einsum("ij,ij->i", point - self.start, axis) / length2, 0.0, 1.0)
         outside = np.linalg.norm(point - (self.start + along[:, None] * axis), axis=1) - self.radius
         best = int(np.argmin(outside))
-        if outside[best] <= tolerance:
-            self.app.update("flow", details=describe_segment(self.result, int(self.segments[best]), "\n"))
+        return int(self.segments[best]) if outside[best] <= tolerance else None
 
 
 class OxygenSection:
@@ -802,7 +819,7 @@ class ActionHandler(AppHandler):
 
         Args:
             section: "oxygen" or "flow".
-            action: "load", "options", "run" or "cancel".
+            action: "load", "options", "run", "cancel" or "hover" (answers {"text": the vessel at a position}).
 
         Returns:
             None.
@@ -825,6 +842,14 @@ class ActionHandler(AppHandler):
             self.answer("")
         elif section == "flow" and action == "run" and self.app.flow is not None:
             self.answer(self.app.flow.request_run(body))
+        elif section == "flow" and action == "hover":
+            position = body.get("position")
+            valid = isinstance(position, list) and len(position) == 3 and all(
+                isinstance(v, int | float) for v in position)  # fmt: skip
+            segment = self.app.vessel_at(position if valid else None, self.app.viewer.state)
+            text = "" if segment is None else describe_segment(self.app.flow.result, segment, ",  ")
+            self.set_status(200)
+            self.finish({"text": text})
         elif section == "flow" and action == "cancel" and self.app.flow is not None:
             self.app.flow.run.cancel()
             self.answer("")
@@ -851,7 +876,7 @@ def describe_ims(ims: ImsFile) -> str:
 def serve(
     network_file: Path | None,
     params_file: Path | None = None,
-    solver: str = "sor",
+    solver: str = "direct",
     meshes: tuple[Path, ...] = (),
     skeletons: tuple[Path, ...] = (),
     extra: tuple[Path, ...] = (),
@@ -940,12 +965,20 @@ def serve(
     if not corners:
         raise ValueError("nothing to show: give a network, an image or a label file")
     low, high = np.min([c[0] for c in corners], axis=0), np.max([c[1] for c in corners], axis=0)
+    # one global unit (the 2D views' slice step): the finest voxel of the images, else one solver cell
+    step = float(min(files[0].level(0, 0).scale)) if files else STEP_UM
+    extent = float((high - low).max())
     with viewer.txn() as state:  # everything in view, as napari's reset_view
-        state.dimensions = UM
-        state.position = (low + high) / 2
-        state.cross_section_scale = float((high - low).max()) / VIEW_PIXELS
-        state.projection_scale = 1.5 * float((high - low).max())
-        state.layout = "4panel"
+        state.dimensions = neuroglancer.CoordinateSpace(names=["x", "y", "z"], units="um", scales=[step] * 3)
+        state.position = (low + high) / 2 / step
+        state.cross_section_scale = extent / step / VIEW_PIXELS
+        state.projection_scale = 1.2 * extent / step
+        state.cross_section_depth = extent / step  # the 2D views draw every vessel (napari projects them too)
+        names = [layer.name for layer in state.layers]
+        state.layout = neuroglancer.row_layout([
+            neuroglancer.LayerGroupViewer(layout="3d", layers=names, flex=2),
+            neuroglancer.column_layout([neuroglancer.LayerGroupViewer(layout=view, layers=names) for view in VIEWS]),
+        ])  # fmt: skip
         state.cross_section_background_color = "#000000"
         state.layer_list_panel = neuroglancer.LayerListPanelState(visible=True, side="left", size=LIST_PIXELS)
     prefix = f"/app/{viewer.token}"
@@ -953,7 +986,7 @@ def serve(
         (rf"{prefix}/", PageHandler, {"app": app}),
         (rf"{prefix}/static/(.*)", tornado.web.StaticFileHandler, {"path": str(STATIC)}),
         (rf"{prefix}/api/events", EventsHandler, {"app": app}),
-        (rf"{prefix}/api/(oxygen|flow)/(load|options|run|cancel)", ActionHandler, {"app": app}),
+        (rf"{prefix}/api/(oxygen|flow)/(load|options|run|cancel|hover)", ActionHandler, {"app": app}),
     ]
     done = concurrent.futures.Future()
 
@@ -987,7 +1020,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--network", type=Path, help="NetFlow Network.dat of the tree")
     parser.add_argument("--params", type=Path, help="NetFlow RheolParams.dat (default: NetFlow's defaults)")
-    parser.add_argument("--solver", choices=("sor", "direct"), default="sor")
+    parser.add_argument("--solver", choices=("sor", "direct"), default="direct",
+                        help="NetFlow solver (default direct: sor does not converge on the largest tree)")
     parser.add_argument("--mesh", type=Path, action="append", default=[], help="surface mesh (repeatable)")
     parser.add_argument("--skeleton", type=Path, action="append", default=[], help="SWC skeleton (repeatable)")
     parser.add_argument("--result", type=Path, action="append", default=[], help="whole-tree OUT.npz (repeatable)")

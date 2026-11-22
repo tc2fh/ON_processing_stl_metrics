@@ -375,8 +375,9 @@ def view(app: App, page: Page, layout: str, centre: np.ndarray, scale: float) ->
 
     with app.viewer.txn() as state:
         state.layout = layout
-        state.position = centre
-        state.cross_section_scale = scale
+        step = state.dimensions.scales[0] / 1e-6  # um per global unit
+        state.position = np.asarray(centre) / step
+        state.cross_section_scale = scale / step
     panel = page.frame_locator("#viewer").locator(".neuroglancer-panel").first
     previous = None
     for _ in range(100):  # until two shots in a row agree: chunks and meshes have arrived
@@ -408,12 +409,12 @@ def test_the_tissue_slice_shows_the_po2_colours_and_nan_as_black(viewer: tuple[A
         assert np.abs(colour - 255 * expected).max() <= 3, (i, colour, 255 * expected)
     ARTIFACTS.mkdir(exist_ok=True)
     with app.viewer.txn() as state:
-        state.layout = "4panel"
         for layer in state.layers:
             layer.visible = layer.name in ("flow, log10 [nl/min]", "boundary nodes") or layer.name.startswith(
                 TREE_PREFIX + "tissue") or layer.name.startswith(TREE_PREFIX + "vessel")  # fmt: skip
-        state.position = (network.cnode.min(axis=0) + network.cnode.max(axis=0)) / 2
-        state.cross_section_scale = float(np.ptp(network.cnode, axis=0).max()) / 500
+        step = state.dimensions.scales[0] / 1e-6
+        state.position = (network.cnode.min(axis=0) + network.cnode.max(axis=0)) / 2 / step
+        state.cross_section_scale = float(np.ptp(network.cnode, axis=0).max()) / 500 / step
     time.sleep(3)
     page.screenshot(path=str(ARTIFACTS / "web_viewer.png"))
     assert page.errors == []
@@ -540,3 +541,19 @@ def test_a_whole_tree_run_saves_shows_and_reuses_its_result(runner: tuple[App, s
     assert saved.is_file() and not list(saved.parent.glob(".running_*"))
     if app.panel["oxygen"]["status"] == "Cancelled":
         assert saved.stat().st_mtime_ns == stamp
+
+
+def test_hover_describes_the_vessel_under_the_mouse_in_one_line(viewer: tuple[App, str]) -> None:
+    """The hover route names the vessel at a position given in global units (one solver cell each without images),
+    and nothing away from vessels or for a malformed position."""
+    app, url = viewer
+    network = app.flow.result.network
+    start, end = segment_ends(network)
+    segment = int(np.argmax(network.diam))
+    step = app.viewer.state.dimensions.scales[0] / 1e-6
+    assert step == pytest.approx(50.0) and app.panel["flow"]["warnings"] == []
+    middle = ((start[segment] + end[segment]) / 2 / step).tolist()
+    status, answer = post(url, "flow/hover", {"position": middle})
+    assert status == 200 and answer["text"].startswith(f"segment {network.segname[segment]},  nodes ")
+    assert post(url, "flow/hover", {"position": [-1e6, -1e6, -1e6]}) == (200, {"text": ""})
+    assert post(url, "flow/hover", {"position": "here"}) == (200, {"text": ""})
