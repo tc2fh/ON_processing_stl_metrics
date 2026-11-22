@@ -383,7 +383,7 @@ class ImsVolume(neuroglancer.LocalVolume):
         scales = [float(v) for v in level.scale]
         dimensions = neuroglancer.CoordinateSpace(names=["z", "y", "x"], units="um", scales=scales)
         super().__init__(level, dimensions=dimensions, volume_type="segmentation" if labels else "image",
-                         max_downsampling=2**40, max_downsampled_size=128)  # fmt: skip
+                         max_downsampling=2**40, max_downsampled_size=128, chunk_layout="flat")  # fmt: skip
         self.placement = neuroglancer.CoordinateSpaceTransform(
             output_dimensions=dimensions, matrix=np.hstack([np.eye(3), (ims.extent_min / level.scale)[:, None]])
         )
@@ -424,8 +424,10 @@ class ImsVolume(neuroglancer.LocalVolume):
 
 def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
     """Build the layers of an Imaris file as the napari viewer shows it: one additive image layer per channel in the
-    file's colour and colour range (3D: maximum projection), or one label layer (2D views only: meshing a label
-    volume would need all of it in memory).
+    file's colour and colour range, or one label layer (2D views only: meshing a label volume would need all of it in
+    memory). Chunks are flat (2D views read planes, not cubes: 16 times less data on the real files), and the 3D view
+    shows the slices; volume rendering (neuroglancer's Rendering tab of a layer) doubled the first load over a
+    200 ms link, so it is left to the user.
 
     Args:
         ims: The open file.
@@ -452,7 +454,7 @@ def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
             "void main() {\n  emitRGB(color * normalized());\n}\n"
         )
         layer = neuroglancer.ImageLayer(source=served(volume, volume.placement), shader=shader, blend="additive",
-                                        opacity=1.0, volume_rendering_mode="max")  # fmt: skip
+                                        opacity=1.0)  # fmt: skip
         shown.append((f"{ims.path.stem}: {info.name}", layer, True, None))
     return shown
 
