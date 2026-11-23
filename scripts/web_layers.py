@@ -50,6 +50,9 @@ TREE_PREFIX = "whole tree "
 NOT_CONVERGED = " - NOT CONVERGED"
 PO2_BAR = "PO2 [mmHg]"
 SOURCE_BAR = "capillary source [cm3 O2/s per cell]"
+REGION_LAYER = "nerve regions"  # labels of a run with --regions (after TREE_LAYERS; only with regions)
+REGION_COLOURS = {1: "#e67e22", 2: "#3498db", 3: "#e84393"}  # sheath, gap, core (0, the surroundings, is not drawn)
+REGION_LEGEND = "layer whole tree nerve regions (hidden): sheath orange, gap blue, core pink"
 TREE_LAYERS = ("tissue PO2 [mmHg]", "vessel PO2 [mmHg]", "territories", "capillary source", "tips")
 NODE_BAR = "node pressure [mmHg]"
 NAN_COLOUR = "#808080"  # objects of values that are not numbers
@@ -591,8 +594,9 @@ def skeleton_layer(coordinates: np.ndarray, radius: np.ndarray, parent: np.ndarr
 
 def whole_tree_layers(data: dict, network: netflow.Network) -> list[Shown]:
     """Build the neuroglancer layers of a whole-tree result, one per entry of TREE_LAYERS (the last three only for a
-    run with capillaries, the tips only if some tip carries flow). Tissue and vessels are visible, the others hidden.
-    The PO2 layers share one colour bar (0 to the inlet PO2).
+    run with capillaries, the tips only if some tip carries flow), then REGION_LAYER for a run with nerve regions
+    (labels 1 sheath, 2 gap, 3 core in REGION_COLOURS, 2D views only, as the napari viewer's hidden Labels layer).
+    Tissue and vessels are visible, the others hidden. The PO2 layers share one colour bar (0 to the inlet PO2).
 
     The big arrays are served without copying: `po2` and `territory` are changed in place (cells that do not consume
     become NaN, territory indices are shifted by one so that 0 means outside), and so is `capillary_source` (NaN
@@ -667,6 +671,12 @@ def whole_tree_layers(data: dict, network: netflow.Network) -> list[Shown]:
             colours = key_colours(tip_bar["values"], "po2", 0.0, inlet)
             tips = ball_layer(network.cnode[data["tip_node"]], size, keys, colours)
             shown.append((names[4], tips, False, tip_bar))
+    if "regions" in data:
+        source = served(CappedVolume(data["regions"], dimensions=cells), shift)
+        source.subsources["meshes"] = False  # meshing the labels would hold the server for minutes
+        regions = neuroglancer.SegmentationLayer(source=source, segments=sorted(REGION_COLOURS),
+                                                 segment_colors=REGION_COLOURS, hide_segment_zero=True)  # fmt: skip
+        shown.append((TREE_PREFIX + REGION_LAYER + ("" if ok else NOT_CONVERGED), regions, False, None))
     return shown
 
 

@@ -374,6 +374,8 @@ def check_tree(data: dict, network: netflow.Network) -> None:
     needed = TREE_ARRAYS + (TIP_ARRAYS if "territory" in data else ())
     if missing := [name for name in needed if name not in data]:
         raise ValueError(f"the file lacks {', '.join(missing)} (written by another version of the runner?)")
+    if "regions" in data and data["regions"].shape != data["po2"].shape:
+        raise ValueError("its region labels do not have the shape of its tissue field")
     saved, diameters = data["segment_diameter"], network.diam
     if saved.shape != diameters.shape:
         raise ValueError(
@@ -440,6 +442,31 @@ def tree_summary(data: dict) -> str:
             else f"{labels[group]}: mean {number(values['mean'], '.1f')}, median {number(values['median'], '.1f')} "
             f"mmHg, {number(below, '.1f')} % below 10 mmHg"
         )
+    regions = summary.get("regions") or {}  # a run with --regions (nerve regions, direction A)
+    for name, values in ((n, v) for n, v in regions.items() if n != "nerve_inflow"):
+        below = None if values["fraction_below_10"] is None else 100 * values["fraction_below_10"]
+        fraction = None if values["fraction_of_demand"] is None else 100 * values["fraction_of_demand"]
+        lines.append(
+            f"region {name}: {number(values['volume_mm3'], '.1f')} mm3, "
+            + ("no cell" if values["count"] == 0 else f"mean {number(values['mean'], '.1f')}, median "
+               f"{number(values['median'], '.1f')} mmHg, {number(below, '.1f')} % below 10 mmHg")
+            + f"; uses {number(values['consumption'])} cm3 O2/s ({number(fraction, '.0f')} % of its demand)"
+        )  # fmt: skip
+        if "depth_below_1" in values:
+            lines.append(f"core PO2 falls below 1 mmHg at {number(values['depth_below_1'], '.0f')} um depth")
+            if "depth_below_1_reliable" in values:
+                excluded = values.get("surface_excluded_fraction")
+                lines.append(
+                    f"  without the excluded outline ({number(None if excluded is None else 100 * excluded, '.0f')} % "
+                    f"of the core surface): {number(values['depth_below_1_reliable'], '.0f')} um"
+                )
+    for name, values in regions.get("nerve_inflow", {}).items():
+        union, flow = name.replace("_", " + "), values["inflow"]
+        lines.append(
+            f"oxygen entering {union} by diffusion: n/a" if flow is None
+            else f"oxygen entering {union} by diffusion: {number(flow)} cm3 O2/s" if flow >= 0
+            else f"net oxygen outflow from {union} by diffusion: {number(-flow)} cm3 O2/s"
+        )  # fmt: skip
     if "tip_po2_venous" in data:
         venous = data["tip_po2_venous"][np.isfinite(data["tip_po2_venous"])]
         if venous.size:

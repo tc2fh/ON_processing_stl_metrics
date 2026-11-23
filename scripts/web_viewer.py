@@ -77,6 +77,7 @@ from scripts.web_layers import (
     BOX_PREFIX,
     NODE_BAR,
     PO2_BAR,
+    REGION_LEGEND,
     TREE_PREFIX,
     Shown,
     box_layers,
@@ -677,9 +678,11 @@ class BoxSection:
         )
         problem, slow = "", False
         if (grid < 2).any():
-            problem = f"The box is too small for spacing {spacing:g} um: at least 2 grid points per axis."
+            problem = (f"Zoom out to choose a box: at spacing {spacing:g} um it needs at least 2 grid points per "
+                       "axis (or lower the spacing).")  # fmt: skip
         elif grid.prod() > MAX_GRID_POINTS:
-            problem = f"The grid has more than the {MAX_GRID_POINTS:,.0f} points the solver accepts: raise the spacing."
+            problem = (f"Zoom in to choose a box: the solver takes at most {MAX_GRID_POINTS:,.0f} grid points (or "
+                       "raise the spacing).")  # fmt: skip
         else:
             result = self.flow.result
             carrying = result.flowing & (result.network.q != 0)
@@ -990,7 +993,7 @@ class OxygenSection:
         try:
             data = load(self.results[name])
             check_tree(data, self.network)
-            text = f"{name}\n{tree_summary(data)}"
+            text = f"{name}\n{tree_summary(data)}" + (f"\n{REGION_LEGEND}" if "regions" in data else "")
             converged = bool(data["summary"]["converged"])
             self.app.replace(lambda layer: layer.startswith(TREE_PREFIX), whole_tree_layers(data, self.network))
         except Exception as error:  # noqa: BLE001 - whatever fails, the viewer keeps its previous result

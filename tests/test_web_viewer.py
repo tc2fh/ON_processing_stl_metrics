@@ -30,6 +30,7 @@ from scripts.viewer_core import segment_ends
 from scripts.web_layers import (
     NODE_BAR,
     PO2_BAR,
+    REGION_LEGEND,
     SOURCE_BAR,
     TREE_PREFIX,
     ImsVolume,
@@ -46,7 +47,9 @@ H = 100.0  # um, grid spacing of the synthetic results
 TOKEN = "test-token-" + "t" * 30  # a valid token: at least 32 URL-safe characters
 
 
-def write_result(path: Path, network: netflow.Network, converged: bool = True, diameter_scale: float = 1.0) -> None:
+def write_result(
+    path: Path, network: netflow.Network, converged: bool = True, diameter_scale: float = 1.0, regions: bool = False
+) -> None:
     """Write a small whole-tree result (OUT.npz and OUT.json) that belongs to the network.
 
     Tissue PO2 rises linearly in x from 10 to 60 mmHg; cells with x index 0 are outside the tissue. Each segment holds
@@ -57,6 +60,8 @@ def write_result(path: Path, network: netflow.Network, converged: bool = True, d
         network: The network.
         converged: The summary's convergence flag.
         diameter_scale: Scales the saved segment diameters (not 1: a result of another tree).
+        regions: Add nerve regions as a run with --regions writes them: labels 1 sheath, 2 gap, 3 core in the cells of
+            x index 1, 2 and 3 (0 elsewhere), and their statistics in the summary.
 
     Returns:
         None.
@@ -82,6 +87,9 @@ def write_result(path: Path, network: netflow.Network, converged: bool = True, d
         "tip_po2_venous": np.array([20.0, 30.0, 40.0]),
         "tip_uptake": np.full(3, 1e-9), "tip_volume": np.full(3, 1e6), "tip_cells": np.full(3, 2),
     }  # fmt: skip
+    if regions:
+        data["regions"] = np.zeros(shape, np.uint8)
+        data["regions"][1:4] = np.arange(1, 4, dtype=np.uint8)[:, None, None]
     np.savez(path, **data)
     stats = {"count": 10, "volume_mm3": 0.01, "mean": 30.0, "median": 30.0, "fraction_below_10": 0.0}
     summary = {
@@ -92,6 +100,15 @@ def write_result(path: Path, network: netflow.Network, converged: bool = True, d
         "tissue": {"all": stats, "territory": stats, "band": stats},
         "box": {"low": low.tolist(), "high": high.tolist()},
     }  # fmt: skip
+    if regions:
+        region = {**stats, "consumption": 1e-9, "demand": 2e-9, "fraction_of_demand": 0.5}
+        summary["regions"] = {
+            "sheath": region, "gap": region,
+            "core": {**region, "depth_below_1": 150.0, "depth_below_1_reliable": 200.0,
+                     "surface_excluded_fraction": 0.17},
+            "nerve_inflow": {"gap_core": {"inflow": 3e-7}, "sheath_gap_core": {"inflow": -1e-8}},
+        }  # fmt: skip
+        summary["regions_source"] = {"file": "nerve_regions.npz"}
     path.with_suffix(".json").write_text(json.dumps(summary), encoding="utf-8")
 
 
@@ -596,7 +613,8 @@ def test_a_box_solve_takes_the_xy_view_and_shows_its_layers(runner: tuple[App, s
     options = {"spacing": 40.0, "inlet": 75.0, "consumption": 1e-4, "device": "cpu"}
     assert post(url, "box/options", {**options, "inlet": 0.0})[0] == 400
     assert post(url, "box/options", {**options, "spacing": 300.0}) == (200, {"ok": True})
-    assert "too small" in app.panel["box"]["problem"] and post(url, "box/run", {**options, "spacing": 300.0})[0] == 400
+    assert app.panel["box"]["problem"].startswith("Zoom out to choose a box")
+    assert post(url, "box/run", {**options, "spacing": 300.0})[0] == 400
     assert post(url, "box/options", options) == (200, {"ok": True})
     box = app.panel["box"]
     assert box["problem"] == "" and "estimate" in box["region"]
@@ -773,3 +791,30 @@ def test_a_2d_pick_finds_a_vessel_off_the_slice_plane_along_the_view_normal(view
     assert post(url, "flow/pick", {"position": above.tolist(), "normal": [0, 0, -1]}) == (200, {"ok": True})
     assert app.panel["flow"]["details"].startswith(f"segment {network.segname[segment]}\n")
     assert post(url, "flow/pick", {"position": [0, 0, "x"], "normal": None})[0] == 400
+
+
+def test_a_result_with_nerve_regions_shows_their_lines_and_a_hidden_labels_layer(viewer: tuple[App, str]) -> None:
+    """A result of a run with --regions (direction A) loads: the summary lists each region, the core depth and the
+    oxygen entering the nerve, as the napari panel does, plus the legend of the hidden nerve regions layer (labels 1
+    sheath, 2 gap, 3 core); a result without regions then removes that layer."""
+    app, url = viewer
+    folder = app.oxygen.results["good.npz"].parent
+    write_result(folder / "regions.npz", app.flow.result.network, regions=True)
+    try:
+        app.oxygen.offer_and_load(folder / "regions.npz")
+        wait(lambda: app.panel["oxygen"]["current"] == "regions.npz" and not app.panel["oxygen"]["busy"])
+        summary = app.panel["oxygen"]["summary"]
+        assert app.panel["oxygen"]["error"] == ""
+        sheath = "region sheath: 0.0 mm3, mean 30.0, median 30.0 mmHg, 0.0 % below 10 mmHg; uses 1e-09 cm3 O2/s"
+        assert f"{sheath} (50 % of its demand)" in summary
+        assert "core PO2 falls below 1 mmHg at 150 um depth" in summary
+        assert "  without the excluded outline (17 % of the core surface): 200 um" in summary
+        assert "oxygen entering gap + core by diffusion: 3e-07 cm3 O2/s" in summary
+        assert "net oxygen outflow from sheath + gap + core by diffusion: 1e-08 cm3 O2/s" in summary
+        assert summary.count("without the excluded outline") == 1 and REGION_LEGEND in summary
+        layer = app.viewer.state.layers[TREE_PREFIX + "nerve regions"]
+        assert not layer.visible and sorted(int(k) for k in layer.segments) == [1, 2, 3]
+        load(app, url, "good.npz")
+        assert TREE_PREFIX + "nerve regions" not in layers(app) and REGION_LEGEND not in app.panel["oxygen"]["summary"]
+    finally:
+        app.oxygen.results.pop("regions.npz", None)

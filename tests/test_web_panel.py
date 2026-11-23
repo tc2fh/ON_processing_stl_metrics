@@ -1002,14 +1002,16 @@ def test_box_view_without_xy_panel(page: Page) -> None:
 
 
 def test_box_problem_and_slow(page: Page) -> None:
-    """A problem shows below the region in red and disables Run; slow turns the region orange."""
+    """A problem (a hint such as "zoom in") shows below the region in the neutral colour and disables Run; slow turns
+    the region orange."""
     region = page.locator("#box-region")
     run = page.locator("#box-run")
-    problem = "rough upper estimate: too many points"
+    problem = "Zoom in to choose a box: the solver takes at most 20,000,000 grid points (or raise the spacing)."
+    neutral = region.evaluate("element => getComputedStyle(element).color")  # the default state has no problem
 
     set_and_wait(page, "Box problem", box=box_state(problem=problem))
     assert region.inner_text() == f"{DEFAULT_STATE['box']['region']}\n{problem}"
-    assert region.evaluate("element => getComputedStyle(element).color") == "rgb(231, 76, 60)"
+    assert region.evaluate("element => getComputedStyle(element).color") == neutral != "rgb(231, 76, 60)"
     expect(run).to_be_disabled()
 
     set_and_wait(page, "Box slow", box=box_state(slow=True))

@@ -598,9 +598,8 @@
 
       const problem = typeof box.problem === "string" ? box.problem : "";
       boxRegion.textContent = problem === "" ? box.region : `${box.region}\n${problem}`;
-      if (problem !== "") {
-        boxRegion.style.color = "#e74c3c";
-      } else if (box.slow === true) {
+      // a problem is a hint (zoom in or out, show an xy view), not an error: neutral colour, Run disabled
+      if (problem === "" && box.slow === true) {
         boxRegion.style.color = "#e67e22";
       } else {
         boxRegion.style.color = "";
