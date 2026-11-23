@@ -117,6 +117,9 @@ IMAGING_VOLUMES: list[dict[str, Any]] = []
 LOAD_ERROR: str | None = None
 FLOW_ERROR: str | None = None
 FLOW_RUN_DELAY = 0.0
+# what the page and the event stream answer: 200 (normal), or a gate's or a dead origin's answer (302 to another
+# origin as an expired Cloudflare Access session, 403, 404 as a restarted viewer, 503); open streams end on a change
+OUTAGE = 200
 OXYGEN_RUN_ERROR: str | None = None
 BOX_RUN_ERROR: str | None = None
 IMAGING_VOLUME_ERROR: str | None = None
@@ -185,7 +188,7 @@ def reset_state() -> None:
         None
     """
     global VERSION, LOAD_ERROR, FLOW_ERROR, FLOW_RUN_DELAY, OXYGEN_RUN_ERROR, BOX_RUN_ERROR
-    global IMAGING_VOLUME_ERROR
+    global IMAGING_VOLUME_ERROR, OUTAGE
     with COND:
         STATE.clear()
         STATE.update(copy.deepcopy(DEFAULT_STATE))
@@ -206,6 +209,7 @@ def reset_state() -> None:
         LOAD_ERROR = None
         FLOW_ERROR = None
         FLOW_RUN_DELAY = 0.0
+        OUTAGE = 200
         OXYGEN_RUN_ERROR = None
         BOX_RUN_ERROR = None
         IMAGING_VOLUME_ERROR = None
@@ -224,6 +228,22 @@ def set_state(**changes: Any) -> None:
     global VERSION
     with COND:
         STATE.update(changes)
+        VERSION += 1
+        COND.notify_all()
+
+
+def set_outage(status: int) -> None:
+    """Make the page and the event stream answer a status (200 restores them); open streams end.
+
+    Args:
+        status: 200, 302 (redirect to another origin), 403, 404 or 503.
+
+    Returns:
+        None
+    """
+    global OUTAGE, VERSION
+    with COND:
+        OUTAGE = status
         VERSION += 1
         COND.notify_all()
 
@@ -441,6 +461,9 @@ class StubHandler(BaseHTTPRequestHandler):
             while True:
                 with COND:
                     COND.wait_for(lambda current=sent: VERSION != current, timeout=1.0)
+                    if OUTAGE != 200:
+                        self.close_connection = True
+                        return
                     if VERSION == sent:
                         continue
                     sent = VERSION
@@ -457,7 +480,14 @@ class StubHandler(BaseHTTPRequestHandler):
             None
         """
         path = self.path.split("?", 1)[0]
-        if path == f"{PREFIX}/":
+        if OUTAGE != 200 and path in (f"{PREFIX}/", f"{PREFIX}/api/events"):
+            self.send_response(OUTAGE)
+            if OUTAGE == 302:  # an access gate sends the browser to its sign-in page on another origin
+                self.send_header("Location", "http://sign-in.invalid/login")
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif path == f"{PREFIX}/":
             self._send_file(STATIC / "index.html", "text/html; charset=utf-8")
         elif path == f"{PREFIX}/static/panel.css":
             self._send_file(STATIC / "panel.css", "text/css; charset=utf-8")
@@ -1519,3 +1549,46 @@ def test_screenshot(page: Page) -> None:
 
     page.screenshot(path=str(ARTIFACTS / "web_panel.png"))
 
+
+
+@pytest.mark.parametrize("status", [302, 403, 404])
+def test_a_stream_closed_for_good_says_how_to_go_on(page: Page, status: int) -> None:
+    """When the event stream ends and the server then answers with a sign-in redirect or 403 (an expired access
+    session) or 404 (a restarted viewer), the browser does not reconnect: the banner says so, without "reconnecting",
+    and a redirect or 403 offers a reload that brings the panel back."""
+    banner = page.locator("#connection")
+    expect(banner).to_be_hidden()
+    set_outage(status)
+    expected = "was probably restarted" if status == 404 else "sign-in has probably expired"
+    expect(banner).to_contain_text(expected, timeout=15000)
+    expect(banner).to_have_class("connection error")
+    expect(banner).not_to_contain_text("reconnecting")
+    expect(page.locator("#reload")).to_be_visible()
+    set_outage(200)
+    page.wait_for_timeout(3000)  # no retries of its own: it stays until the reload
+    expect(banner).to_contain_text(expected)
+    page.locator("#reload").click()
+    set_and_wait(page, "After reload")
+    expect(banner).to_be_hidden()
+
+
+def test_a_dead_origin_is_retried_until_it_answers(page: Page) -> None:
+    """A 503 (a tunnel whose origin is down) shows "reconnecting" and is retried; once the server answers again the
+    banner goes and new states arrive."""
+    banner = page.locator("#connection")
+    set_outage(503)
+    expect(banner).to_contain_text("reconnecting", timeout=15000)
+    expect(banner).not_to_have_class("connection error")
+    expect(page.locator("#reload")).to_be_hidden()
+    page.wait_for_timeout(2500)  # at least one retry fails
+    expect(banner).to_contain_text("reconnecting")
+    set_outage(200)
+    expect(banner).to_be_hidden(timeout=15000)
+    set_and_wait(page, "Back again")
+
+
+def test_the_connection_banner_shows_without_flow_or_oxygen(page: Page) -> None:
+    """An Imaris-only panel (no flow, box or oxygen section) still shows a lost connection."""
+    set_and_wait(page, "Imaris viewer", flow=None, box=None, oxygen=None, imaging=imaging_state())
+    set_outage(403)
+    expect(page.locator("#connection")).to_contain_text("sign-in has probably expired", timeout=15000)

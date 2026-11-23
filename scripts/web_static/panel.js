@@ -7,7 +7,11 @@
    */
   function start() {
     const HIDDEN_KEY = "oxygen-panel-hidden";
-    const CONNECTION_LOST = "Connection lost, reconnecting...";
+    const CONNECTION_LOST = "Connection to the viewer lost, reconnecting...";
+    const SIGNED_OUT = "The connection to the viewer was closed: the sign-in has probably expired. Reload the page to "
+      + "sign in again.";
+    const RESTARTED = "The viewer no longer answers at this address: it was probably restarted. Open its new address.";
+    const RETRY_MS = [1000, 2000, 5000, 10000, 30000];
     const DETAILS_HINT = "Click a vessel in the viewer to show its details.";
     const panel = document.getElementById("panel");
     const showButton = document.getElementById("show");
@@ -63,7 +67,10 @@
 
     let state = null;
     let viewerSet = false;
-    let disconnected = false;
+    let retries = 0;
+    const connection = document.getElementById("connection");
+    const connectionText = document.getElementById("connection-text");
+    const reloadButton = document.getElementById("reload");
     const localErrors = { flow: "", box: "", oxygen: "", imaging: "" };
     const optionsTimers = { box: 0, oxygen: 0 };
     let lastSolvers = null;
@@ -169,7 +176,7 @@
       return block;
     }
 
-    /** Show a section's error, progress or connection message in its status line.
+    /** Show a section's error or progress message in its status line.
      * @param {HTMLElement} line - The section's status line.
      * @param {object|null} section - The section's state, or null when hidden.
      * @param {string} localError - The error of the section's last refused action, or "".
@@ -186,8 +193,6 @@
         isError = true;
       } else if (section && section.status) {
         message = section.status;
-      } else if (disconnected) {
-        message = CONNECTION_LOST;
       }
       line.textContent = message;
       line.classList.toggle("error", isError);
@@ -1116,19 +1121,73 @@
 
     applyPanelHidden(readPanelHidden());
 
-    const events = new EventSource("api/events");
-    events.onmessage = (event) => {
-      disconnected = false;
-      render(JSON.parse(event.data));
-    };
-    events.onerror = () => {
-      if (events.readyState !== EventSource.OPEN) {
-        disconnected = true;
-        renderStatus(flowStatus, state && state.flow, localErrors.flow);
-        renderStatus(boxStatus, state && state.box, localErrors.box);
-        renderStatus(oxygenStatus, state && state.oxygen, localErrors.oxygen);
+    /** Show the connection banner over the panel, or hide it.
+     * @param {string} text - The message, or "" to hide the banner.
+     * @param {boolean} final - Whether only a reload can help (the banner then offers one).
+     * @returns {void}
+     */
+    function showConnection(text, final) {
+      connectionText.textContent = text;
+      connection.classList.toggle("error", final);
+      reloadButton.hidden = !final;
+      connection.hidden = text === "";
+    }
+
+    /** Find out why the event stream failed, by fetching the page without following redirects. A redirect, 401 or
+     * 403 is a lost sign-in (a tunnel's access gate such as Cloudflare Access: its redirect to the sign-in origin is
+     * a network error to the stream, which the browser would retry forever) and 404 a restarted viewer (new token):
+     * only a reload or the new address mends those, so the stream is closed. Anything else (5xx from a tunnel whose
+     * origin is down, a network error) is retried: by the browser while the stream is still connecting, else here,
+     * later each time.
+     * @param {EventSource} events - The failed stream.
+     * @returns {Promise<void>} Resolves once the banner shows the outcome.
+     */
+    async function diagnose(events) {
+      let status = 0;
+      try {
+        const response = await fetch("./", { cache: "no-store", redirect: "manual" });
+        status = response.type === "opaqueredirect" ? 302 : response.status;
+      } catch (error) {
+        status = 0;
       }
-    };
+      if (events.readyState === EventSource.OPEN) {
+        return; // it reconnected meanwhile
+      }
+      if (status === 302 || status === 401 || status === 403 || status === 404) {
+        events.close();
+        showConnection(status === 404 ? RESTARTED : SIGNED_OUT, true);
+        return;
+      }
+      showConnection(CONNECTION_LOST, false);
+      if (events.readyState === EventSource.CLOSED) {
+        setTimeout(connect, RETRY_MS[Math.min(retries, RETRY_MS.length - 1)]);
+        retries += 1;
+      }
+    }
+
+    /** Open the event stream that carries the whole state; a failure is diagnosed (diagnose).
+     * @returns {void}
+     */
+    function connect() {
+      const events = new EventSource("api/events");
+      events.onmessage = (event) => {
+        retries = 0;
+        showConnection("", false);
+        render(JSON.parse(event.data));
+      };
+      events.onerror = () => {
+        if (connection.classList.contains("error")) {
+          return; // already told to reload
+        }
+        showConnection(CONNECTION_LOST, false);
+        diagnose(events);
+      };
+    }
+
+    reloadButton.addEventListener("click", () => {
+      window.location.reload();
+    });
+    connect();
   }
 
   if (document.readyState === "loading") {
