@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -1034,3 +1035,38 @@ def test_a_quick_tunnel_gives_its_host_or_says_why_not(
         terminate(process, job)
     assert process.poll() is not None
     assert not psutil.wait_procs(started, timeout=10)[1]  # every process it started is gone too
+
+
+def test_a_fresh_viewer_shows_its_data_without_any_interaction(tmp_path: Path, page: Page) -> None:
+    """Opened and left alone, the default views fill: the vessel meshes and image chunks are requested and the 3D view
+    and a 2D view hold coloured pixels. The waiting is done with Playwright's own wait_for_timeout: a Python
+    time.sleep blocks Playwright's driver connection, and Chromium's chunk worker then stays paused, which looks like
+    a viewer that never loads (the empty views seen 2026-11-23 were that)."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    write_ims(tmp_path / "image.ims", channels=1, levels=3)
+    app, url = serve(NETWORK, images=(tmp_path / "image.ims",), token="fresh-" + "f" * 32)
+    try:
+        context = page.context.browser.new_context(viewport={"width": 1600, "height": 1000})  # a fresh browser tab
+        fresh = context.new_page()
+        kinds: Counter = Counter()
+        fresh.on("response", lambda r: kinds.update([r.url.split("/neuroglancer/")[1].split("/")[0]])
+                 if "/neuroglancer/" in r.url and r.status == 200 else None)  # fmt: skip
+        fresh.goto(url, wait_until="domcontentloaded")
+        panels = fresh.frame_locator("#viewer").locator(".neuroglancer-panel")
+        filled = []
+        for _ in range(60):
+            fresh.wait_for_timeout(1000)
+            if kinds["mesh"] and kinds["npz"] and panels.count() >= 4:
+                shots = [np.asarray(Image.open(BytesIO(panels.nth(i).screenshot())).convert("RGB")) for i in range(4)]
+                filled = [int(((shot.max(axis=2) - shot.min(axis=2)) > 40).sum()) for shot in shots]
+                if filled[0] > 1000 and max(filled[1:]) > 1000:
+                    break
+        context.close()
+        assert kinds["mesh"] and kinds["npz"], dict(kinds)
+        assert filled and filled[0] > 1000 and max(filled[1:]) > 1000, filled  # coloured pixels in 3D and in 2D
+    finally:
+        for ims in app.files:
+            ims.close()

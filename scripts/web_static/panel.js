@@ -467,8 +467,23 @@
           style.textContent =
             '.neuroglancer-layer-list-panel-item > input[type="checkbox"] { display: none; }\n' +
             '.neuroglancer-layer-list-panel-item[data-visible="false"] ' +
-            '.neuroglancer-layer-list-panel-item-name { opacity: 0.45; }';
+            '.neuroglancer-layer-list-panel-item-name { opacity: 0.45; }\n' +
+            "li[data-panel-hidden] { display: none !important; }";
           doc.head.appendChild(style);
+          // Neuroglancer's own "Connecting to / Disconnected from Python server" line is hidden: behind a proxy that
+          // holds back streams (a Cloudflare quick tunnel) its state stream never reports itself open although every
+          // update arrives, and the panel's connection banner already says when the server cannot be reached.
+          const hideConnection = () => {
+            for (const item of doc.querySelectorAll("li:not([data-panel-hidden])")) {
+              if (/^(Connecting to|Disconnected from) Python server/.test(item.textContent || "")) {
+                item.setAttribute("data-panel-hidden", "");
+              }
+            }
+          };
+          new MutationObserver(hideConnection).observe(doc.body || doc.documentElement, {
+            childList: true, subtree: true, characterData: true,
+          });
+          hideConnection();
         }
       } catch (error) {
         // The iframe document may be unreachable; the page works without the tweaks.

@@ -380,7 +380,9 @@ def viewer_body(with_viewer: bool) -> bytes:
         '<input type="checkbox">'
         '<input class="neuroglancer-layer-list-panel-item-name" value="y"></div>'
     )
-    return f"<!doctype html><html><body><h1>Stub viewer</h1>{rows}{script}</body></html>".encode()
+    status = ('<ul class="status"><li id="status-python" style="display: block">Connecting to Python server</li>'
+              '<li id="status-other" style="display: block">Loading chunks</li></ul>')
+    return f"<!doctype html><html><body><h1>Stub viewer</h1>{rows}{status}{script}</body></html>".encode()
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -836,6 +838,23 @@ def test_layer_list_tweaks(page: Page) -> None:
     name = ".neuroglancer-layer-list-panel-item-name"
     assert hidden.locator(name).evaluate("element => getComputedStyle(element).opacity") == "0.45"
     assert visible.locator(name).evaluate("element => getComputedStyle(element).opacity") == "1"
+
+
+def test_the_python_connection_line_of_neuroglancer_is_hidden(page: Page) -> None:
+    """Neuroglancer's "Connecting to / Disconnected from Python server" status line is hidden (the panel's banner
+    reports the connection), also when neuroglancer shows it again or changes its text; other status lines stay."""
+    frame = page.frame_locator("#viewer")
+    expect(frame.locator("#status-python")).to_be_hidden()
+    expect(frame.locator("#status-other")).to_be_visible()
+    frame.locator("body").evaluate("""() => {
+        const line = document.createElement('li');
+        line.id = 'status-later';
+        line.textContent = 'Disconnected from Python server.  Retrying in 1 seconds.';
+        document.querySelector('ul.status').appendChild(line);
+        document.getElementById('status-python').style.display = 'block';
+    }""")
+    expect(frame.locator("#status-later")).to_be_hidden()
+    expect(frame.locator("#status-python")).to_be_hidden()
 
 
 def test_imaging_volume_switch(page: Page) -> None:
