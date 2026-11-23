@@ -12,8 +12,8 @@ import gzip
 import http.client
 import io
 import json
+import logging
 import shutil
-import tempfile
 import time
 import zlib
 from collections.abc import Callable, Iterator
@@ -702,14 +702,14 @@ def test_results_are_offered_by_path_and_spacing_is_rounded_as_the_name(runner: 
     assert (app.panel["oxygen"]["spacing"], app.panel["oxygen"]["band"]) == (50.0, 80.0)
 
 
-def test_cancel_kills_a_running_worker_and_its_children(runner: tuple[App, str, Path]) -> None:
+def test_cancel_kills_a_running_worker_and_its_children(runner: tuple[App, str, Path], tmp_path: Path) -> None:
     """A flow run cancelled while its worker certainly still runs (a stand-in that waits) ends as Cancelled, and the
     worker, the process it started and the run's folder are gone."""
     import psutil
 
     app, url, _ = runner
     run = app.flow.run
-    run.worker = "tests.web_slow_worker"
+    run.worker, run.parent = "tests.web_slow_worker", str(tmp_path)  # the run folder goes into this test's own
     found: list[Path] = []
 
     def started() -> bool:
@@ -718,7 +718,7 @@ def test_cancel_kills_a_running_worker_and_its_children(runner: tuple[App, str, 
         Returns:
             True once the file holds two ids (it is then kept in `found`).
         """
-        for path in Path(tempfile.gettempdir()).glob("netflow_*/pids.txt"):
+        for path in tmp_path.glob("netflow_*/pids.txt"):
             if len(path.read_text(encoding="utf-8").split()) == 2:
                 found.append(path)
                 return True
@@ -736,12 +736,13 @@ def test_cancel_kills_a_running_worker_and_its_children(runner: tuple[App, str, 
         wait(lambda: not any(psutil.pid_exists(pid) for pid in pids), 10)
         wait(lambda: not found[0].parent.exists(), 10)
     finally:
-        run.worker = "scripts.solver_worker"
+        run.worker, run.parent = "scripts.solver_worker", None
 
 
 def test_po2_layers_share_the_highest_inlet_of_the_visible_ones(viewer: tuple[App, str]) -> None:
-    """With a whole-tree result at inlet 75 and a box result at inlet 100 both visible, every PO2 layer gets the limits
-    0 to 100 (colour bar and image shader); hiding the box's PO2 layers brings them back to 75."""
+    """As napari's share_colorbar: with a whole-tree result at inlet 75 and a box result at inlet 100, every PO2 layer
+    gets the limits 0 to 100 (colour bar, image shader, object colours), also while the box layers are hidden; removing
+    the box result brings them back to 75."""
     from types import SimpleNamespace
 
     from scripts.web_layers import box_layers
@@ -772,8 +773,10 @@ def test_po2_layers_share_the_highest_inlet_of_the_visible_ones(viewer: tuple[Ap
         for layer in state.layers:
             if layer.name.startswith("box "):
                 layer.visible = False
-    wait(lambda: high() == 75.0 and "/ 75.0," in app.viewer.state.layers[TREE_PREFIX + "tissue PO2 [mmHg]"].shader)
+    time.sleep(1)  # follow_state has seen the hidden layers
+    assert high() == 100.0 and "/ 100.0," in app.viewer.state.layers[TREE_PREFIX + "tissue PO2 [mmHg]"].shader
     app.replace(lambda name: name.startswith("box "), [])
+    wait(lambda: high() == 75.0 and "/ 75.0," in app.viewer.state.layers[TREE_PREFIX + "tissue PO2 [mmHg]"].shader)
 
 
 def test_a_2d_pick_finds_a_vessel_off_the_slice_plane_along_the_view_normal(viewer: tuple[App, str]) -> None:
@@ -818,3 +821,86 @@ def test_a_result_with_nerve_regions_shows_their_lines_and_a_hidden_labels_layer
         assert TREE_PREFIX + "nerve regions" not in layers(app) and REGION_LEGEND not in app.panel["oxygen"]["summary"]
     finally:
         app.oxygen.results.pop("regions.npz", None)
+
+
+def test_the_server_is_secured_before_it_listens_and_redacts_the_token(
+    viewer: tuple[App, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The neuroglancer server got the guard and an 8 MiB request limit in the call that started listening; a larger
+    body is refused before any handler; a POST from another site's page (Origin) is refused, also on neuroglancer's
+    own state route; the token never reaches the log (an uncaught error in neuroglancer's action route logs its
+    URL)."""
+    import neuroglancer.server
+
+    from scripts.web_viewer import MAX_REQUEST_BYTES
+
+    _, url = viewer
+    server = neuroglancer.server.global_server
+    assert neuroglancer.server.Server._attempt_to_start_server.secured
+    assert server.http_server.max_buffer_size == server.http_server.conn_params.max_body_size == MAX_REQUEST_BYTES
+    base = url.split("/app/", 1)[0]
+    try:
+        status = request(f"{base}/action/{TOKEN}", "POST", b" " * (MAX_REQUEST_BYTES + 1))[0]
+    except (ConnectionError, http.client.HTTPException):
+        status = 400  # tornado may also drop the connection
+    assert status == 400
+    json_post = {"Content-Type": "application/json", "Origin": "https://attacker.example"}
+    assert request(f"{url}api/oxygen/load", "POST", b"{}", json_post)[0] == 403
+    assert request(f"{base}/state/{TOKEN}", "POST", b"{}", {"Origin": "https://attacker.example"})[0] == 403
+    same = {"Content-Type": "application/json", "Origin": base}
+    assert request(f"{url}api/oxygen/load", "POST", b'{"name": "nothing"}', same)[0] == 400  # refused by the action
+    with caplog.at_level(logging.ERROR, logger="tornado.application"):
+        assert request(f"{base}/action/{TOKEN}", "POST", b"not json")[0] == 500
+        wait(lambda: "Uncaught exception" in caplog.text, 10)
+    assert "<token>" in caplog.text and TOKEN not in caplog.text
+
+
+def test_chunks_of_the_vessel_meshes_and_hand_made_scales_are_refused(viewer: tuple[App, str]) -> None:
+    """A tube layer's placeholder volume answers no chunk (400), and a whole-tree volume refuses scales the client
+    never asks for (not powers of two, far from isotropic) and requests that read too much, but serves its own."""
+    app, url = viewer
+    base = url.split("/app/", 1)[0]
+    tubes = str(app.viewer.state.layers["flow, log10 [nl/min]"].source[0].url).removeprefix("python://volume/")
+    assert request(f"{base}/neuroglancer/npz/{tubes}/1,1,1/0,0,0/64,64,64")[0] == 400
+    load(app, url, "good.npz")
+    tissue = app.viewer.state.layers[TREE_PREFIX + "tissue PO2 [mmHg]"].source[0].url
+    key = str(tissue).removeprefix("python://volume/")
+    assert request(f"{base}/neuroglancer/npz/{key}/1,1,1/0,0,0/4,4,4")[0] == 200
+    for scale in ("3,3,3", "1,64,64", "0,1,1"):
+        assert request(f"{base}/neuroglancer/npz/{key}/{scale}/0,0,0/1,1,1")[0] == 400, scale
+
+
+def test_a_3d_pick_follows_the_camera_ray_through_the_mouse(viewer: tuple[App, str], page: Page) -> None:
+    """In the 3D view the page sends the ray from the camera through the mouse: it passes through the surface point
+    under the mouse, and the vessel there is named; the server picks along the ray only forward of the camera, so a
+    position on anything in front (an image slice) does not hide the vessel."""
+    app, url = viewer
+    network = app.flow.result.network
+    start, end = segment_ends(network)
+    segment = int(np.argsort(network.diam)[-3])
+    with app.viewer.txn() as state:
+        for layer in state.layers:
+            layer.visible = layer.name == "flow, log10 [nl/min]"
+        step = state.dimensions.scales[0] / 1e-6
+        state.layout = "3d"
+        state.position = (start[segment] + end[segment]) / 2 / step
+        state.projection_scale = 20 * network.diam[segment] / step
+    panel = page.frame_locator("#viewer").locator(".neuroglancer-panel").first
+    time.sleep(3)
+    page.evaluate("""() => { window.__picks = []; const original = window.fetch;
+      window.fetch = (url, options) => { if (String(url).includes('flow/hover')) window.__picks.push(options.body);
+        return original(url, options); }; }""")
+    box = panel.bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2 - 3, box["y"] + box["height"] / 2)
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.locator("#hover").filter(has_text=f"segment {network.segname[segment]},").wait_for(timeout=10000)
+    sent = json.loads(page.evaluate("() => window.__picks[window.__picks.length - 1]"))
+    ray, point = sent["ray"], np.array(sent["position"])
+    assert sent["normal"] is None and ray["pixel"] > 0
+    origin, direction = np.array(ray["origin"]), np.array(ray["direction"]) / np.linalg.norm(ray["direction"])
+    offset = point - origin
+    assert np.linalg.norm(offset - (offset @ direction) * direction) < 3 * ray["pixel"]  # the point lies on the ray
+    ahead = {**sent, "position": (origin + 0.01 * (offset @ direction) * direction).tolist()}  # something in front
+    assert post(url, "flow/hover", ahead)[1]["text"].startswith(f"segment {network.segname[segment]},")
+    behind = {**sent, "ray": {**ray, "origin": (point + 5 * network.diam[segment] / step * direction).tolist()}}
+    assert post(url, "flow/hover", behind)[1]["text"] != post(url, "flow/hover", sent)[1]["text"]

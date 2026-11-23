@@ -25,8 +25,14 @@ def test_line_enters_the_nearest_tube_first() -> None:
     radius = np.ones(2)
     direction = np.array([0.0, 0.0, 1.0])
     assert pick_segment(start, end, radius, np.array([5.0, 0.0, 0.0]), direction, 0.5) == 0
-    # The origin lies between the tubes, so the nearer one is entered at a negative t and still wins.
+    # The line is infinite: the tube entered first along the direction wins, here the one behind the origin
+    # (negative t); a 3D view's ray (ahead=True) only looks forward from its origin, so it finds the other one.
     assert pick_segment(start, end, radius, np.array([5.0, 0.0, 150.0]), direction, 0.5) == 0
+    assert pick_segment(start, end, radius, np.array([5.0, 0.0, 150.0]), direction, 0.5, ahead=True) == 1
+    assert pick_segment(start, end, radius, np.array([5.0, 0.0, 250.0]), direction, 0.5, ahead=True) is None
+    beside = np.array([5.0, 1.3, 150.0])  # misses both walls: the closest-axis fallback, also only ahead
+    assert pick_segment(start, end, radius, beside, direction, 0.5, ahead=True) == 1
+    assert pick_segment(start, end, radius, beside, -direction, 0.5, ahead=True) == 0
     # With the depths swapped, the other tube is entered first along the same line.
     swapped = np.array([[0.0, 0.0, 200.0], [0.0, 0.0, 100.0]])
     swapped_end = swapped + np.array([10.0, 0.0, 0.0])

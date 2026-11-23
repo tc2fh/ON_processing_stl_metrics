@@ -44,6 +44,8 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
+from urllib.parse import urlsplit
+
 import greens
 import netflow
 import neuroglancer
@@ -111,6 +113,7 @@ CACHE_SECONDS = 2.0  # how often the panel's Imaris cache line is refreshed
 NO_XY_VIEW = "The box is the visible area of the xy view: show an xy view (the panel measures its size)."
 INLET_RANGE = (1.0, 760.0)  # mmHg, as the napari panel: no oxygen at the inlet is no model
 MAX_BODY_BYTES = 64 * 1024  # the largest action body accepted
+MAX_REQUEST_BYTES = 8 * 1024 * 1024  # the largest request the server buffers (neuroglancer's state posts included)
 ALLOWED_HOSTS: set[str] = set()  # Host headers the server answers (its own address and the allowed tunnel hosts)
 TOKENS: set[str] = set()  # the viewers' tokens, redacted from logs
 OUTDATED = "OUTDATED: the NetFlow result has changed since this result was shown."
@@ -152,6 +155,7 @@ class WorkerRun:
     and the folder (also the solver's own TEMP) is deleted after the run ended in any way."""
 
     worker = "scripts.solver_worker"  # the module run with -m (tests substitute one that waits)
+    parent: str | None = None  # where the run folders go (None: the system's temp folder; tests use their own)
 
     def __init__(self) -> None:
         """Create an idle runner.
@@ -182,7 +186,7 @@ class WorkerRun:
         with self.lock:
             if self.process is not None:
                 return "a run is in progress"
-            folder = Path(tempfile.mkdtemp(prefix=f"{kind}_"))
+            folder = Path(tempfile.mkdtemp(prefix=f"{kind}_", dir=self.parent))
             command = [sys.executable, "-m", self.worker, str(folder / "job.pkl"),
                        str(folder / "result.pkl")]  # fmt: skip
             try:
@@ -276,6 +280,7 @@ class App:
         self.version = 0
         self.listeners: set[asyncio.Event] = set()  # one per open event stream, used on the event loop only
         self.bars: dict[str, dict] = {}  # the colour bar of every layer that has one, by layer name
+        self.bars_lock = threading.Lock()  # replace writes the bars on any thread, follow_state reads them
         self.visible: set[str] = set()
         self.hiding: set[str] = set()  # layers this App is about to hide
         self.flow: FlowSection | None = None
@@ -321,6 +326,9 @@ class App:
     def replace(self, old: Callable[[str], bool], shown: list[Shown]) -> None:
         """Replace layers in one state transaction: the new ones take the place of the first layer whose name passes
         `old` (or go to the end), those layers go, and a new layer named like a removed one keeps its visibility.
+        Then all PO2 layers (whole tree and box, hidden ones too) get the limits 0 to the highest inlet PO2 among them,
+        exactly as napari's share_colorbar sets them when a layer is added or removed (showing or hiding a layer
+        changes nothing): tissue layers a new shader, vessel and tip layers new object colours.
 
         Args:
             old: Tells whether a layer (by name) goes.
@@ -329,6 +337,13 @@ class App:
         Returns:
             None.
         """
+        with self.bars_lock:
+            bars = {name: bar for name, bar in self.bars.items() if not old(name)}
+            bars.update({name: bar for name, _, _, bar in shown if bar is not None})
+            po2 = [bar for bar in bars.values() if bar["label"] == PO2_BAR]
+            for bar in po2:  # napari's share_colorbar: 0 to the highest inlet of all PO2 layers, hidden ones too
+                bar["high"] = max(other["inlet"] for other in po2)
+            self.bars = bars
         with self.viewer.txn() as state:
             kept = list(state.layers)
             visible = {layer.name: layer.visible is not False for layer in kept}
@@ -341,6 +356,12 @@ class App:
                 + [layer for layer in kept[place:] if not old(layer.name)]
             )
             names = [layer.name for layer in state.layers]
+            for layer in state.layers:  # every PO2 layer gets the shared limits
+                bar = bars.get(layer.name)
+                if bar is not None and bar["label"] == PO2_BAR and bar.get("image"):
+                    layer.shader = image_shader(colour_table("po2"), bar["low"], bar["high"])
+                elif bar is not None and bar["label"] == PO2_BAR and "values" in bar:
+                    layer.segment_colors = key_colours(bar["values"], "po2", bar["low"], bar["high"])
             groups = [state.layout] if isinstance(state.layout, neuroglancer.StackLayout) else []
             while groups:  # the views of a row or column layout list their layers; a plain layout shows them all
                 group = groups.pop()
@@ -349,13 +370,10 @@ class App:
                         groups.append(child)
                     else:
                         child.layers = names
-        self.bars = {name: bar for name, bar in self.bars.items() if not old(name)}
-        self.bars.update({name: bar for name, _, _, bar in shown if bar is not None})
         self.follow_state()
 
     def follow_state(self) -> None:
-        """Give all PO2 layers the limits 0 to the highest inlet PO2 among the visible ones (napari's share_colorbar),
-        keep at most one tube layer visible (the one shown last: a flow quantity or the vessel PO2 of a whole-tree
+        """Keep at most one tube layer visible (the one shown last: a flow quantity or the vessel PO2 of a whole-tree
         or box result, as napari shows one flow quantity at a time) and show the colour bars of the visible layers in
         layer order, one per label (the PO2 layers share one). Called on every neuroglancer state change,
         so it reads the raw state only.
@@ -380,37 +398,15 @@ class App:
             names = [name for name in names if name not in self.hiding]
             self.loop.call_soon_threadsafe(self.hide, hidden)
         self.visible = set(names)
-        po2 = [bar for name, bar in self.bars.items() if bar["label"] == PO2_BAR]
-        inlets = [self.bars[name]["inlet"] for name in names if self.bars.get(name, {}).get("label") == PO2_BAR]
-        if inlets and any(bar["high"] != max(inlets) for bar in po2):
-            for bar in po2:
-                bar["high"] = max(inlets)
-            self.loop.call_soon_threadsafe(self.recolour)
         bars, labels = [], set()
-        for name in names:
-            bar = self.bars.get(name)
-            if bar is not None and bar["label"] not in labels:
-                labels.add(bar["label"])
-                stops = hex_colours(colour_table(bar["table"]))
-                bars.append({"label": bar["label"], "low": bar["low"], "high": bar["high"], "stops": stops})
+        with self.bars_lock:
+            for name in names:
+                bar = self.bars.get(name)
+                if bar is not None and bar["label"] not in labels:
+                    labels.add(bar["label"])
+                    stops = hex_colours(colour_table(bar["table"]))
+                    bars.append({"label": bar["label"], "low": bar["low"], "high": bar["high"], "stops": stops})
         self.update(None, colorbars=bars)
-
-    def recolour(self) -> None:
-        """Give every PO2 layer the colours of its colour bar's current limits (event loop, after follow_state shared
-        them): image layers a new shader, tube and ball layers new object colours.
-
-        Returns:
-            None.
-        """
-        with self.viewer.txn() as state:
-            for layer in state.layers:
-                bar = self.bars.get(layer.name)
-                if bar is None or bar["label"] != PO2_BAR:
-                    continue
-                if bar.get("image"):
-                    layer.shader = image_shader(colour_table("po2"), bar["low"], bar["high"])
-                elif "values" in bar:
-                    layer.segment_colors = key_colours(bar["values"], "po2", bar["low"], bar["high"])
 
     def watch_cache(self) -> None:
         """Show how much of its budget each Imaris file's chunk cache uses, every CACHE_SECONDS (daemon thread).
@@ -440,18 +436,22 @@ class App:
         self.hiding.difference_update(names)
 
     def vessel_at(self, body: dict) -> int | None:
-        """Find the flowing vessel under the mouse, as napari does: in a 2D view along the line through the mouse
-        position along the view's normal (the 2D views draw the vessels of the whole depth), the vessel the line enters
-        first, else the one passing within CLICK_PIXELS of it; in the 3D view (no normal: the position lies on a
-        surface) the vessel whose wall is nearest, within CLICK_PIXELS.
+        """Find the flowing vessel under the mouse, as napari does (scripts.viewer_core.pick_segment): in a 2D view
+        along the line through the mouse position along the view's normal (the 2D views draw the vessels of the whole
+        depth), the vessel the line enters first, else the one passing within CLICK_PIXELS of it; in the 3D view along
+        the ray from the camera through the mouse (image slices and other layers in front do not hide a vessel), the
+        vessel the ray enters first, else the one passing within CLICK_PIXELS. Without normal or ray (an older page),
+        the vessel whose wall is nearest the position, within CLICK_PIXELS of the 2D views' zoom.
 
         Args:
-            body: {"position": three global coordinates, "normal": three numbers or null} from the panel page.
+            body: {"position": three global coordinates, "normal": three numbers or null, "ray": null or {"origin":
+                the camera's near point, "direction": three numbers, "pixel": global units per screen pixel at the
+                mouse position}} from the panel page.
 
         Returns:
             The vessel's segment index, or None (also without a flow section or for a malformed body).
         """
-        position, normal = body.get("position"), body.get("normal")
+        position, normal, ray = body.get("position"), body.get("normal"), body.get("ray")
 
         def numbers(value: object) -> bool:
             """Tell whether a value is a list of three finite numbers.
@@ -467,14 +467,23 @@ class App:
 
         if self.flow is None or not numbers(position) or not (normal is None or numbers(normal)):
             return None
+        if ray is not None and not (isinstance(ray, dict) and numbers(ray.get("origin"))
+                                    and numbers(ray.get("direction")) and isinstance(ray.get("pixel"), int | float)
+                                    and np.isfinite(ray["pixel"]) and ray["pixel"] > 0):  # fmt: skip
+            return None
         state = self.viewer.state
         um = np.array(state.dimensions.scales, dtype=float) / 1e-6  # um per global unit
         tolerance = CLICK_PIXELS * float(state.cross_section_scale or 1.0) * float(um.max())
         point = np.asarray(position, dtype=float) * um
-        if normal is None or not np.linalg.norm(normal) > 0:
-            return self.flow.pick(point, tolerance)
         _, segments, start, end, radius = self.flow.shown
-        index = pick_segment(start, end, radius, point, np.asarray(normal, dtype=float), tolerance)
+        if ray is not None and np.linalg.norm(ray["direction"]) > 0:
+            origin, direction = np.asarray(ray["origin"], dtype=float) * um, np.asarray(ray["direction"], float) * um
+            index = pick_segment(start, end, radius, origin, direction, CLICK_PIXELS * ray["pixel"] * float(um.max()),
+                                 ahead=True)  # fmt: skip
+        elif normal is not None and np.linalg.norm(normal) > 0:
+            index = pick_segment(start, end, radius, point, np.asarray(normal, dtype=float), tolerance)
+        else:
+            return self.flow.pick(point, tolerance)
         return None if index is None else int(segments[index])
 
 
@@ -1016,9 +1025,11 @@ class OxygenSection:
 
 
 def guard(handler: tornado.web.RequestHandler) -> None:
-    """Refuse a request whose Host is not this server's own address or an allowed tunnel host (DNS rebinding), and
-    keep the URL (which holds the token) out of any page a link leads to. Installed as `prepare` of every handler of
-    the server, neuroglancer's included.
+    """Refuse a request whose Host is not this server's own address or an allowed tunnel host (DNS rebinding) and a
+    POST whose Origin is another site (cross-site requests: neuroglancer's client posts its state and actions as
+    plain text, which a page of any site could send too), and keep the URL (which holds the token) out of any page a
+    link leads to. Installed as `prepare` of every handler of the server, neuroglancer's included, before the server
+    starts (secure_server).
 
     Args:
         handler: The request handler.
@@ -1027,11 +1038,49 @@ def guard(handler: tornado.web.RequestHandler) -> None:
         None.
 
     Raises:
-        tornado.web.HTTPError: 403 for another Host.
+        tornado.web.HTTPError: 403 for another Host or a cross-site POST.
     """
     handler.set_header("Referrer-Policy", "no-referrer")
     if handler.request.host.lower() not in ALLOWED_HOSTS:
         raise tornado.web.HTTPError(403)
+    origin = handler.request.headers.get("Origin")
+    if handler.request.method == "POST" and origin is not None and urlsplit(origin).netloc.lower() not in ALLOWED_HOSTS:
+        raise tornado.web.HTTPError(403)  # a page of another site (neuroglancer's own POSTs are plain text)
+
+
+def secure_server() -> None:
+    """Make the neuroglancer server safe before it accepts its first connection: its handlers get the guard, its
+    request size limit drops from 1 GiB (meant for screenshots, which this viewer does not take) to MAX_REQUEST_BYTES
+    (tornado buffers a body before any handler can refuse it), the token is redacted from tornado's logs and the
+    responses are compressed (Compress). The limits are set on the server's own event loop, in the call that starts
+    listening, so no connection is accepted before. Call before the first neuroglancer.Viewer; later calls do nothing.
+
+    Returns:
+        None.
+    """
+    start = neuroglancer.server.Server._attempt_to_start_server
+    if getattr(start, "secured", False):
+        return
+
+    def secured(server: neuroglancer.server.Server) -> None:
+        """Start the server, then set its limits and compression before its loop runs on.
+
+        Args:
+            server: The neuroglancer server.
+
+        Returns:
+            None.
+        """
+        start(server)
+        server.http_server.max_buffer_size = MAX_REQUEST_BYTES
+        server.http_server.conn_params.max_body_size = MAX_REQUEST_BYTES
+        server.app.transforms.append(Compress)
+
+    secured.secured = True
+    neuroglancer.server.Server._attempt_to_start_server = secured
+    neuroglancer.server.BaseRequestHandler.prepare = guard
+    for name in ("tornado.access", "tornado.application", "tornado.general"):
+        logging.getLogger(name).addFilter(Redact())
 
 
 class StaticHandler(tornado.web.StaticFileHandler):
@@ -1310,6 +1359,10 @@ def serve(
         results[path.name if results.get(path.name, path) == path else str(path)] = path
 
     neuroglancer.set_server_bind_address("127.0.0.1", port)
+    if neuroglancer.server.global_server is None:
+        secure_server()
+    elif not getattr(neuroglancer.server.Server._attempt_to_start_server, "secured", False):
+        raise RuntimeError("the neuroglancer server was started before the web viewer could secure it")
     policy = asyncio.get_event_loop_policy()
     viewer = neuroglancer.Viewer(token=token, allow_credentials=False)
     # neuroglancer switches the whole process to the selector event loop on Windows for its server thread, whose loop
@@ -1380,17 +1433,12 @@ def serve(
     done = concurrent.futures.Future()
 
     def install() -> None:
-        """Add the panel's routes and the compression to the running tornado application (event loop thread).
+        """Add the panel's routes to the running tornado application (event loop thread).
 
         Returns:
             None.
         """
         server.app.add_handlers(r".*", handlers)
-        if Compress not in server.app.transforms:  # a second viewer in this process shares the server
-            server.app.transforms.append(Compress)
-            neuroglancer.server.BaseRequestHandler.prepare = guard  # neuroglancer's routes get the same guard
-            for name in ("tornado.access", "tornado.application", "tornado.general"):
-                logging.getLogger(name).addFilter(Redact())
         done.set_result(None)
 
     server.loop.call_soon_threadsafe(install)

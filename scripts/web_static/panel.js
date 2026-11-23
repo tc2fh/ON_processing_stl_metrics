@@ -208,36 +208,63 @@
       hover.hidden = text === "";
     }
 
-    /** Return the view normal of the panel under the mouse: the slice view's z axis, or null for the 3D view.
-     * @returns {number[]|null} The normal as [x, y, z], or null when unknown or when the panel has no slice view.
+    /** Describe the line along which the view under the mouse picks a vessel (napari's picking): a 2D view's normal
+     * (its slice view's z axis: the 2D views draw the vessels of the whole depth), or for the 3D view the ray from the
+     * camera through the mouse position (the point neuroglancer found under the mouse lies on the ray of its own
+     * pixel): the position is projected with the view's view-projection matrix (whose world coordinates are the
+     * global ones) and its pixel unprojected at the near and far planes, with the size of a screen pixel at the
+     * position's depth.
+     * @param {number[]} position - The mouse position, global coordinates.
+     * @returns {{normal: number[]|null, ray: object|null}} The normal or the ray ({origin, direction, pixel}).
      */
-    function viewNormal() {
+    function viewGeometry(position) {
+      const none = { normal: null, ray: null };
       if (!pointerTarget) {
-        return null;
+        return none;
       }
       try {
         for (const panel of viewer.contentWindow.viewer.display.panels) {
           if (!panel.element || !panel.element.contains(pointerTarget)) {
             continue;
           }
-          const slice = panel.sliceView;
-          if (!slice) {
-            return null;
+          if (panel.sliceView) {
+            const q = panel.sliceView.navigationState.pose.orientation.orientation;
+            const normal = [
+              2 * (q[0] * q[2] + q[3] * q[1]),
+              2 * (q[1] * q[2] - q[3] * q[0]),
+              1 - 2 * (q[0] * q[0] + q[1] * q[1]),
+            ];
+            return { normal, ray: null };
           }
-          const q = slice.navigationState.pose.orientation.orientation;
-          return [
-            2 * (q[0] * q[2] + q[3] * q[1]),
-            2 * (q[1] * q[2] - q[3] * q[0]),
-            1 - 2 * (q[0] * q[0] + q[1] * q[1]),
-          ];
+          if (!panel.projectionParameters) {
+            return none;
+          }
+          const p = panel.projectionParameters.value;
+          const rect = panel.element.getBoundingClientRect();
+          const transform = (m, v) => {
+            const w = m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15];
+            return [0, 1, 2].map((i) => (m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2] + m[12 + i]) / w);
+          };
+          const [x, y, depth] = transform(p.viewProjectionMat, position);
+          const near = transform(p.invViewProjectionMat, [x, y, -1]);
+          const far = transform(p.invViewProjectionMat, [x, y, 1]);
+          const here = transform(p.invViewProjectionMat, [x, y, depth]);
+          const next = transform(p.invViewProjectionMat, [x + (2 * p.visibleWidthFraction) / rect.width, y, depth]);
+          const pixel = Math.hypot(next[0] - here[0], next[1] - here[1], next[2] - here[2]);
+          const direction = [far[0] - near[0], far[1] - near[1], far[2] - near[2]];
+          if (![...near, ...direction, pixel].every(Number.isFinite) || !(pixel > 0)) {
+            return none;
+          }
+          return { normal: null, ray: { origin: near, direction, pixel } };
         }
       } catch (error) {
-        // The viewer internals may change; the normal is optional.
+        // The viewer internals may change; the server then picks the vessel nearest the position.
       }
-      return null;
+      return none;
     }
 
-    /** Send the latest hover position and view normal, showing the answer unless a newer request replaced it.
+    /** Send the latest hover position and the view's picking line (viewGeometry), showing the answer unless a
+     * newer request replaced it.
      * @returns {Promise<void>} Resolves when the request has been handled.
      */
     async function sendHover() {
@@ -253,7 +280,7 @@
         const response = await fetch("api/flow/hover", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ position, normal: viewNormal() }),
+          body: JSON.stringify({ position, ...viewGeometry(position) }),
         });
         const payload = await response.json();
         if (counter !== hoverRequest) {
@@ -337,18 +364,25 @@
      * @returns {void}
      */
     function onPointerDown(event) {
-      pressPoint = event.button === 0 ? { x: event.clientX, y: event.clientY, position: mousePosition() } : null;
+      const position = event.button === 0 ? mousePosition() : null;
+      pressPoint = event.button === 0 ? {
+        x: event.clientX,
+        y: event.clientY,
+        position,
+        geometry: position ? viewGeometry(position) : null,
+      } : null;
     }
 
-    /** POST a mouse position and the view normal as a pick, ignoring refused picks.
-     * @param {number[]|null} position - The mouse position at the press, in global coordinates, or null.
+    /** POST the mouse position and the view's picking line (viewGeometry) of a press as a pick, ignoring refused
+     * picks.
+     * @param {{position: number[]|null, geometry: object|null}} press - The press (onPointerDown).
      * @returns {Promise<void>} Resolves when the request has been handled.
      */
-    async function pick(position) {
-      if (!state || !state.flow || !position) {
+    async function pick(press) {
+      if (!state || !state.flow || !press.position) {
         return;
       }
-      const body = { position, normal: viewNormal() };
+      const body = { position: press.position, ...press.geometry };
       try {
         await fetch("api/flow/pick", {
           method: "POST",
@@ -376,7 +410,7 @@
       if (Math.abs(event.clientX - press.x) > 4 || Math.abs(event.clientY - press.y) > 4) {
         return;
       }
-      pick(press.position);
+      pick(press);
     }
 
     /** POST the xy view's pixel size when it changes, so the server can size the box. */

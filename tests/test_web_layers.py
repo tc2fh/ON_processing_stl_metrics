@@ -396,3 +396,21 @@ def test_chunk_requests_are_capped_and_raw_is_refused() -> None:
         volume.get_encoded_subvolume("npz", np.zeros(3, int), np.full(3, 2**9), "1,1,1")
     with pytest.raises(ValueError):
         volume.get_encoded_subvolume("raw", np.zeros(3, int), np.full(3, 8), "1,1,1")
+
+
+def test_imaris_chunks_refuse_hand_made_scales_and_large_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An Imaris volume serves the client's own scales and refuses a scale that is not a power of two or far from
+    isotropic ("1,1024,1024" would read a whole level for a few voxels), and a request that reads more than
+    MAX_READ_VOXELS voxels."""
+    path = tmp_path / "scales.ims"
+    write_ims(path, channels=1, levels=3)
+    with closing(ImsFile(path)) as ims:
+        volume = w.ImsVolume(ims, 0, labels=False)
+        zero = np.zeros(3, np.int64)
+        assert volume.get_encoded_subvolume("npz", zero, np.array([2, 4, 4]), "2,2,2")[1]
+        for scale in ("1,1024,1024", "3,3,3", "1,1,0"):
+            with pytest.raises(ValueError):
+                volume.get_encoded_subvolume("npz", zero, np.ones(3, np.int64), scale)
+        monkeypatch.setattr(w, "MAX_READ_VOXELS", 8)
+        with pytest.raises(ValueError):
+            volume.get_encoded_subvolume("npz", zero, np.array([2, 2, 4]), "1,1,1")

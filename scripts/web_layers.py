@@ -56,7 +56,8 @@ REGION_LEGEND = "layer whole tree nerve regions (hidden): sheath orange, gap blu
 TREE_LAYERS = ("tissue PO2 [mmHg]", "vessel PO2 [mmHg]", "territories", "capillary source", "tips")
 NODE_BAR = "node pressure [mmHg]"
 NAN_COLOUR = "#808080"  # objects of values that are not numbers
-MAX_CHUNK_VOXELS = 2**24  # the largest chunk request served; neuroglancer's own requests stay far below
+MAX_CHUNK_VOXELS = 2**24  # the most voxels a chunk request is answered with; the client's own stay far below
+MAX_READ_VOXELS = 2**26  # the most voxels read to answer one chunk request (before downsampling)
 CONTRAST_VOXELS = 2**25  # the voxels a channel's colour range is chosen from, at most (channel_range)
 VISIBLE_SHARE = 0.01  # a file's colour range is used if this share of the non-zero voxels is above its low end
 VISIBLE_LEVEL = 0.25  # and the 99.9th percentile reaches this fraction of the range
@@ -151,11 +152,43 @@ def image_shader(table: np.ndarray, low: float, high: float) -> str:
 
 
 class CappedVolume(neuroglancer.LocalVolume):
-    """A python:// volume that refuses chunk requests of more than MAX_CHUNK_VOXELS voxels (neuroglancer asks for far
-    smaller chunks; a hand-made request for a whole volume would hold the server's memory and time)."""
+    """A python:// volume that serves only requests the neuroglancer client makes itself, so that a hand-made request
+    cannot hold the server's memory and time: the downsampling factors must be powers of two that keep the voxels
+    near-isotropic, as the client's "3d" downsampling makes them (no more anisotropic than the data or 2:1), at
+    most MAX_CHUNK_VOXELS voxels are sent and at most MAX_READ_VOXELS read."""
+
+    def checked_factor(self, start: np.ndarray, end: np.ndarray, scale_key: str, read: np.ndarray | None) -> np.ndarray:
+        """Check a chunk request.
+
+        Args:
+            start: First voxel at the requested downsampling.
+            end: End voxel (exclusive).
+            scale_key: Downsampling factors, "f0,f1,f2".
+            read: Voxels read per voxel sent along each axis, or None for the factors themselves (a LocalVolume
+                reads the full-resolution block and downsamples it).
+
+        Returns:
+            The factors, (3,) int.
+
+        Raises:
+            ValueError: For a request the client would not make, or a too large one (the server answers 400).
+        """
+        factor = np.array(scale_key.split(","), dtype=np.int64)
+        size = np.asarray(end, dtype=np.int64) - np.asarray(start, dtype=np.int64)
+        if len(factor) != 3 or (factor < 1).any() or (factor & (factor - 1)).any() or (size < 1).any():
+            raise ValueError("Invalid request.")
+        scales = np.array(self.dimensions.scales, dtype=float)
+        voxel = factor * scales
+        if voxel.max() / voxel.min() > 1.01 * max(scales.max() / scales.min(), 2.0):
+            raise ValueError("Invalid request.")
+        read = factor if read is None else np.asarray(read, dtype=np.int64)
+        if int(np.prod(size)) > MAX_CHUNK_VOXELS or int(np.prod(size)) * int(np.prod(read)) > MAX_READ_VOXELS:
+            raise ValueError("Invalid request.")
+        return factor
 
     def get_encoded_subvolume(self, data_format: str, start: np.ndarray, end: np.ndarray, scale_key: str) -> tuple:
-        """Refuse an oversized request, else encode the chunk as neuroglancer.LocalVolume does.
+        """Refuse a request the client would not make (checked_factor), else encode the chunk as
+        neuroglancer.LocalVolume does.
 
         Args:
             data_format: "npz" or "jpeg" (the "raw" encoder of neuroglancer 2.41 is broken under NumPy 2).
@@ -167,10 +200,11 @@ class CappedVolume(neuroglancer.LocalVolume):
             The encoded chunk and its content type.
 
         Raises:
-            ValueError: For a request that is too large or in another format (the server answers 400).
+            ValueError: For a refused request or another format (the server answers 400).
         """
-        if data_format == "raw" or int(np.prod(np.maximum(np.asarray(end) - np.asarray(start), 0))) > MAX_CHUNK_VOXELS:
+        if data_format == "raw":
             raise ValueError("Invalid request.")
+        self.checked_factor(start, end, scale_key, None)
         return super().get_encoded_subvolume(data_format, start, end, scale_key)
 
 
@@ -203,6 +237,24 @@ class MeshSource(neuroglancer.LocalVolume):
             + faces.astype("<u4").tobytes()
             for key, (vertices, faces) in meshes.items()
         }
+
+    def get_encoded_subvolume(self, data_format: str, start: np.ndarray, end: np.ndarray, scale_key: str) -> tuple:
+        """Refuse every chunk request: the volume is a placeholder (its "default" subsource is off, so the client
+        never asks).
+
+        Args:
+            data_format: Ignored.
+            start: Ignored.
+            end: Ignored.
+            scale_key: Ignored.
+
+        Returns:
+            Nothing.
+
+        Raises:
+            ValueError: Always (the server answers 400).
+        """
+        raise ValueError("Invalid request.")
 
     def get_object_mesh(self, object_id: int) -> bytes:
         """Return the encoded mesh of a segment (the server's mesh route calls this on a worker thread).
@@ -264,7 +316,7 @@ def tube_layer(
         values: (N,) value of each tube (non-finite values get the grey object bins + 1).
         bar: Its colour bar (limits and table); bin k of `bins` spans [low + (k - 1) w, low + k w), w = range / bins.
             The value each object is coloured by is recorded in bar["values"] (colour_keys), so that the colours can
-            follow new limits (shared_po2).
+            follow new limits (scripts.web_viewer.App.replace shares them among the PO2 layers).
         bins: Number of colour bins.
 
     Returns:
@@ -462,15 +514,13 @@ class ImsVolume(CappedVolume):
         Raises:
             ValueError: For an invalid request (the server answers 400).
         """
-        if int(np.prod(np.maximum(np.asarray(end) - np.asarray(start), 0))) > MAX_CHUNK_VOXELS:
-            raise ValueError("Invalid request.")
-        factor = np.array(scale_key.split(","), dtype=np.int64)
-        valid = len(factor) == 3 and (factor >= 1).all() and (start >= 0).all() and (end > start).all()
-        if not valid or (end > np.ceil(np.array(self.shape) / factor)).any():
+        factor = self.checked_factor(start, end, scale_key, np.ones(3, np.int64))  # the read is checked below
+        if (np.asarray(start) < 0).any() or (end > np.ceil(np.array(self.shape) / factor)).any():
             raise ValueError("Invalid request.")
         level = max(k for k in range(self.ims.levels) if not (factor % self.ims.level(self.channel, k).factor).any())
         array = self.ims.level(self.channel, level)
         ratio = factor // array.factor
+        self.checked_factor(start, end, scale_key, ratio)  # voxels read from that level
         box = array[tuple(slice(int(a * r), int(b * r)) for a, b, r in zip(start, end, ratio, strict=True))]
         if (ratio > 1).any():
             box = (downsample_with_striding if self.labels else downsample_with_averaging)(box, ratio)
@@ -596,7 +646,8 @@ def whole_tree_layers(data: dict, network: netflow.Network) -> list[Shown]:
     """Build the neuroglancer layers of a whole-tree result, one per entry of TREE_LAYERS (the last three only for a
     run with capillaries, the tips only if some tip carries flow), then REGION_LAYER for a run with nerve regions
     (labels 1 sheath, 2 gap, 3 core in REGION_COLOURS, 2D views only, as the napari viewer's hidden Labels layer).
-    Tissue and vessels are visible, the others hidden. The PO2 layers share one colour bar (0 to the inlet PO2).
+    Tissue and vessels are visible, the others hidden. The PO2 layers share one colour bar, 0 to the inlet PO2
+    (App.replace widens it to the highest inlet of all PO2 layers present, hidden ones too).
 
     The big arrays are served without copying: `po2` and `territory` are changed in place (cells that do not consume
     become NaN, territory indices are shifted by one so that 0 means outside), and so is `capillary_source` (NaN

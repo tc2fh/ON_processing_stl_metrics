@@ -277,7 +277,8 @@ def estimate_seconds(start: np.ndarray, end: np.ndarray, grid_points: int, devic
 
 
 def pick_segment(
-    start: np.ndarray, end: np.ndarray, radius: np.ndarray, origin: np.ndarray, direction: np.ndarray, reach: float
+    start: np.ndarray, end: np.ndarray, radius: np.ndarray, origin: np.ndarray, direction: np.ndarray, reach: float,
+    ahead: bool = False,
 ) -> int | None:
     """Find the tube under a line through the mouse with plain NumPy geometry.
 
@@ -294,6 +295,8 @@ def pick_segment(
         origin: (3,) a point on the line.
         direction: (3,) direction of the line, any non-zero vector.
         reach: How far beyond a tube's radius the closest-axis fallback still picks (same units as the coordinates).
+        ahead: Only the half line from origin along direction counts (a 3D view's ray from its camera), not the
+            whole line (a 2D view, which draws the vessels of the whole depth).
 
     Returns:
         Row index into start of the picked tube, or None if no tube is hit.
@@ -324,7 +327,8 @@ def pick_segment(
     for sign in (-1.0, 1.0):
         t = (-b + sign * root) / divisor
         along = np.einsum("ij,ij->i", offset + t[:, None] * direction, unit)
-        entry = np.where(crosses & (along >= 0) & (along <= length), np.minimum(entry, t), entry)
+        valid = crosses & (along >= 0) & (along <= length) & ((t >= 0) | (not ahead))
+        entry = np.where(valid, np.minimum(entry, t), entry)
     if np.isfinite(entry).any():
         return int(np.argmin(entry))
 
@@ -337,7 +341,8 @@ def pick_segment(
         0.0,
     )
     distance = np.linalg.norm(start_across + fraction[:, None] * axis_across, axis=1)
-    near = np.flatnonzero(distance <= radius + reach)
+    closest = start + fraction[:, None] * axis  # the axis point nearest the line, at line parameter t below
+    near = np.flatnonzero((distance <= radius + reach) & (((closest - origin) @ direction >= 0) | (not ahead)))
     if not len(near):
         return None
     return int(near[np.argmin(distance[near] - radius[near])])
