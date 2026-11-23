@@ -125,6 +125,41 @@ a bright pair at the centre (possibly the central retinal vessels) and a dense f
 1 and 2 that may be small vessels or nerve fibre bundles and septa. Vessels inside the nerve would need a new
 segmentation of that weak signal.
 
+## Decisions taken on 2026-11-20 (project owner, in the session)
+
+| Topic | Decision |
+|---|---|
+| Sheath | Segment the nerve sheath (the bright ring) as its own region. The bright layer lying directly against the core is sheath. |
+| Space between core and ring | It appears not to be nerve, but assume it consumes oxygen at the rate of the nerve. |
+| Doubtful arcs of the core outline (22% of the boundary) | Accepted for now; to be revisited after more progress with the solver. |
+| Direction A | Write a spec: `docs/nerve_regions_spec.md`. Literature on what the regions are and consume: literature notes, section 12. |
+
+## Decisions taken on 2026-11-22 (project owner, on the Lavish page of 2026-11-20)
+
+| Topic | Decision |
+|---|---|
+| D1 sheath consumption | 0.1 times the nerve rate (2.5e-5 cm3 O2/cm3/s actual uptake); sensitivity runs at 0 and 0.2. |
+| D2 gap | Main run at the nerve rate; one sensitivity run with zero consumption in the gap. |
+| D3 capillary territories | Stop at the nerve boundary: they may enter the sheath, not the gap or the core. |
+| D4 diffusion | One value (D alpha 6e-10) everywhere for now; per-region values later, after the first results. |
+| D5 dim layers at the ring | Bright material only: sheath is what is above half the ring's peak brightness; dimmer layers inside it and dark clefts are gap. |
+| D6 bottom arc (x = 22 to 26 mm) | Keep as now: the dim band on the core is sheath; the brighter band 0.8 to 1 mm lower is outside the nerve. |
+| D7 layered crescent (x = 22.5 to 25.5 mm, 285 to 30 degrees) | Outside the nerve: neighbouring tissue, not part of the sheath (only the inner band is sheath). |
+| D8 capillary territories in the sheath | Keep D3: territories may enter the sheath (`--territory-block nerve`, the default), although there they act as oxygen sources (the sheath consumes 0.1 of the rate they are sized for). The run with territories stopped at the sheath stays as a sensitivity run (oxygen into gap and core 3.1e-7 against 9.3e-7 cm3 O2/s; the core anoxic in both). |
+| Default flow solver of the napari viewer | `direct` (was `sor`, which does not converge on the largest tree: 101 iterations, 70 s). |
+
+Sheath outline used from 2026-11-22: version five (`22_sheath5.py` in the outline folder, frozen; sheath 94.8, gap 106.6,
+core 190.7 mm3), with the reviewer's exclusion map for core-rim statistics (16.5% of rays: bottom arc, both ends, five
+patches). First direction A results (50 um, five runs): the core is anoxic in every run; the modeled vessels deliver
+0.3 to 1.2e-6 cm3 O2/s into gap and core against a core demand of about 7e-5 at the full rate (about 1%). Grid check on the cluster at 25 um (jobs
+23341216, 23341217): main run oxygen into gap and core 9.55e-7 against 9.26e-7 at 50 um, gap-0 run 2.63e-7 against
+2.58e-7; the conclusion does not depend on the cell size.
+
+Cluster runs of 2026-11-19/20 (`results/run1119`): with capillaries, 25 um against 50 um gives mean tissue PO2 20.07
+against 20.31 mmHg and extraction 0.584 against 0.579 (blood within 0.05 mmHg flow-weighted, worst segment 1.8 mmHg).
+Without capillaries, Km 1.6 mmHg with M0 2.5e-4 against Km 10.5 with M0 3.75e-4, both at 50 um: uptake 1.056e-5
+against 1.038e-5 cm3 O2/s, mean 8.4 against 10.1 mmHg, tissue below 1 mmHg 30.6% against 2.6%.
+
 ## Roadmap items stated by the project owner
 
 1. Nerve region, step 1: find a way to map out the region of the nerve (likely not trivial) and record and compare
