@@ -13,6 +13,7 @@ import http.client
 import io
 import json
 import shutil
+import tempfile
 import time
 import zlib
 from collections.abc import Callable, Iterator
@@ -42,6 +43,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NETWORK = ROOT / "NetFlowV2" / "network.dat"
 ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
 H = 100.0  # um, grid spacing of the synthetic results
+TOKEN = "test-token-" + "t" * 30  # a valid token: at least 32 URL-safe characters
 
 
 def write_result(path: Path, network: netflow.Network, converged: bool = True, diameter_scale: float = 1.0) -> None:
@@ -111,7 +113,7 @@ def viewer(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[App, str]
     write_result(tree / "whole_tree_results" / "good.npz", network)
     write_result(tree / "whole_tree_results" / "late.npz", network, converged=False)
     write_result(tree / "other.npz", network, diameter_scale=1.5)
-    yield serve(tree / "Network.dat", extra=(tree / "other.npz",), token="testtoken")
+    yield serve(tree / "Network.dat", extra=(tree / "other.npz",), token=TOKEN)
 
 
 def wait(condition: Callable[[], bool], timeout: float = 30.0) -> None:
@@ -204,10 +206,10 @@ def load(app: App, url: str, name: str) -> None:
 def test_the_page_needs_the_token(viewer: tuple[App, str]) -> None:
     """The panel page answers under the viewer's token only, and its URL stays on 127.0.0.1."""
     _app, url = viewer
-    assert url.startswith("http://127.0.0.1:") and url.endswith("/app/testtoken/")
+    assert url.startswith("http://127.0.0.1:") and url.endswith(f"/app/{TOKEN}/")
     status, headers, body = request(url)
     assert status == 200 and headers["content-type"].startswith("text/html") and b"static/panel.js" in body
-    assert request(url.replace("testtoken", "wrong"))[0] == 404
+    assert request(url.replace(TOKEN, "w" * 40))[0] == 404
 
 
 def test_the_event_stream_sends_the_whole_state_at_once(viewer: tuple[App, str]) -> None:
@@ -215,7 +217,7 @@ def test_the_event_stream_sends_the_whole_state_at_once(viewer: tuple[App, str])
     _app, url = viewer
     status, _, data = request(f"{url}api/events")
     state = json.loads(data)
-    assert status == 200 and state["viewer_url"] == "/v/testtoken/"
+    assert status == 200 and state["viewer_url"] == f"/v/{TOKEN}/"
     assert state["flow"]["summary"].startswith("1130 / 1130 segments flowing\nconverged")
     assert sorted(state["oxygen"]["results"]) == ["good.npz", "late.npz", "other.npz"]
     assert [bar["label"] for bar in state["colorbars"]][:1] == ["flow, log10 [nl/min]"]
@@ -427,7 +429,8 @@ def test_the_tissue_slice_shows_the_po2_colours_and_nan_as_black(viewer: tuple[A
 
 
 def test_a_click_on_a_vessel_describes_it_in_the_panel(viewer: tuple[App, str], page: Page) -> None:
-    """Clicking the middle of a vessel in the xy view puts that segment's description into the flow section."""
+    """Clicking a vessel in the xy view puts that segment's description into the flow section, also with the slice
+    500 um off the vessel: the 2D views draw the whole depth, so a click picks along the view's normal (as napari)."""
     app, _ = viewer
     network = app.flow.result.network
     start, end = segment_ends(network)
@@ -435,7 +438,9 @@ def test_a_click_on_a_vessel_describes_it_in_the_panel(viewer: tuple[App, str], 
     with app.viewer.txn() as state:
         for layer in state.layers:
             layer.visible = layer.name == "flow, log10 [nl/min]"
-    _, box = view(app, page, "xy", (start[segment] + end[segment]) / 2, network.diam[segment] / 40)
+    centre = (start[segment] + end[segment]) / 2 + [0.0, 0.0, 500.0]
+    _, box = view(app, page, "xy", centre, network.diam[segment] / 40)
+    page.mouse.move(box["x"] + box["width"] / 2 - 3, box["y"] + box["height"] / 2)
     page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
     wait(lambda: app.panel["flow"]["details"].startswith(f"segment {network.segname[segment]}\n"), 10)
     page.locator("#flow-details").filter(has_text=f"segment {network.segname[segment]}").wait_for()
@@ -471,7 +476,8 @@ def test_a_viewer_of_imaris_files_alone_shows_their_layers_and_cache(tmp_path: P
     placed at the file's minimum corner."""
     write_ims(tmp_path / "image.ims", channels=2, levels=3)
     write_ims(tmp_path / "labels.ims", channels=1, levels=3)  # integer voxels: usable as labels
-    app, url = serve(None, images=(tmp_path / "image.ims",), labels=(tmp_path / "labels.ims",), token="imaging")
+    images, labels = (tmp_path / "image.ims",), (tmp_path / "labels.ims",)
+    app, url = serve(None, images=images, labels=labels, token="imaging-" + "i" * 32)
     try:
         assert app.panel["flow"] is None and app.panel["oxygen"] is None
         assert [line.split(":")[0] for line in app.panel["imaging"]["files"]] == ["image.ims", "labels.ims"]
@@ -514,7 +520,7 @@ def runner(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[App, str,
                               bcprfl=np.array([2.4, 20, 20, 20, 20.0]), bchd=np.full(5, 0.4))  # fmt: skip
     net.to_file(folder / "Network.dat")
     netflow.RheolParams(consthd=0.4, phaseseparation=False).to_file(folder / "RheolParams.dat")
-    app, url = serve(folder / "Network.dat", folder / "RheolParams.dat", solver="direct", token="treerun")
+    app, url = serve(folder / "Network.dat", folder / "RheolParams.dat", solver="direct", token="treerun-" + "r" * 32)
     yield app, url, folder
 
 
@@ -623,3 +629,147 @@ def test_hovering_a_vessel_shows_its_values_over_the_viewer(viewer: tuple[App, s
     page.mouse.move(box["x"] + box["width"] / 2 - 3, box["y"] + box["height"] / 2)
     page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
     page.locator("#hover").filter(has_text=f"segment {network.segname[segment]},").wait_for(timeout=10000)
+
+
+def test_routes_refuse_a_wrong_token_host_or_content_type_and_bind_only_the_loopback(viewer: tuple[App, str]) -> None:
+    """Every route (panel page, static files, event stream, actions, neuroglancer's page and data) refuses another
+    Host; actions refuse another content type and oversized bodies; a wrong token finds nothing; the listening socket
+    is bound to 127.0.0.1 only; responses carry Referrer-Policy no-referrer; a malformed token is refused at start."""
+    import neuroglancer.server
+
+    app, url = viewer
+    base = url.split("/app/", 1)[0]
+    key = str(app.viewer.state.layers["flow, log10 [nl/min]"].source[0].url).removeprefix("python://volume/")
+    routes = [url, f"{url}static/panel.js", f"{url}api/events", f"{base}/v/{TOKEN}/",
+              f"{base}/neuroglancer/mesh/{key}/1", f"{base}/neuroglancer/info/{key}"]  # fmt: skip
+    for route in routes:
+        assert request(route, headers={"Host": "attacker.example:80"})[0] == 403, route
+        assert request(route)[1].get("referrer-policy") == "no-referrer", route
+    wrong = url.replace(TOKEN, "w" * 40)
+    other = "w" * 40
+    assert [request(route)[0] for route in (wrong, f"{wrong}api/events", f"{base}/v/{other}/")] == [404] * 3
+    action = f"{url}api/oxygen/load"
+    body = json.dumps({"name": "good.npz"}).encode()
+    assert request(action, "POST", body, {"Content-Type": "text/plain"})[0] == 415
+    assert request(action, "POST", body, {"Content-Type": "application/json", "Host": "evil:1"})[0] == 403
+    assert request(action, "POST", b" " * 70000, {"Content-Type": "application/json"})[0] == 413
+    sockets = list(neuroglancer.server.global_server.http_server._sockets.values())
+    assert sockets and all(sock.getsockname()[0] == "127.0.0.1" for sock in sockets)
+    with pytest.raises(ValueError, match="token"):
+        serve(NETWORK, token="short")
+    with pytest.raises(ValueError, match="token"):
+        serve(NETWORK, token="a.b" + "c" * 40)
+
+
+def test_results_are_offered_by_path_and_spacing_is_rounded_as_the_name(runner: tuple[App, str, Path]) -> None:
+    """A finished run's file is loaded by its path even when another offered file has the same name; options are
+    rounded as the result's name and the runner's arguments write them, so a saved result is recognised."""
+    app, url, folder = runner
+    oxygen = app.oxygen
+    name = "spacing_50_band_80_vessels.npz"
+    target = folder / "whole_tree_results" / name
+    oxygen.results[name] = folder / "elsewhere" / name  # a --result file with the standard name
+    calls = []
+    original = oxygen.request_load
+    oxygen.request_load = lambda key: calls.append(oxygen.results[key]) or ""
+    try:
+        oxygen.offer_and_load(target)
+        assert calls == [target] and oxygen.results[str(target)] == target
+    finally:
+        oxygen.request_load = original
+        oxygen.results.pop(name)
+        oxygen.results.pop(str(target), None)
+    options = {"spacing": 50.0000001, "band": 80.00000004, "capillaries": False, "device": "cpu"}
+    assert post(url, "oxygen/options", options) == (200, {"ok": True})
+    assert (app.panel["oxygen"]["spacing"], app.panel["oxygen"]["band"]) == (50.0, 80.0)
+
+
+def test_cancel_kills_a_running_worker_and_its_children(runner: tuple[App, str, Path]) -> None:
+    """A flow run cancelled while its worker certainly still runs (a stand-in that waits) ends as Cancelled, and the
+    worker, the process it started and the run's folder are gone."""
+    import psutil
+
+    app, url, _ = runner
+    run = app.flow.run
+    run.worker = "tests.web_slow_worker"
+    found: list[Path] = []
+
+    def started() -> bool:
+        """Tell whether the stand-in wrote both process ids.
+
+        Returns:
+            True once the file holds two ids (it is then kept in `found`).
+        """
+        for path in Path(tempfile.gettempdir()).glob("netflow_*/pids.txt"):
+            if len(path.read_text(encoding="utf-8").split()) == 2:
+                found.append(path)
+                return True
+        return False
+
+    try:
+        options = {"solver": "direct", "viscosity": True, "phase_separation": False, "hematocrit": 0.4}
+        assert post(url, "flow/run", options) == (200, {"ok": True})
+        wait(started, 60)
+        pids = [int(pid) for pid in found[0].read_text(encoding="utf-8").split()]
+        assert app.panel["flow"]["running"] and all(psutil.pid_exists(pid) for pid in pids)
+        assert post(url, "flow/cancel", {}) == (200, {"ok": True})
+        wait(lambda: not app.panel["flow"]["running"], 30)
+        assert app.panel["flow"]["status"] == "Cancelled"
+        wait(lambda: not any(psutil.pid_exists(pid) for pid in pids), 10)
+        wait(lambda: not found[0].parent.exists(), 10)
+    finally:
+        run.worker = "scripts.solver_worker"
+
+
+def test_po2_layers_share_the_highest_inlet_of_the_visible_ones(viewer: tuple[App, str]) -> None:
+    """With a whole-tree result at inlet 75 and a box result at inlet 100 both visible, every PO2 layer gets the limits
+    0 to 100 (colour bar and image shader); hiding the box's PO2 layers brings them back to 75."""
+    from types import SimpleNamespace
+
+    from scripts.web_layers import box_layers
+
+    app, url = viewer
+    load(app, url, "good.npz")
+    with app.viewer.txn() as state:
+        state.layers[TREE_PREFIX + "tissue PO2 [mmHg]"].visible = True
+    names = app.flow.result.network.nodname[:2]
+    cut = SimpleNamespace(nodname=names, cnode=np.array([[0.0, 0, 0], [100.0, 0, 0]]), segnodname=np.array([names]),
+                          segname=np.array([1]), diam=np.array([10.0]), box=np.array([100.0, 100.0, 100.0]),
+                          grid=np.array([2, 2, 2]))  # fmt: skip
+    result = SimpleNamespace(po2=np.full((2, 2, 2), 50.0), pv=np.array([90.0]), ax=np.array([[50.0, 0, 0]]),
+                             mainseg=np.array([0]), pt=np.zeros((8, 3)), converged=True, iterations=1, warnings=[])
+    outcome = (cut, None, result, np.zeros((2, 2, 2), bool), 1.0)
+    app.replace(lambda name: name.startswith("box "), box_layers(outcome, np.zeros(3), 100.0))
+
+    def high() -> float:
+        """Return the upper limit of the shown PO2 colour bar.
+
+        Returns:
+            mmHg.
+        """
+        return next(bar for bar in app.panel["colorbars"] if bar["label"] == PO2_BAR)["high"]
+
+    wait(lambda: high() == 100.0 and "/ 100.0," in app.viewer.state.layers[TREE_PREFIX + "tissue PO2 [mmHg]"].shader)
+    with app.viewer.txn() as state:
+        for layer in state.layers:
+            if layer.name.startswith("box "):
+                layer.visible = False
+    wait(lambda: high() == 75.0 and "/ 75.0," in app.viewer.state.layers[TREE_PREFIX + "tissue PO2 [mmHg]"].shader)
+    app.replace(lambda name: name.startswith("box "), [])
+
+
+def test_a_2d_pick_finds_a_vessel_off_the_slice_plane_along_the_view_normal(viewer: tuple[App, str]) -> None:
+    """The 2D views draw the vessels of the whole depth, so a click or hover there picks along the view's normal (as
+    napari does): a vessel 500 um below the slice is found with the normal and not without it (3D view picking)."""
+    app, url = viewer
+    network = app.flow.result.network
+    start, end = segment_ends(network)
+    segment = int(np.argmax(network.diam))
+    step = app.viewer.state.dimensions.scales[0] / 1e-6
+    above = ((start[segment] + end[segment]) / 2 + [0.0, 0.0, 500.0]) / step
+    text = post(url, "flow/hover", {"position": above.tolist(), "normal": [0, 0, 1]})[1]["text"]
+    assert text.startswith(f"segment {network.segname[segment]},")
+    assert post(url, "flow/hover", {"position": above.tolist(), "normal": None}) == (200, {"text": ""})
+    assert post(url, "flow/pick", {"position": above.tolist(), "normal": [0, 0, -1]}) == (200, {"ok": True})
+    assert app.panel["flow"]["details"].startswith(f"segment {network.segname[segment]}\n")
+    assert post(url, "flow/pick", {"position": [0, 0, "x"], "normal": None})[0] == 400

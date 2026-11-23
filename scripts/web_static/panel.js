@@ -83,8 +83,12 @@
     let hoverLastSent = 0;
     let hoverRequest = 0;
     let hoverSubscribed = false;
+    let pointerWatched = false;
+    let pointerTarget = null;
+    let pressPoint = null;
     let viewTimer = 0;
     let lastView = null;
+    const busyButtons = new Set();
 
     /** Read the saved hidden flag, tolerating unavailable localStorage.
      * @returns {boolean} True when the panel should start hidden.
@@ -197,7 +201,36 @@
       hover.hidden = text === "";
     }
 
-    /** Send the latest hover position and show its answer unless a newer request replaced it.
+    /** Return the view normal of the panel under the mouse: the slice view's z axis, or null for the 3D view.
+     * @returns {number[]|null} The normal as [x, y, z], or null when unknown or when the panel has no slice view.
+     */
+    function viewNormal() {
+      if (!pointerTarget) {
+        return null;
+      }
+      try {
+        for (const panel of viewer.contentWindow.viewer.display.panels) {
+          if (!panel.element || !panel.element.contains(pointerTarget)) {
+            continue;
+          }
+          const slice = panel.sliceView;
+          if (!slice) {
+            return null;
+          }
+          const q = slice.navigationState.pose.orientation.orientation;
+          return [
+            2 * (q[0] * q[2] + q[3] * q[1]),
+            2 * (q[1] * q[2] - q[3] * q[0]),
+            1 - 2 * (q[0] * q[0] + q[1] * q[1]),
+          ];
+        }
+      } catch (error) {
+        // The viewer internals may change; the normal is optional.
+      }
+      return null;
+    }
+
+    /** Send the latest hover position and view normal, showing the answer unless a newer request replaced it.
      * @returns {Promise<void>} Resolves when the request has been handled.
      */
     async function sendHover() {
@@ -213,7 +246,7 @@
         const response = await fetch("api/flow/hover", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ position }),
+          body: JSON.stringify({ position, normal: viewNormal() }),
         });
         const payload = await response.json();
         if (counter !== hoverRequest) {
@@ -258,6 +291,73 @@
       } catch (error) {
         // The viewer internals may change; hover is optional.
       }
+    }
+
+    /** Remember the element under the mouse, so a hover or click can find its panel.
+     * @param {MouseEvent} event - The viewer's mousemove event.
+     * @returns {void}
+     */
+    function onPointerMove(event) {
+      pointerTarget = event.target;
+    }
+
+    /** Remember the client point of a left button press for the following click test.
+     * @param {MouseEvent} event - The viewer's mousedown event.
+     * @returns {void}
+     */
+    function onPointerDown(event) {
+      pressPoint = event.button === 0 ? { x: event.clientX, y: event.clientY } : null;
+    }
+
+    /** POST the current mouse position and view normal as a pick, ignoring refused picks.
+     * @returns {Promise<void>} Resolves when the request has been handled.
+     */
+    async function pick() {
+      if (!state || !state.flow) {
+        return;
+      }
+      let mouseState = null;
+      try {
+        mouseState = viewer.contentWindow.viewer.mouseState;
+      } catch (error) {
+        return;
+      }
+      const position = mouseState ? mouseState.position : null;
+      if (!mouseState || !mouseState.active || !position || position.length < 3) {
+        return;
+      }
+      const body = {
+        position: [Number(position[0]), Number(position[1]), Number(position[2])],
+        normal: viewNormal(),
+      };
+      try {
+        await fetch("api/flow/pick", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      } catch (error) {
+        // A click beside a vessel is normal; pick errors are ignored.
+      }
+    }
+
+    /** Treat a left release near its press, without modifier keys, as a click that picks a vessel.
+     * @param {MouseEvent} event - The viewer's mouseup event.
+     * @returns {void}
+     */
+    function onPointerUp(event) {
+      const press = pressPoint;
+      pressPoint = null;
+      if (!press || event.button !== 0) {
+        return;
+      }
+      if (event.shiftKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+      if (Math.abs(event.clientX - press.x) > 4 || Math.abs(event.clientY - press.y) > 4) {
+        return;
+      }
+      pick();
     }
 
     /** POST the xy view's pixel size when it changes, so the server can size the box. */
@@ -328,6 +428,14 @@
         try {
           const viewerObject = viewer.contentWindow.viewer;
           found = Boolean(viewerObject);
+          const doc = viewer.contentDocument;
+          if (found && doc && !pointerWatched) {
+            // capture phase: neuroglancer stops the propagation of the button events it handles
+            doc.addEventListener("mousemove", onPointerMove, true);
+            doc.addEventListener("mousedown", onPointerDown, true);
+            doc.addEventListener("mouseup", onPointerUp, true);
+            pointerWatched = true;
+          }
           const mouseState = viewerObject.mouseState;
           if (mouseState && mouseState.changed && typeof mouseState.changed.add === "function") {
             mouseState.changed.add(onHoverChange);
@@ -340,7 +448,7 @@
           reportBoxView();
           viewTimer = setInterval(reportBoxView, 500);
         }
-        if (hoverSubscribed) {
+        if (hoverSubscribed && pointerWatched) {
           return;
         }
         if (Date.now() < deadline) {
@@ -442,7 +550,7 @@
       flowViscosity.disabled = flow.running;
       flowPhase.disabled = flow.running;
       flowHematocrit.disabled = flow.running;
-      flowRun.disabled = false;
+      flowRun.disabled = busyButtons.has(flowRun);
       flowRun.textContent = flow.running ? "Cancel" : "Run";
 
       if (flow.details === "") {
@@ -521,7 +629,7 @@
       boxInlet.disabled = box.running;
       boxConsumption.disabled = box.running;
       boxDevice.disabled = box.running;
-      boxRun.disabled = !box.running && problem !== "";
+      boxRun.disabled = busyButtons.has(boxRun) || (!box.running && problem !== "");
       boxRun.textContent = box.running ? "Cancel" : "Run";
 
       boxSummary.textContent = box.summary;
@@ -622,7 +730,7 @@
       }
 
       oxygenSelect.disabled = oxygen.busy || oxygen.running;
-      oxygenLoad.disabled = oxygen.busy || oxygen.running;
+      oxygenLoad.disabled = busyButtons.has(oxygenLoad) || oxygen.busy || oxygen.running;
       oxygenLoad.textContent = oxygen.busy ? "Loading..." : "Load";
 
       oxygenSpacing.disabled = oxygen.running;
@@ -634,8 +742,8 @@
       oxygenRun.textContent = oxygen.running
         ? "Cancel"
         : oxygen.saved ? "Show saved result" : "Run whole tree";
-      oxygenRun.disabled = !oxygen.running && oxygen.can_run !== true;
-      oxygenRecompute.disabled = oxygen.can_run !== true;
+      oxygenRun.disabled = busyButtons.has(oxygenRun) || (!oxygen.running && oxygen.can_run !== true);
+      oxygenRecompute.disabled = busyButtons.has(oxygenRecompute) || oxygen.can_run !== true;
 
       const note = typeof oxygen.note === "string" ? oxygen.note : "";
       oxygenNote.textContent = note;
@@ -715,6 +823,29 @@
         return "";
       } catch (error) {
         return "Request failed: network error";
+      }
+    }
+
+    /** Run one action once, keeping its button disabled until the answer arrives, then re-render the state.
+     * @param {HTMLButtonElement} button - The button that started the action.
+     * @param {() => Promise<void>} action - The action to run once.
+     * @returns {Promise<void>} Resolves when the action has answered.
+     */
+    async function runAction(button, action) {
+      if (button.disabled) {
+        return;
+      }
+      busyButtons.add(button);
+      button.disabled = true;
+      try {
+        await action();
+      } finally {
+        busyButtons.delete(button);
+        if (state) {
+          render(state);
+        } else {
+          button.disabled = false;
+        }
       }
     }
 
@@ -904,7 +1035,7 @@
     });
 
     flowRun.addEventListener("click", () => {
-      runFlow();
+      runAction(flowRun, runFlow);
     });
 
     flowWarningsToggle.addEventListener("click", () => {
@@ -914,7 +1045,7 @@
     });
 
     boxRun.addEventListener("click", () => {
-      runBox();
+      runAction(boxRun, runBox);
     });
 
     boxWarningsToggle.addEventListener("click", () => {
@@ -926,7 +1057,7 @@
     viewer.addEventListener("load", watchHover);
 
     oxygenLoad.addEventListener("click", () => {
-      loadSelected();
+      runAction(oxygenLoad, loadSelected);
     });
 
     imagingVolume.addEventListener("change", async () => {
@@ -962,11 +1093,11 @@
     }
 
     oxygenRun.addEventListener("click", () => {
-      runOxygen(false);
+      runAction(oxygenRun, () => runOxygen(false));
     });
 
     oxygenRecompute.addEventListener("click", () => {
-      runOxygen(true);
+      runAction(oxygenRecompute, () => runOxygen(true));
     });
 
     applyPanelHidden(readPanelHidden());

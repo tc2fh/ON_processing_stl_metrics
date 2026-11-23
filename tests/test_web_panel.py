@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -104,6 +105,7 @@ LOADS: list[dict[str, Any]] = []
 FLOW_RUNS: list[dict[str, Any]] = []
 FLOW_CANCELS: list[dict[str, Any]] = []
 HOVER: list[dict[str, Any]] = []
+PICKS: list[dict[str, Any]] = []
 OXYGEN_OPTIONS: list[dict[str, Any]] = []
 OXYGEN_RUNS: list[dict[str, Any]] = []
 OXYGEN_CANCELS: list[dict[str, Any]] = []
@@ -114,6 +116,7 @@ BOX_VIEWS: list[dict[str, Any]] = []
 IMAGING_VOLUMES: list[dict[str, Any]] = []
 LOAD_ERROR: str | None = None
 FLOW_ERROR: str | None = None
+FLOW_RUN_DELAY = 0.0
 OXYGEN_RUN_ERROR: str | None = None
 BOX_RUN_ERROR: str | None = None
 IMAGING_VOLUME_ERROR: str | None = None
@@ -181,7 +184,8 @@ def reset_state() -> None:
     Returns:
         None
     """
-    global VERSION, LOAD_ERROR, FLOW_ERROR, OXYGEN_RUN_ERROR, BOX_RUN_ERROR, IMAGING_VOLUME_ERROR
+    global VERSION, LOAD_ERROR, FLOW_ERROR, FLOW_RUN_DELAY, OXYGEN_RUN_ERROR, BOX_RUN_ERROR
+    global IMAGING_VOLUME_ERROR
     with COND:
         STATE.clear()
         STATE.update(copy.deepcopy(DEFAULT_STATE))
@@ -190,6 +194,7 @@ def reset_state() -> None:
         FLOW_RUNS.clear()
         FLOW_CANCELS.clear()
         HOVER.clear()
+        PICKS.clear()
         OXYGEN_OPTIONS.clear()
         OXYGEN_RUNS.clear()
         OXYGEN_CANCELS.clear()
@@ -200,6 +205,7 @@ def reset_state() -> None:
         IMAGING_VOLUMES.clear()
         LOAD_ERROR = None
         FLOW_ERROR = None
+        FLOW_RUN_DELAY = 0.0
         OXYGEN_RUN_ERROR = None
         BOX_RUN_ERROR = None
         IMAGING_VOLUME_ERROR = None
@@ -248,6 +254,20 @@ def set_flow_error(message: str | None) -> None:
     global FLOW_ERROR
     with COND:
         FLOW_ERROR = message
+
+
+def set_flow_run_delay(seconds: float) -> None:
+    """Make the flow run endpoint wait before answering, so a slow answer can be tested.
+
+    Args:
+        seconds: The time to wait before the response.
+
+    Returns:
+        None
+    """
+    global FLOW_RUN_DELAY
+    with COND:
+        FLOW_RUN_DELAY = seconds
 
 
 def set_oxygen_run_error(message: str | None) -> None:
@@ -304,13 +324,27 @@ def viewer_body(with_viewer: bool) -> bytes:
     script = ""
     if with_viewer:
         script = (
-            "<script>window.viewer = {"
+            "<script>"
+            "for (const id of ['panel-3d', 'panel-xy', 'panel-xz']) {"
+            " const div = document.createElement('div');"
+            " div.id = id;"
+            " document.body.appendChild(div);"
+            "}"
+            "const three = document.getElementById('panel-3d');"
+            "const xy = document.getElementById('panel-xy');"
+            "const xz = document.getElementById('panel-xz');"
+            "window.viewer = {"
             "mouseState: {active: false, position: new Float32Array(3), "
             "changed: {add(f) {window.__hover = f;}}}, "
             "display: {panels: new Set(["
-            "{}, "
-            "{sliceView: {"
+            "{element: three}, "
+            "{element: xy, sliceView: {"
             "navigationState: {pose: {orientation: {orientation: [0, 0, 0, 1]}}}, "
+            "projectionParameters: {value: {width: 300, height: 200}}"
+            "}}, "
+            "{element: xz, sliceView: {"
+            "navigationState: {pose: {orientation: {orientation: "
+            "[0.7071067811865476, 0, 0, 0.7071067811865476]}}}, "
             "projectionParameters: {value: {width: 300, height: 200}}"
             "}}"
             "])}"
@@ -455,6 +489,11 @@ class StubHandler(BaseHTTPRequestHandler):
             position = payload.get("position", [0, 0, 0])
             self._send_json({"text": "segment " + str(round(position[0]))})
             return
+        if path == f"{PREFIX}/api/flow/pick":
+            with COND:
+                PICKS.append(payload)
+            self._send_json({"ok": True})
+            return
         if path == f"{PREFIX}/api/oxygen/load":
             with COND:
                 LOADS.append(payload)
@@ -495,6 +534,9 @@ class StubHandler(BaseHTTPRequestHandler):
             with COND:
                 FLOW_RUNS.append(payload)
                 error = FLOW_ERROR
+                delay = FLOW_RUN_DELAY
+            if delay:
+                time.sleep(delay)
         elif path == f"{PREFIX}/api/flow/cancel":
             with COND:
                 FLOW_CANCELS.append(payload)
@@ -850,7 +892,7 @@ def test_box_controls_options_and_run(page: Page) -> None:
         spacing.fill("")
         spacing.press_sequentially("75", delay=50)
     assert response.value.ok
-    page.wait_for_timeout(600)
+    page.wait_for_timeout(3000)
     expected = {
         "spacing": 75.0,
         "inlet": 75.0,
@@ -887,7 +929,7 @@ def test_box_view_size_posts_once(page: Page) -> None:
         COND.wait_for(lambda: len(BOX_VIEWS) >= 1, timeout=2.0)
         assert BOX_VIEWS[-1] == {"width": 300, "height": 200}
         count = len(BOX_VIEWS)
-    page.wait_for_timeout(1100)
+    page.wait_for_timeout(5500)
     with COND:
         assert len(BOX_VIEWS) == count
 
@@ -904,7 +946,7 @@ def test_box_view_size_posts_once(page: Page) -> None:
         COND.wait_for(lambda: len(BOX_VIEWS) > count, timeout=2.0)
         assert BOX_VIEWS[-1] == {"width": 400, "height": 250}
         count = len(BOX_VIEWS)
-    page.wait_for_timeout(1100)
+    page.wait_for_timeout(5500)
     with COND:
         assert len(BOX_VIEWS) == count
 
@@ -1078,7 +1120,7 @@ def test_oxygen_run_controls_post_options(page: Page) -> None:
         spacing.fill("")
         spacing.press_sequentially("75", delay=50)
     assert response.value.ok
-    page.wait_for_timeout(600)
+    page.wait_for_timeout(3000)
     assert len(OXYGEN_OPTIONS) == 1
     assert OXYGEN_OPTIONS[-1] == {"spacing": 75.0, "band": 150.0, "capillaries": True, "device": "gpu"}
 
@@ -1281,6 +1323,116 @@ def test_hover_status_line(page: Page) -> None:
     with COND:
         assert len(HOVER) <= 2
         assert HOVER[-1]["position"][0] == 109
+
+
+def test_hover_sends_view_normal(page: Page) -> None:
+    """Hovering each panel sends its view normal: the slice axis in 2D and null in the 3D view."""
+    frame = page.frame_locator("#viewer")
+    page.wait_for_function("() => document.querySelector('#viewer').contentWindow.__hover !== undefined")
+
+    def hover(panel_id: str, x: float) -> dict[str, Any]:
+        """Move onto one panel div, set the stub position and fire its mouse callback.
+
+        Args:
+            panel_id: The id of the panel div under the mouse.
+            x: The global x coordinate to set.
+
+        Returns:
+            The recorded hover request body.
+        """
+        frame.locator(f"#{panel_id}").evaluate(
+            "element => element.dispatchEvent(new MouseEvent('mousemove', {bubbles: true}))"
+        )
+        with page.expect_response(lambda response: response.url.endswith("/api/flow/hover")) as response:
+            frame.locator("body").evaluate(
+                "() => {"
+                " const mouseState = window.viewer.mouseState;"
+                f" mouseState.position[0] = {json.dumps(x)};"
+                " mouseState.position[1] = 0;"
+                " mouseState.position[2] = 0;"
+                " mouseState.active = true;"
+                " window.__hover();"
+                "}"
+            )
+        assert response.value.ok
+        with COND:
+            return HOVER[-1]
+
+    assert hover("panel-xy", 41.6)["normal"] == pytest.approx([0.0, 0.0, 1.0], abs=1e-6)
+    assert hover("panel-xz", 42.6)["normal"] == pytest.approx([0.0, -1.0, 0.0], abs=1e-6)
+    assert hover("panel-3d", 43.6)["normal"] is None
+
+
+def test_click_picks_vessel(page: Page) -> None:
+    """A short left click on the xy panel posts one pick; a drag and a shift click post nothing."""
+    frame = page.frame_locator("#viewer")
+    page.wait_for_function("() => document.querySelector('#viewer').contentWindow.__hover !== undefined")
+
+    def click(down_x: float, up_x: float, shift: bool = False) -> None:
+        """Move onto the xy div, then dispatch a left press and release at the given points.
+
+        Args:
+            down_x: The client x coordinate of the press.
+            up_x: The client x coordinate of the release.
+            shift: Whether the shift key is held.
+
+        Returns:
+            None
+        """
+        frame.locator("#panel-xy").evaluate(
+            "element => element.dispatchEvent(new MouseEvent('mousemove', {bubbles: true}))"
+        )
+        frame.locator("body").evaluate(
+            "(element, [down, up, shift]) => {"
+            " const mouseState = window.viewer.mouseState;"
+            " mouseState.position[0] = 42;"
+            " mouseState.position[1] = 0;"
+            " mouseState.position[2] = 0;"
+            " mouseState.active = true;"
+            " const xy = document.querySelector('#panel-xy');"
+            " xy.dispatchEvent(new MouseEvent('mousedown',"
+            "  {bubbles: true, button: 0, clientX: down, clientY: 10, shiftKey: shift}));"
+            " xy.dispatchEvent(new MouseEvent('mouseup',"
+            "  {bubbles: true, button: 0, clientX: up, clientY: 10, shiftKey: shift}));"
+            "}",
+            [down_x, up_x, shift],
+        )
+
+    with COND:
+        PICKS.clear()
+    with page.expect_response(lambda response: response.url.endswith("/api/flow/pick")) as response:
+        click(100, 100)
+    assert response.value.ok
+    with COND:
+        assert len(PICKS) == 1
+        assert PICKS[-1]["position"] == [42.0, 0.0, 0.0]
+        assert PICKS[-1]["normal"] == pytest.approx([0.0, 0.0, 1.0], abs=1e-6)
+
+    click(100, 120)
+    page.wait_for_timeout(500)
+    with COND:
+        assert len(PICKS) == 1
+
+    click(100, 100, shift=True)
+    page.wait_for_timeout(500)
+    with COND:
+        assert len(PICKS) == 1
+
+
+def test_flow_run_debounced(page: Page) -> None:
+    """A double click on Run sends one request; the button is disabled until the slow answer arrives."""
+    run = page.locator("#flow-run")
+    set_flow_run_delay(0.5)
+    with COND:
+        FLOW_RUNS.clear()
+    with page.expect_response(lambda response: response.url.endswith("/api/flow/run")) as response:
+        run.dblclick()
+        assert run.is_disabled()
+    assert response.value.ok
+    expect(run).to_be_enabled()
+    page.wait_for_timeout(1200)
+    with COND:
+        assert len(FLOW_RUNS) == 1
 
 
 def test_hover_absent_without_viewer(server_url: str, browser: Browser) -> None:

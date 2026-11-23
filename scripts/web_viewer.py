@@ -5,8 +5,9 @@ The web counterpart of scripts/view_netflow_napari.py. One process: the neurogla
 127.0.0.1 only) serves the neuroglancer client, its python:// data sources and, through routes added to its own
 application, the panel page /app/TOKEN/ (TOKEN is the viewer's token, so the URL is the only key), which shows
 neuroglancer in an iframe beside the panel. The panel receives its whole state as Server-Sent Events whenever it
-changes and acts through small POSTs. Rotating, zooming and slicing run in the browser without round trips, so the
-viewer stays usable over a slow, high-latency link (for example a tunnel to this port).
+changes and acts through small POSTs; the page also sends the mouse position (hover and click) with the normal of
+the 2D view under the mouse, for picking vessels as napari does. Rotating, zooming and slicing run in the browser
+without round trips, so the viewer stays usable over a slow, high-latency link (for example a tunnel to this port).
 
 Panel sections: "Blood flow" shows the network's flow solution (one tube layer per quantity, of which one is visible
 at a time, boundary nodes and node pressures), describes the vessel clicked in the viewer and re-runs the simulation
@@ -26,8 +27,10 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import json
+import logging
 import os
 import pickle
+import re
 import shutil
 import subprocess
 import sys
@@ -61,6 +64,7 @@ from scripts.viewer_core import (
     estimate_seconds,
     grid_solver_has_gpu,
     install_tree_result,
+    pick_segment,
     saved_tree_result,
     spawn,
     terminate,
@@ -72,14 +76,18 @@ from scripts.viewer_core import (
 from scripts.web_layers import (
     BOX_PREFIX,
     NODE_BAR,
+    PO2_BAR,
     TREE_PREFIX,
     Shown,
     box_layers,
     box_summary,
+    channel_range,
     colour_table,
     flow_layers,
     hex_colours,
+    image_shader,
     ims_layers,
+    key_colours,
     skeleton_layer,
     surface_layer,
     whole_tree_layers,
@@ -101,6 +109,9 @@ LIST_PIXELS = 310  # width of neuroglancer's layer list on the left: one row per
 CACHE_SECONDS = 2.0  # how often the panel's Imaris cache line is refreshed
 NO_XY_VIEW = "The box is the visible area of the xy view: show an xy view (the panel measures its size)."
 INLET_RANGE = (1.0, 760.0)  # mmHg, as the napari panel: no oxygen at the inlet is no model
+MAX_BODY_BYTES = 64 * 1024  # the largest action body accepted
+ALLOWED_HOSTS: set[str] = set()  # Host headers the server answers (its own address and the allowed tunnel hosts)
+TOKENS: set[str] = set()  # the viewers' tokens, redacted from logs
 OUTDATED = "OUTDATED: the NetFlow result has changed since this result was shown."
 
 
@@ -139,6 +150,8 @@ class WorkerRun:
     folder; a thread waits for it, so nothing blocks. The process dies with the viewer (scripts.viewer_core.spawn),
     and the folder (also the solver's own TEMP) is deleted after the run ended in any way."""
 
+    worker = "scripts.solver_worker"  # the module run with -m (tests substitute one that waits)
+
     def __init__(self) -> None:
         """Create an idle runner.
 
@@ -169,7 +182,7 @@ class WorkerRun:
             if self.process is not None:
                 return "a run is in progress"
             folder = Path(tempfile.mkdtemp(prefix=f"{kind}_"))
-            command = [sys.executable, "-m", "scripts.solver_worker", str(folder / "job.pkl"),
+            command = [sys.executable, "-m", self.worker, str(folder / "job.pkl"),
                        str(folder / "result.pkl")]  # fmt: skip
             try:
                 (folder / "tmp").mkdir()
@@ -244,8 +257,7 @@ class App:
 
     The panel state is changed under `lock` by any thread; every change wakes the event streams on the server's
     event loop. Layers are replaced in single state transactions (replace), and every neuroglancer state change
-    updates the colour bars of the visible layers (follow_state). A click in the viewer describes the vessel under
-    the mouse (pick).
+    updates the colour bars of the visible layers (follow_state). A vessel under the mouse is found with vessel_at.
     """
 
     def __init__(self, viewer: neuroglancer.Viewer, title: str) -> None:
@@ -275,9 +287,7 @@ class App:
             "oxygen": None, "imaging": None,
         }  # fmt: skip
         viewer.shared_state.add_changed_callback(self.follow_state)
-        viewer.actions.add("pick-vessel", self.pick)
         with viewer.config_state.txn() as config:
-            config.input_event_bindings.data_view["click0"] = "pick-vessel"
             config.show_layer_panel = False  # the layers are listed in a side panel (state.layer_list_panel)
 
     def update(self, section: str | None, **fields: object) -> None:
@@ -343,7 +353,8 @@ class App:
         self.follow_state()
 
     def follow_state(self) -> None:
-        """Keep at most one tube layer visible (the one shown last: a flow quantity or the vessel PO2 of a whole-tree
+        """Give all PO2 layers the limits 0 to the highest inlet PO2 among the visible ones (napari's share_colorbar),
+        keep at most one tube layer visible (the one shown last: a flow quantity or the vessel PO2 of a whole-tree
         or box result, as napari shows one flow quantity at a time) and show the colour bars of the visible layers in
         layer order, one per label (the PO2 layers share one). Called on every neuroglancer state change,
         so it reads the raw state only.
@@ -368,6 +379,12 @@ class App:
             names = [name for name in names if name not in self.hiding]
             self.loop.call_soon_threadsafe(self.hide, hidden)
         self.visible = set(names)
+        po2 = [bar for name, bar in self.bars.items() if bar["label"] == PO2_BAR]
+        inlets = [self.bars[name]["inlet"] for name in names if self.bars.get(name, {}).get("label") == PO2_BAR]
+        if inlets and any(bar["high"] != max(inlets) for bar in po2):
+            for bar in po2:
+                bar["high"] = max(inlets)
+            self.loop.call_soon_threadsafe(self.recolour)
         bars, labels = [], set()
         for name in names:
             bar = self.bars.get(name)
@@ -376,6 +393,23 @@ class App:
                 stops = hex_colours(colour_table(bar["table"]))
                 bars.append({"label": bar["label"], "low": bar["low"], "high": bar["high"], "stops": stops})
         self.update(None, colorbars=bars)
+
+    def recolour(self) -> None:
+        """Give every PO2 layer the colours of its colour bar's current limits (event loop, after follow_state shared
+        them): image layers a new shader, tube and ball layers new object colours.
+
+        Returns:
+            None.
+        """
+        with self.viewer.txn() as state:
+            for layer in state.layers:
+                bar = self.bars.get(layer.name)
+                if bar is None or bar["label"] != PO2_BAR:
+                    continue
+                if bar.get("image"):
+                    layer.shader = image_shader(colour_table("po2"), bar["low"], bar["high"])
+                elif "values" in bar:
+                    layer.segment_colors = key_colours(bar["values"], "po2", bar["low"], bar["high"])
 
     def watch_cache(self) -> None:
         """Show how much of its budget each Imaris file's chunk cache uses, every CACHE_SECONDS (daemon thread).
@@ -404,34 +438,43 @@ class App:
                     layer.visible = False
         self.hiding.difference_update(names)
 
-    def pick(self, action: neuroglancer.viewer_config_state.ActionState) -> None:
-        """Describe the vessel clicked in the viewer in the flow section (neuroglancer action, event loop).
+    def vessel_at(self, body: dict) -> int | None:
+        """Find the flowing vessel under the mouse, as napari does: in a 2D view along the line through the mouse
+        position along the view's normal (the 2D views draw the vessels of the whole depth), the vessel the line enters
+        first, else the one passing within CLICK_PIXELS of it; in the 3D view (no normal: the position lies on a
+        surface) the vessel whose wall is nearest, within CLICK_PIXELS.
 
         Args:
-            action: The action state: mouse position in global coordinates and the viewer state.
+            body: {"position": three global coordinates, "normal": three numbers or null} from the panel page.
 
         Returns:
-            None.
+            The vessel's segment index, or None (also without a flow section or for a malformed body).
         """
-        segment = self.vessel_at(action.mouse_voxel_coordinates, action.viewer_state)
-        if segment is not None:
-            self.update("flow", details=describe_segment(self.flow.result, segment, "\n"))
+        position, normal = body.get("position"), body.get("normal")
 
-    def vessel_at(self, position: object, state: neuroglancer.ViewerState) -> int | None:
-        """Find the flowing vessel at a mouse position, within CLICK_PIXELS of the 2D views' zoom.
+        def numbers(value: object) -> bool:
+            """Tell whether a value is a list of three finite numbers.
 
-        Args:
-            position: Mouse position in global coordinates (three numbers), or None.
-            state: The viewer state (its global dimensions and zoom).
+            Args:
+                value: The value.
 
-        Returns:
-            The vessel's segment index, or None (also without a flow section or position).
-        """
-        if self.flow is None or position is None or len(position) < 3:
+            Returns:
+                True for [x, y, z].
+            """
+            return isinstance(value, list) and len(value) == 3 and all(
+                isinstance(v, int | float) and np.isfinite(v) for v in value)  # fmt: skip
+
+        if self.flow is None or not numbers(position) or not (normal is None or numbers(normal)):
             return None
+        state = self.viewer.state
         um = np.array(state.dimensions.scales, dtype=float) / 1e-6  # um per global unit
         tolerance = CLICK_PIXELS * float(state.cross_section_scale or 1.0) * float(um.max())
-        return self.flow.pick(np.asarray(position[:3], dtype=float) * um, tolerance)
+        point = np.asarray(position, dtype=float) * um
+        if normal is None or not np.linalg.norm(normal) > 0:
+            return self.flow.pick(point, tolerance)
+        _, segments, start, end, radius = self.flow.shown
+        index = pick_segment(start, end, radius, point, np.asarray(normal, dtype=float), tolerance)
+        return None if index is None else int(segments[index])
 
 
 class FlowSection:
@@ -460,6 +503,15 @@ class FlowSection:
         }  # fmt: skip
         self.show(result, solver)
 
+    @property
+    def result(self) -> netflow.FlowResult:
+        """The shown flow result.
+
+        Returns:
+            The result.
+        """
+        return self.shown[0]
+
     def show(self, result: netflow.FlowResult, solver: str) -> None:
         """Make a result the shown one: its layers (same visibility as before), summary and picking geometry.
 
@@ -472,9 +524,9 @@ class FlowSection:
         """
         self.app.replace(lambda name: name in FLOW_LAYERS, flow_layers(result))
         net, flowing = result.network, result.flowing
-        self.result, self.segments = result, np.flatnonzero(flowing)
-        self.start, self.end = net.cnode[result.ista[flowing]], net.cnode[result.iend[flowing]]
-        self.radius = net.diam[flowing] / 2
+        # one assignment: a pick on the event loop never sees half of the old result and half of the new
+        self.shown = (result, np.flatnonzero(flowing), net.cnode[result.ista[flowing]],
+                      net.cnode[result.iend[flowing]], net.diam[flowing] / 2)  # fmt: skip
         summary = (
             f"{np.count_nonzero(net.q[flowing])} / {len(flowing)} segments flowing\n"
             f"{'converged' if result.converged else 'NOT converged'} after {result.iterations} iterations\n"
@@ -545,12 +597,13 @@ class FlowSection:
         Returns:
             Its index into the network's segment arrays, or None.
         """
-        axis = self.end - self.start
+        _, segments, start, end, radius = self.shown
+        axis = end - start
         length2 = np.maximum(np.einsum("ij,ij->i", axis, axis), 1e-12)
-        along = np.clip(np.einsum("ij,ij->i", point - self.start, axis) / length2, 0.0, 1.0)
-        outside = np.linalg.norm(point - (self.start + along[:, None] * axis), axis=1) - self.radius
+        along = np.clip(np.einsum("ij,ij->i", point - start, axis) / length2, 0.0, 1.0)
+        outside = np.linalg.norm(point - (start + along[:, None] * axis), axis=1) - radius
         best = int(np.argmin(outside))
-        return int(self.segments[best]) if outside[best] <= tolerance else None
+        return int(segments[best]) if outside[best] <= tolerance else None
 
 
 class BoxSection:
@@ -804,7 +857,8 @@ class OxygenSection:
             "" if they are valid, else why not (nothing changes then).
         """
         try:
-            spacing, band = float(options["spacing"]), float(options["band"])
+            # as tree_result and tree_run_arguments write them (:g), so that a saved result is recognised
+            spacing, band = float(f"{float(options['spacing']):g}"), float(f"{float(options['band']):g}")
             capillaries, device = options["capillaries"], options["device"]
         except (KeyError, TypeError, ValueError):
             return "the request lacks spacing, band, capillaries or device"
@@ -870,8 +924,9 @@ class OxygenSection:
         finally:
             self.discard_staging()
         self.app.update("oxygen", running=False, error=error, status="" if outcome or error else "Cancelled")
-        if outcome is not None:
-            self.offer_and_load(out)
+        refusal = self.offer_and_load(out) if outcome is not None else ""
+        if refusal:
+            self.app.update("oxygen", error=f"The result was saved but cannot be shown now: {refusal}")
         self.refresh()
 
     def offer_and_load(self, path: Path) -> str:
@@ -883,8 +938,9 @@ class OxygenSection:
         Returns:
             "" if the load started, else why not.
         """
-        name = next((key for key, value in self.results.items() if value == path), path.name)
-        if name not in self.results:
+        name = next((key for key, value in self.results.items() if value == path), None)
+        if name is None:  # a name another file holds is not taken over: the new one is offered by its full path
+            name = path.name if path.name not in self.results else str(path)
             self.results[name] = path
             self.app.update("oxygen", results=list(self.results))
         return self.request_load(name)
@@ -956,8 +1012,66 @@ class OxygenSection:
         self.refresh()
 
 
+def guard(handler: tornado.web.RequestHandler) -> None:
+    """Refuse a request whose Host is not this server's own address or an allowed tunnel host (DNS rebinding), and
+    keep the URL (which holds the token) out of any page a link leads to. Installed as `prepare` of every handler of
+    the server, neuroglancer's included.
+
+    Args:
+        handler: The request handler.
+
+    Returns:
+        None.
+
+    Raises:
+        tornado.web.HTTPError: 403 for another Host.
+    """
+    handler.set_header("Referrer-Policy", "no-referrer")
+    if handler.request.host.lower() not in ALLOWED_HOSTS:
+        raise tornado.web.HTTPError(403)
+
+
+class StaticHandler(tornado.web.StaticFileHandler):
+    """The panel's static files, behind the same guard as every other route."""
+
+    def prepare(self) -> None:
+        """Check the request (guard).
+
+        Returns:
+            None.
+        """
+        guard(self)
+
+
+class Redact(logging.Filter):
+    """Replace the viewer tokens in log records (tornado logs the URL of a failing request)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Redact a record.
+
+        Args:
+            record: The record.
+
+        Returns:
+            True: the record is kept.
+        """
+        text = record.getMessage()
+        for token in TOKENS:
+            text = text.replace(token, "<token>")
+        record.msg, record.args = text, ()
+        return True
+
+
 class AppHandler(tornado.web.RequestHandler):
     """Base of the panel's handlers: holds the App and answers actions."""
+
+    def prepare(self) -> None:
+        """Check the request (guard).
+
+        Returns:
+            None.
+        """
+        guard(self)
 
     def initialize(self, app: App) -> None:
         """Keep the app.
@@ -1042,6 +1156,14 @@ class ActionHandler(AppHandler):
         Returns:
             None.
         """
+        if self.request.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+            self.set_status(415)
+            self.finish({"error": "actions take Content-Type application/json"})
+            return
+        if len(self.request.body) > MAX_BODY_BYTES:
+            self.set_status(413)
+            self.finish({"error": "the request body is too large"})
+            return
         try:
             body = json.loads(self.request.body or b"{}")
         except ValueError:
@@ -1078,13 +1200,13 @@ class ActionHandler(AppHandler):
                 self.app.update("imaging", volume=on)
             self.answer("" if isinstance(on, bool) and self.app.volume else "no image channel to render")
         elif section == "flow" and action == "hover":
-            position = body.get("position")
-            valid = isinstance(position, list) and len(position) == 3 and all(
-                isinstance(v, int | float) for v in position)  # fmt: skip
-            segment = self.app.vessel_at(position if valid else None, self.app.viewer.state)
-            text = "" if segment is None else describe_segment(self.app.flow.result, segment, ",  ")
-            self.set_status(200)
-            self.finish({"text": text})
+            segment = self.app.vessel_at(body)
+            self.finish({"text": "" if segment is None else describe_segment(self.app.flow.result, segment, ",  ")})
+        elif section == "flow" and action == "pick":
+            segment = self.app.vessel_at(body)
+            if segment is not None:
+                self.app.update("flow", details=describe_segment(self.app.flow.result, segment, "\n"))
+            self.answer("" if segment is not None else "no vessel there")
         elif section == "flow" and action == "cancel" and self.app.flow is not None:
             self.app.flow.run.cancel()
             self.answer("")
@@ -1092,20 +1214,26 @@ class ActionHandler(AppHandler):
             self.answer(f"no action {section}/{action}")
 
 
-def describe_ims(ims: ImsFile) -> str:
+def describe_ims(ims: ImsFile, labels: bool) -> str:
     """Describe an open Imaris file in one line.
 
     Args:
         ims: The file.
+        labels: Whether it is shown as labels.
 
     Returns:
-        Name, channels, levels, full-resolution size (x, y, z voxels) and voxel size.
+        Name, channels, levels, full-resolution size (x, y, z voxels), voxel size and, for images, each channel's
+        colour range and whether it is the file's own or taken from the data (channel_range).
     """
     level = ims.level(0, 0)
     size = " x ".join(str(n) for n in level.true_shape[::-1])
     voxel = " x ".join(f"{v:.3g}" for v in level.scale[::-1])
     names = ", ".join(channel.name for channel in ims.channels)
-    return f"{ims.path.name}: {names}; {ims.levels} levels; {size} voxels of {voxel} um (x, y, z)"
+    text = f"{ims.path.name}: {names}; {ims.levels} levels; {size} voxels of {voxel} um (x, y, z)"
+    if not labels:
+        ranges = (channel_range(ims, channel) for channel in range(len(ims.channels)))
+        text += "; contrast " + ", ".join(f"{low:.4g}-{high:.4g} ({source})" for low, high, source in ranges)
+    return text
 
 
 def serve(
@@ -1119,6 +1247,7 @@ def serve(
     labels: tuple[Path, ...] = (),
     port: int = 0,
     token: str | None = None,
+    allowed_hosts: tuple[str, ...] = (),
 ) -> tuple[App, str]:
     """Load and simulate everything, then start the server and the viewer.
 
@@ -1133,7 +1262,10 @@ def serve(
         images: Imaris image files, one additive layer per channel, read in place.
         labels: Imaris label files, one label layer each, read in place.
         port: Port on 127.0.0.1 (0 picks a free one).
-        token: The viewer's token (the key in every URL), or None for a random one.
+        token: The viewer's token (the key in every URL): at least 32 letters, digits, "-" or "_"; None for a random
+            one (40 hex digits).
+        allowed_hosts: Host header values besides 127.0.0.1:PORT and localhost:PORT that requests may carry, such
+            as a tunnel's public host name (host[:port]).
 
     Returns:
         The App (its `files` are the open Imaris files, for the caller to close) and the panel URL.
@@ -1143,6 +1275,9 @@ def serve(
         ValueError: If an input is malformed or the network cannot be simulated.
     """
     import trimesh  # imported here: only meshes need it
+
+    if token is not None and not re.fullmatch(r"[A-Za-z0-9_-]{32,}", token):
+        raise ValueError("the token must be at least 32 letters, digits, '-' or '_' (it is the URL's only key)")
 
     from scripts.swc_to_netflow import read_swc
 
@@ -1196,7 +1331,8 @@ def serve(
         app.oxygen = OxygenSection(app, network, results, folder if runnable else None)
         corners.append(np.array([network.cnode.min(axis=0), network.cnode.max(axis=0)]))
     if files:
-        app.panel["imaging"] = {"files": [describe_ims(ims) for ims in files], "cache": "", "volume": False}
+        described = [describe_ims(ims, index >= len(images)) for index, ims in enumerate(files)]
+        app.panel["imaging"] = {"files": described, "cache": "", "volume": False}
         app.volume = next((name for name, *_ in shown if images and name.endswith(f": {files[0].path.stem}")), "")
         threading.Thread(target=app.watch_cache, daemon=True).start()
     if not corners:
@@ -1227,11 +1363,15 @@ def serve(
         state.cross_section_background_color = "#000000"
         state.layer_list_panel = neuroglancer.LayerListPanelState(visible=True, side="left", size=LIST_PIXELS)
     prefix = f"/app/{viewer.token}"
+    TOKENS.add(viewer.token)
+    ALLOWED_HOSTS.update({f"127.0.0.1:{server.port}", f"localhost:{server.port}"})
+    ALLOWED_HOSTS.update(host.lower() for host in allowed_hosts)
+    pattern = re.escape(prefix)
     handlers = [
-        (rf"{prefix}/", PageHandler, {"app": app}),
-        (rf"{prefix}/static/(.*)", tornado.web.StaticFileHandler, {"path": str(STATIC)}),
-        (rf"{prefix}/api/events", EventsHandler, {"app": app}),
-        (rf"{prefix}/api/(oxygen|flow|box|imaging)/(load|options|run|cancel|hover|view|volume)", ActionHandler,
+        (rf"{pattern}/", PageHandler, {"app": app}),
+        (rf"{pattern}/static/(.*)", StaticHandler, {"path": str(STATIC)}),
+        (rf"{pattern}/api/events", EventsHandler, {"app": app}),
+        (rf"{pattern}/api/(oxygen|flow|box|imaging)/(load|options|run|cancel|hover|pick|view|volume)", ActionHandler,
          {"app": app}),
     ]
     done = concurrent.futures.Future()
@@ -1245,6 +1385,9 @@ def serve(
         server.app.add_handlers(r".*", handlers)
         if Compress not in server.app.transforms:  # a second viewer in this process shares the server
             server.app.transforms.append(Compress)
+            neuroglancer.server.BaseRequestHandler.prepare = guard  # neuroglancer's routes get the same guard
+            for name in ("tornado.access", "tornado.application", "tornado.general"):
+                logging.getLogger(name).addFilter(Redact())
         done.set_result(None)
 
     server.loop.call_soon_threadsafe(install)
@@ -1274,14 +1417,18 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--image", type=Path, action="append", default=[], help="Imaris .ims image (repeatable)")
     parser.add_argument("--labels", type=Path, action="append", default=[], help="Imaris .ims labels (repeatable)")
     parser.add_argument("--port", type=int, default=8800, help="port on 127.0.0.1 (default 8800)")
-    parser.add_argument("--token", help="fixed token in the URLs (default: random on every start)")
+    parser.add_argument("--token", help="fixed token in the URLs, at least 32 letters, digits, - or _ "
+                        "(default: random on every start)")
+    parser.add_argument("--allowed-host", action="append", default=[],
+                        help="Host header a tunnel sends, such as viewer.example.org (repeatable)")
     args = parser.parse_args(argv)
     if args.result and args.network is None:
         parser.error("--result needs --network (a result belongs to a network)")
     try:
         app, url = serve(args.network, args.params, args.solver, tuple(args.mesh), tuple(args.skeleton),
-                         tuple(args.result), tuple(args.image), tuple(args.labels), args.port, args.token)  # fmt: skip
-    except (OSError, ValueError, RuntimeError, KeyError) as error:
+                         tuple(args.result), tuple(args.image), tuple(args.labels), args.port, args.token,
+                         tuple(args.allowed_host))  # fmt: skip
+    except (OSError, ValueError, RuntimeError, KeyError, OverflowError) as error:
         parser.error(" ".join(str(error).split()))
     if args.result:
         first = args.result[0].resolve()

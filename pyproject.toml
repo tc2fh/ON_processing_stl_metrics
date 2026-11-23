@@ -35,9 +35,13 @@ viewer = [
     "napari[pyqt6]>=0.10.0",
 ]
 web = [
+    {include-group = "gpu"},  # the whole-tree run from the web panel, as the napari viewer
     "h5py>=3.12.0",
     "neuroglancer>=2.40",
+]
+web-test = [  # the web viewer's tests: a headless browser and process checks
     "playwright>=1.50",
+    "psutil>=7.0",
 ]
 
 [tool.pytest.ini_options]

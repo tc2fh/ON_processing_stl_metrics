@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import types
+from contextlib import closing
 from pathlib import Path
 
 import h5py
@@ -18,7 +19,7 @@ import pytest
 import scripts.web_layers as w
 from scripts.ims_io import ImsFile
 from scripts.viewer_core import QUANTITIES, VERTICES_PER_TUBE
-from tests.test_ims_io import write_ims
+from tests.test_ims_io import bytes_array, write_ims
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -133,10 +134,11 @@ def test_colour_keys() -> None:
     low, high, bins = 0.0, 5.0, 5
     values = np.array([-2.0, 0.2, 1.2, 2.2, 3.2, 4.2, 7.0])
     bar = {"label": "test", "low": low, "high": high, "table": "turbo"}
-    keys, colours = w.colour_keys(values, bar, bins=bins)
+    keys, by_id = w.colour_keys(values, bar, bins=bins)
     expected = np.clip(np.floor(values / (high - low) * bins), 0, bins - 1).astype(np.int64) + 1
     np.testing.assert_array_equal(keys, expected)
-    assert sorted(colours) == list(range(1, bins + 1))
+    assert sorted(by_id) == list(range(1, bins + 1))
+    colours = w.key_colours(by_id, "turbo", low, high)
     start = np.column_stack([np.arange(7.0), np.zeros(7), np.zeros(7)])
     layer = w.tube_layer(start, start + np.array([0.0, 1.0, 0.0]), np.full(7, 0.5), values, bar, bins=bins)
     for key in layer.source[0].url.meshes:
@@ -190,34 +192,38 @@ def test_surface_and_skeleton_layers() -> None:
     assert bar["low"] < bar["high"]
 
 
-def test_channel_range_takes_the_percentiles_of_the_coarsest_level(tmp_path: Path) -> None:
-    """channel_range is the 1st and 99.9th percentile of the coarsest true level's non-zero voxels."""
-    path = tmp_path / "percentiles.ims"
+def test_channel_range_keeps_a_visible_file_range_else_takes_the_percentiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file's ColorRange (10 to 3500 over noise up to 2000) is kept; a range that leaves the sample black (5000 to
+    65000, all noise below it) gives way to the 1st and 99.9th percentile of the non-zero voxels of the finest level of
+    at most CONTRAST_VOXELS voxels; so does an invalid range (high <= low)."""
+    path = tmp_path / "ranges.ims"
     truth = write_ims(path)
-    ims = ImsFile(path)
-    try:
-        for channel in range(len(ims.channels)):
-            values = truth[ims.levels - 1, channel]
-            expected = np.percentile(values[values != 0], [1.0, 99.9])
-            assert w.channel_range(ims, channel) == pytest.approx(tuple(expected))
-    finally:
-        ims.close()
+    w.channel_range.cache_clear()
+    with closing(ImsFile(path)) as ims:
+        assert w.channel_range(ims, 0) == (10.0, 3500.0, "file")
+    level1 = int(np.prod(truth[1, 0].shape))
+    monkeypatch.setattr(w, "CONTRAST_VOXELS", level1)  # level 0 is larger: level 1 is used
+    for text in ("5000 65000", "3000 3000"):
+        with h5py.File(path, "r+") as file:
+            file["DataSetInfo/Channel 1"].attrs["ColorRange"] = bytes_array(text)
+        with closing(ImsFile(path)) as ims:
+            values = truth[1, 1][truth[1, 1] != 0]
+            low, high, source = w.channel_range(ims, 1)
+            assert source == "data" and (low, high) == pytest.approx(tuple(np.percentile(values, [1.0, 99.9])))
 
 
 def test_channel_range_falls_back_to_the_file_range(tmp_path: Path) -> None:
-    """A coarsest level without non-zero voxels falls back to the file's color_range."""
+    """A level without non-zero voxels keeps the file's color_range."""
     path = tmp_path / "zeros.ims"
     write_ims(path)
-    coarsest = 2
     with h5py.File(path, "r+") as file:
-        file[f"DataSet/ResolutionLevel {coarsest}/TimePoint 0/Channel 1/Data"][...] = 0
-    ims = ImsFile(path)
-    try:
-        assert ims.channels[1].color_range == (10.0, 3500.0)
-        assert w.channel_range(ims, 1) == ims.channels[1].color_range
-        assert w.channel_range(ims, 0) != ims.channels[0].color_range
-    finally:
-        ims.close()
+        for level in range(3):
+            file[f"DataSet/ResolutionLevel {level}/TimePoint 0/Channel 1/Data"][...] = 0
+    w.channel_range.cache_clear()
+    with closing(ImsFile(path)) as ims:
+        assert w.channel_range(ims, 1) == (10.0, 3500.0, "file")
 
 
 def test_ims_layers_shaders_carry_the_data_range(tmp_path: Path) -> None:
@@ -229,7 +235,7 @@ def test_ims_layers_shaders_carry_the_data_range(tmp_path: Path) -> None:
         ranges = [w.channel_range(ims, channel) for channel in range(len(ims.channels))]
         shown = w.ims_layers(ims, labels=False)
         assert len(shown) == len(ranges)
-        for (_, layer, _, _), (low, high) in zip(shown, ranges, strict=True):
+        for (_, layer, _, _), (low, high, _) in zip(shown, ranges, strict=True):
             found = re.search(r"range=\[([^,]+), ([^\]]+)\]", layer.shader)
             assert found is not None
             assert (float(found.group(1)), float(found.group(2))) == (low, high)
@@ -282,7 +288,8 @@ def test_box_layers_names_visibility_and_tissue_grid() -> None:
     assert [entry[0] for entry in shown] == [w.BOX_PREFIX + name for name in w.BOX_LAYERS]
     assert [entry[2] for entry in shown] == [True, True, True]
     bar = {"label": w.PO2_BAR, "low": 0.0, "high": inlet, "table": "po2"}
-    assert shown[0][3] == bar and shown[1][3] == bar and shown[2][3] is None
+    assert all({key: entry[3][key] for key in bar} == bar for entry in shown[:2]) and shown[2][3] is None
+    assert shown[0][3]["image"] and shown[1][3]["inlet"] == inlet and set(shown[1][3]["values"])
     failed = [entry[0] for entry in w.box_layers(fake_box_outcome(converged=False), low, inlet)]
     assert failed == [w.BOX_PREFIX + name + w.NOT_CONVERGED for name in w.BOX_LAYERS]
     layer = shown[0][1]
@@ -365,3 +372,27 @@ def test_box_summary_lines() -> None:
     lines = w.box_summary(fake_box_outcome(empty=True), "cpu", params).split("\n")
     assert "no tissue point is left outside the vessel lumens" in lines
     assert not any("negative PO2" in line or "solver warning" in line for line in lines)
+
+
+def test_values_that_are_not_numbers_get_their_own_grey_object() -> None:
+    """NaN and infinite tube and ball values do not raise: they form object bins + 1, coloured NAN_COLOUR."""
+    bar = {"label": "test", "low": 0.0, "high": 5.0, "table": "turbo"}
+    values = np.array([1.0, np.nan, np.inf, -np.inf, 4.0])
+    keys, by_id = w.colour_keys(values, bar, bins=5)
+    assert keys.tolist() == [2, 6, 6, 6, 5] and np.isnan(by_id[6])
+    assert w.key_colours(by_id, "turbo", 0.0, 5.0)[6] == w.NAN_COLOUR
+    start = np.column_stack([np.arange(5.0), np.zeros(5), np.zeros(5)])
+    layer = w.tube_layer(start, start + np.array([0.0, 1.0, 0.0]), np.full(5, 0.5), values, dict(bar), bins=5)
+    assert layer.to_json()["segmentColors"]["6"] == w.NAN_COLOUR
+    ball = w.ball_layer(start, np.ones(5), keys, w.key_colours(by_id, "turbo", 0.0, 5.0))
+    assert ball.to_json()["segmentColors"]["6"] == w.NAN_COLOUR
+
+
+def test_chunk_requests_are_capped_and_raw_is_refused() -> None:
+    """A request for more than MAX_CHUNK_VOXELS voxels or in the raw format answers 400 (ValueError)."""
+    volume = w.CappedVolume(np.broadcast_to(np.float32(0), (2**9, 2**9, 2**9)), dimensions=w.UM)
+    assert volume.get_encoded_subvolume("npz", np.zeros(3, int), np.full(3, 8), "1,1,1")[1]
+    with pytest.raises(ValueError):
+        volume.get_encoded_subvolume("npz", np.zeros(3, int), np.full(3, 2**9), "1,1,1")
+    with pytest.raises(ValueError):
+        volume.get_encoded_subvolume("raw", np.zeros(3, int), np.full(3, 8), "1,1,1")

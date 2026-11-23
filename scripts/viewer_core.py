@@ -5,7 +5,13 @@ vessel; quantity_values, contrast_limits and describe_segment serve the flow dis
 result (scripts.oxygen_whole_tree) that does not belong to a network and tree_summary describes one in a few lines;
 tree_result, saved_tree_result, tree_run_arguments, tree_notes and install_tree_result serve a whole-tree run started
 from a viewer. spawn starts a solver process that dies with the viewer (a Windows job object) and terminate kills it
-with everything it started. Nothing here imports napari or Qt.
+with everything it started. pick_segment finds the vessel under the mouse along a line, as the napari viewer's
+NetFlowPanel.pick does. Nothing here imports napari or Qt.
+
+TODO after the merge of the web-viewer branch with netflow-oxygen-solvers: quantity_values, describe_segment,
+tree_result, saved_tree_result, tree_run_arguments, tree_notes, install_tree_result and pick_segment are copies of
+code that the napari modules (scripts.view_netflow_napari, scripts.oxygen_napari) still keep as their own methods
+(kept there so that the merge stays mechanical); make the napari modules use these and delete their copies.
 """
 
 from __future__ import annotations
@@ -266,6 +272,73 @@ def estimate_seconds(start: np.ndarray, end: np.ndarray, grid_points: int, devic
     base, per_vessel, per_pair, per_tissue2 = COEFFICIENTS[device]
     tissue = TISSUE_FRACTION * grid_points
     return base + per_vessel * vessels + per_pair * vessels * tissue + per_tissue2 * tissue**2
+
+
+def pick_segment(
+    start: np.ndarray, end: np.ndarray, radius: np.ndarray, origin: np.ndarray, direction: np.ndarray, reach: float
+) -> int | None:
+    """Find the tube under a line through the mouse with plain NumPy geometry.
+
+    The line runs through origin along direction: along the view direction in 3D, along the non-displayed
+    axis in 2D (an infinite line through the whole depth). It is intersected exactly with the wall of each
+    finite open cylinder (the drawn tube) and the tube where it enters first wins. Only when the line pierces
+    no tube, the tube whose axis passes closest to it within its radius plus reach wins (smallest distance
+    minus radius), so thin vessels can still be hit slightly off-center or along their axis.
+
+    Args:
+        start: (N, 3) start points of the tube axes.
+        end: (N, 3) end points of the axes.
+        radius: (N,) tube radii.
+        origin: (3,) a point on the line.
+        direction: (3,) direction of the line, any non-zero vector.
+        reach: How far beyond a tube's radius the closest-axis fallback still picks (same units as the coordinates).
+
+    Returns:
+        Row index into start of the picked tube, or None if no tube is hit.
+    """
+    start = np.asarray(start, dtype=float)
+    if not len(start):
+        return None
+    end = np.asarray(end, dtype=float)
+    radius = np.asarray(radius, dtype=float)
+    origin = np.asarray(origin, dtype=float)
+    direction = np.asarray(direction, dtype=float)
+    direction = direction / np.linalg.norm(direction)
+    axis = end - start
+    length = np.linalg.norm(axis, axis=1)
+    unit = axis / np.where(length > 0, length, 1.0)[:, None]
+
+    # |origin - start + t * direction| across the axis equals the radius: a * t^2 + 2 * b * t + c = 0
+    offset = origin - start
+    offset_across = offset - np.einsum("ij,ij->i", offset, unit)[:, None] * unit
+    direction_across = direction - (unit @ direction)[:, None] * unit
+    a = np.einsum("ij,ij->i", direction_across, direction_across)
+    b = np.einsum("ij,ij->i", offset_across, direction_across)
+    c = np.einsum("ij,ij->i", offset_across, offset_across) - radius**2
+    discriminant = b * b - a * c
+    crosses = (length > 0) & (a > 1e-12) & (discriminant >= 0)
+    root, divisor = np.sqrt(np.where(crosses, discriminant, 0.0)), np.where(crosses, a, 1.0)
+    entry = np.full(len(length), np.inf)
+    for sign in (-1.0, 1.0):
+        t = (-b + sign * root) / divisor
+        along = np.einsum("ij,ij->i", offset + t[:, None] * direction, unit)
+        entry = np.where(crosses & (along >= 0) & (along <= length), np.minimum(entry, t), entry)
+    if np.isfinite(entry).any():
+        return int(np.argmin(entry))
+
+    start_across = -offset - (-offset @ direction)[:, None] * direction
+    axis_across = axis - (axis @ direction)[:, None] * direction
+    axis_across_squared = np.einsum("ij,ij->i", axis_across, axis_across)
+    fraction = np.where(
+        axis_across_squared > 1e-12,
+        np.clip(-np.einsum("ij,ij->i", start_across, axis_across) / np.maximum(axis_across_squared, 1e-12), 0, 1),
+        0.0,
+    )
+    distance = np.linalg.norm(start_across + fraction[:, None] * axis_across, axis=1)
+    near = np.flatnonzero(distance <= radius + reach)
+    if not len(near):
+        return None
+    return int(near[np.argmin(distance[near] - radius[near])])
 
 
 def number(value: float | None, spec: str = ".3g") -> str:

@@ -2276,9 +2276,13 @@ viewer = [
     { name = "napari", extra = ["pyqt6"] },
 ]
 web = [
+    { name = "cupy-cuda13x" },
     { name = "h5py" },
     { name = "neuroglancer" },
+]
+web-test = [
     { name = "playwright" },
+    { name = "psutil" },
 ]
 
 [package.metadata]
@@ -2313,9 +2317,13 @@ viewer = [
     { name = "napari", extras = ["pyqt6"], specifier = ">=0.10.0" },
 ]
 web = [
+    { name = "cupy-cuda13x", specifier = ">=14.2.0" },
     { name = "h5py", specifier = ">=3.12.0" },
     { name = "neuroglancer", specifier = ">=2.40" },
+]
+web-test = [
     { name = "playwright", specifier = ">=1.50" },
+    { name = "psutil", specifier = ">=7.0" },
 ]
 
 [[package]]
