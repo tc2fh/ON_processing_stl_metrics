@@ -1608,3 +1608,104 @@ def test_a_run_that_does_not_converge_counts_as_delivered(monkeypatch) -> None:
     monkeypatch.setattr(oxygen_whole_tree, "main", exits(3))
     with pytest.raises(ValueError, match="exited with code 3"):
         solver_worker.whole_tree(["out.npz"])
+
+
+@pytest.fixture(scope="module")
+def regions_result(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A real run (20 um, capillaries) with nerve regions: nested cubes around the middle of the tree.
+
+    Args:
+        tmp_path_factory: Pytest's factory of temporary folders.
+
+    Returns:
+        The OUT.npz.
+    """
+    folder = tmp_path_factory.mktemp("regions")
+    tree = write_tree(folder / "tree")
+    centre = (np.indices((70, 70, 70)) + 0.5).transpose(1, 2, 3, 0) * 20.0 - 500.0 - [150.0, 100.0, 85.0]
+    cheb = np.abs(centre).max(axis=-1)
+    labels = np.where(cheb < 40, 3, np.where(cheb < 70, 2, np.where(cheb < 100, 1, 0))).astype(np.uint8)
+    path = folder / "regions.npz"
+    np.savez_compressed(path, labels=labels, voxel_size=np.full(3, 20.0), origin=np.full(3, -500.0), axis_order="xyz")
+    out = folder / "regions_run.npz"
+    solve_into(out, tree, "--capillary", "--m0", str(LOW_CONSUMPTION), "--regions", str(path))
+    return out
+
+
+def test_the_core_depth_without_the_excluded_outline_is_listed_once_and_reads_n_a_when_null(regions_result) -> None:
+    """The summary names the core depth without the excluded outline once, and a null excluded fraction reads n/a.
+
+    Args:
+        regions_result: Fixture with the run that has regions.
+
+    Returns:
+        None.
+    """
+    data = oxygen_whole_tree.load(regions_result)
+    core = data["summary"]["regions"]["core"]
+    core.update(depth_below_1=50.0, depth_below_1_reliable=75.0, surface_excluded_fraction=0.25)
+    assert oxygen_napari.tree_summary(data).count("without the excluded outline (25 % of the core surface): 75 um") == 1
+    core["surface_excluded_fraction"] = None
+    assert oxygen_napari.tree_summary(data).count("without the excluded outline (n/a % of the core surface)") == 1
+
+
+def test_a_regions_result_adds_a_hidden_labels_layer_and_the_region_table(make_panel, results, regions_result) -> None:
+    """The nerve regions layer holds the saved labels (a view, hidden, placed in the grid like the tissue), the
+    summary lists every region and the core depth, reloading keeps one such layer, a result without regions removes
+    it, and labels of the wrong shape are refused with the panel unchanged.
+
+    Args:
+        make_panel: Fixture building viewers.
+        results: Fixture with the saved results.
+        regions_result: Fixture with the run that has regions.
+
+    Returns:
+        None.
+    """
+    viewer, panel = make_panel()
+    panel.open_result(regions_result)
+    layer = panel.region_layer
+    saved = oxygen_whole_tree.load(regions_result)
+    name = "whole tree nerve regions"
+    assert layer is not None and layer.name == name and not layer.visible and name in viewer.layers
+    assert np.array_equal(layer.data, saved["regions"].transpose(2, 1, 0))
+    assert set(np.unique(layer.data)) == {0, 1, 2, 3}
+    tissue = viewer.layers[NAMES[0]]
+    assert np.allclose(layer.scale, tissue.scale) and np.allclose(layer.translate, tissue.translate)
+    assert [layer.name for layer in panel.tree_layers] == NAMES  # the region layer is not one of the roles
+    text = panel.tree_summary.text()
+    for region in ("surroundings", "sheath", "gap", "core"):
+        assert f"region {region}:" in text
+    assert "% of its demand" in text and "oxygen entering gap + core by diffusion" in text
+    first = layer
+    panel.open_result(regions_result)
+    assert [layer.name for layer in viewer.layers].count(name) == 1 and first not in viewer.layers
+    assert first.data.size == 1
+    panel.open_result(results["capillary"])
+    assert panel.region_layer is None and name not in viewer.layers and "region core" not in panel.tree_summary.text()
+    wrong = variant(
+        regions_result, regions_result.with_name("wrong.npz"), lambda d: d.update(regions=d["regions"][:-1]),
+        lambda s: None,
+    )
+    panel.open_result(regions_result)
+    shown = panel.region_layer
+    panel.open_result(wrong)
+    assert "region labels" in panel.tree_status.text() and panel.region_layer is shown and shown in viewer.layers
+
+
+def test_a_negative_nerve_inflow_reads_as_a_net_outflow(regions_result) -> None:
+    """The summary never prints a negative amount as "entering": a negative inflow is a net outflow.
+
+    Args:
+        regions_result: Fixture with the run that has regions.
+
+    Returns:
+        None.
+    """
+    data = oxygen_whole_tree.load(regions_result)
+    flows = data["summary"]["regions"]["nerve_inflow"]
+    flows["gap_core"]["inflow"], flows["sheath_gap_core"]["inflow"] = 2e-7, -3e-7
+    text = oxygen_napari.tree_summary(data)
+    assert "oxygen entering gap + core by diffusion: 2e-07" in text
+    assert "net oxygen outflow from sheath + gap + core by diffusion: 3e-07" in text
+    assert "entering sheath + gap + core" not in text

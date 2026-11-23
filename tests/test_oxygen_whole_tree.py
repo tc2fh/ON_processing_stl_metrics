@@ -9,6 +9,7 @@ fabricated pairs of runs with known mixed-sign differences and different consumi
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 from pathlib import Path
 
@@ -554,3 +555,130 @@ def test_box_like_gives_exactly_double_cells_and_blocks(runs: dict[str, Path], t
     assert fine["po2"].shape == tuple(2 * n for n in coarse["po2"].shape)
     assert np.array_equal(fine["origin"], coarse["origin"]) and fine["summary"]["box"] == coarse["summary"]["box"]
     assert owt.compare(runs["h"], out)["cells"]["kind"] == "blocks"
+
+
+def test_scales_need_regions(tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    """--sheath-scale and --gap-scale without --regions are a one-line error.
+
+    Args:
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+        capsys: Pytest capture fixture.
+
+    Returns:
+        None.
+    """
+    with pytest.raises(SystemExit):
+        cli(tree, tmp_path / "x.npz", "--gap-scale", "0.5")
+    assert "need --regions" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        cli(tree, tmp_path / "x.npz", "--territory-block", "sheath")
+    assert "need --regions" in capsys.readouterr().err
+
+
+def test_regions_run_writes_labels_and_per_region_statistics(
+    runs: dict[str, Path], tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """A run with --regions and capillaries on a label file of nested cubes (core, gap, sheath around the middle of
+    the box): the labels are in the npz, territories hold no gap or core cell, the JSON has the four regions with the
+    default scales 0.1 (sheath), 1 and 1, the region consumptions add up to the total, the demand is the scale times
+    M0 times the volume, the core depth profile starts at one cell, a zero sheath scale removes the sheath's
+    consumption, a bad scale or file is a one-line error, and `compare` works between runs with and without
+    regions.
+
+    Args:
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+        capsys: Pytest capture fixture.
+
+    Returns:
+        None.
+    """
+    centre = (np.indices((24, 16, 16)) + 0.5).transpose(1, 2, 3, 0) * 25.0 - 200.0
+    cheb = np.abs(centre).max(axis=-1)
+    labels = np.where(cheb < 75, 3, np.where(cheb < 125, 2, np.where(cheb < 175, 1, 0))).astype(np.uint8)
+    labels[19:, 4:12, 4:12] = 1  # a sheath stub beyond the usual box (x up to 600 um), which must widen the box
+    path = tmp_path / "regions.npz"
+    np.savez_compressed(
+        path, labels=labels, voxel_size=np.full(3, 25.0), origin=np.zeros(3), axis_order="xyz",
+        sha256_core="c0", sha256_gap="c1", sha256_sheath="c2", rim_excluded=(centre[..., 1] > 0).astype(np.uint8),
+    )  # fmt: skip
+    options = ["--tissue-distance", "80", "--capillary", "--perfusion", "30", "--regions", str(path)]
+    data = cli(tree, tmp_path / "r.npz", *options)
+    s, regions = data["summary"], data["summary"]["regions"]
+    assert data["regions"].dtype == np.uint8 and data["regions"].shape == data["po2"].shape
+    assert {int(v) for v in np.unique(data["regions"])} == {0, 1, 2, 3}
+    assert not (data["territory"][data["regions"] >= 2] >= 0).any()
+    assert [k for k in regions if k != "nerve_inflow"] == list(owt.REGIONS) and s["options"]["sheath_scale"] == 0.1
+    source = s["regions_source"]
+    assert source["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest() and source["file"] == str(path.resolve())
+    assert [source[f"sha256_{k}"] for k in ("core", "gap", "sheath")] == ["c0", "c1", "c2"]
+    assert source["box_widened"] and source["nerve_high"][0] == 600.0
+    assert s["box"]["high"][0] >= 640.0  # the nerve padded by the margin (40 um)
+    assert data["po2"].shape[0] > owt.load(runs["h"])["po2"].shape[0]
+    assert [regions[n]["scale"] for n in owt.REGIONS] == [None, 0.1, 1.0, 1.0]
+    names = list(owt.REGIONS)
+    assert sum(regions[n]["consumption"] for n in names) == pytest.approx(s["consumption"], rel=1e-9)
+    outside = data["tissue"] & (data["regions"] == 0)  # the old meaning of the tissue statistics
+    assert s["tissue"]["all"] == owt.tissue_stats(data["po2"], outside, data["spacing"])
+    assert s["tissue"]["band"] == owt.tissue_stats(data["po2"], outside & (data["territory"] < 0), data["spacing"])
+    flow = regions["nerve_inflow"]
+    for union, codes in (("gap_core", (2, 3)), ("sheath_gap_core", (1, 2, 3))):
+        capillary = float(data["capillary_source"][np.isin(data["regions"], codes)].sum())
+        assert flow[union]["consumption"] == pytest.approx(sum(regions[names[c]]["consumption"] for c in codes))
+        assert flow[union]["capillary"] == pytest.approx(capillary, rel=1e-9)
+        assert flow[union]["inflow"] + flow[union]["capillary"] + flow[union]["vessels"] == pytest.approx(
+            flow[union]["consumption"], rel=1e-9
+        )
+    m0, h = s["solute_params"]["tissparam"][0], data["spacing"]
+    for name, code in (("sheath", 1), ("gap", 2), ("core", 3)):
+        count = int(((data["regions"] == code) & ~data["lumen"]).sum())
+        assert regions[name]["count"] == count > 0
+        assert regions[name]["demand"] == pytest.approx(regions[name]["scale"] * m0 * count * (h * 1e-4) ** 3)
+        assert 0 < regions[name]["fraction_of_demand"] <= 1.0
+    depth = regions["core"]["depth"]
+    assert depth[0]["depth_um"] == 0.5 * h and sum(b["count"] for b in depth) == regions["core"]["count"]
+    assert regions["core"]["depth_below_1"] is None or regions["core"]["depth_below_1"] >= 0
+    reliable = regions["core"]["depth_reliable"]  # the rim of the +y half of the box is excluded
+    assert 0 < sum(b["count"] for b in reliable) < regions["core"]["count"]
+    assert 0 < regions["core"]["surface_excluded_fraction"] < 1 and "depth_below_1_reliable" in regions["core"]
+    off = cli(tree, tmp_path / "z.npz", *options, "--sheath-scale", "0")["summary"]["regions"]
+    assert off["sheath"]["consumption"] == 0 and off["sheath"]["fraction_of_demand"] is None
+    assert off["gap"]["consumption"] > 0
+    assert owt.load(runs["h"])["summary"]["regions"] is None
+    owt.compare(runs["cap"], tmp_path / "r.npz")
+    assert "tissue, all cells" in capsys.readouterr().out
+    for extra, message in ((["--sheath-scale", "-1"], "sheath-scale"), (["--regions", "NOTHING.npz"], "regions")):
+        with pytest.raises(SystemExit):
+            cli(tree, tmp_path / "bad.npz", *options, *extra)
+        assert message in capsys.readouterr().err
+
+
+def test_territory_block_sheath_keeps_territories_out_of_the_sheath_too(tree: Path, tmp_path: Path) -> None:
+    """With --territory-block nerve (the default) territories may hold sheath cells but no gap or core cell; with sheath
+    none of the three; the option is recorded in the JSON.
+
+    Args:
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+
+    Returns:
+        None.
+    """
+    labels = np.zeros((16, 16, 16), np.uint8)
+    labels[4:12, 4:12, 4:12] = 1
+    labels[5:11, 5:11, 5:11] = 2
+    labels[7:9, 7:9, 7:9] = 3
+    path = tmp_path / "regions.npz"
+    np.savez_compressed(path, labels=labels, voxel_size=np.full(3, 25.0), origin=np.zeros(3), axis_order="xyz")
+    options = ["--tissue-distance", "80", "--capillary", "--perfusion", "30", "--regions", str(path)]
+    held = {}
+    for mode in ("nerve", "sheath"):
+        data = cli(tree, tmp_path / f"{mode}.npz", *options, "--territory-block", mode)
+        assert data["summary"]["options"]["territory_block"] == mode
+        held[mode] = [int(((data["territory"] >= 0) & (data["regions"] == c)).sum()) for c in (1, 2, 3)]
+    assert held["nerve"][1:] == [0, 0] and held["sheath"] == [0, 0, 0]
+    assert owt.load(tmp_path / "nerve.npz")["summary"]["options"]["territory_block"] == "nerve"
+    default = cli(tree, tmp_path / "d.npz", *options)["summary"]["options"]["territory_block"]
+    assert default == "nerve"

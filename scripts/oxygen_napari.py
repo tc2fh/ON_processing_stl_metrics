@@ -30,6 +30,9 @@ replaced as a whole by the next result:
   territories (hidden): Labels, tip index + 1, 0 outside every territory.
   capillary source (hidden): Image of the oxygen the capillary blood gives to each cell, NaN outside territories.
   tips (hidden): Points colored by venous PO2, sized by tip flow, with the values of the tip as features.
+  nerve regions (hidden, only for a result of a run with --regions, kept apart from the layers above): Labels of
+    the regions, 3 core, 2 gap, 1 sheath, 0 surroundings, on a view of the saved array; replaced as a whole by the next
+    result, and the summary then lists the statistics of each region.
 
 Convergence: the layer names of a result that did not converge end in NOT CONVERGED, and the viewer's corner text then
 carries the line OXYGEN NOT CONVERGED (the layers' metadata flag "not_converged"; Labels cannot carry it). Colorbars:
@@ -111,11 +114,12 @@ RED = "color: #e74c3c"
 ORANGE = "color: #e67e22"
 TREE_PREFIX = "whole tree "
 TREE_LAYERS = (TISSUE, VESSEL, "territories", "capillary source", "tips")  # in this order
+REGION_LAYER = "nerve regions"  # layer of the region labels (not one of TREE_LAYERS: it exists only with regions)
 TREE_FOLDER = "whole_tree_results"  # next to the tree's Network.dat
 SOURCE_BAR = "capillary source [cm3 O2/s per cell]"
 TREE_MARGIN = 100.0  # um of tissue around the vessels in a whole-tree run (the runner's default, passed explicitly)
 # Options of a whole-tree run that the panel never sets: the runner's value when absent (None, or False for a switch).
-TREE_UNSET = ("m0", "km", "box_like", "perfusion", "length_density", "shape", "sizing")
+TREE_UNSET = ("regions", "m0", "km", "box_like", "perfusion", "length_density", "shape", "sizing")
 # Arrays a whole-tree file must hold, and the ones a file with capillary territories holds besides.
 TREE_ARRAYS = ("po2", "origin", "spacing", "tissue", "lumen", "piece_segment", "piece_position", "piece_po2",
                "segment_diameter", "summary")  # fmt: skip
@@ -351,8 +355,8 @@ def check_tree(data: dict, network: netflow.Network) -> None:
     """Refuse a whole-tree result that is incomplete or does not belong to the network.
 
     The file must hold the arrays of TREE_ARRAYS (and TIP_ARRAYS with territories), the segment count and diameters
-    must equal the network's, and every blood piece must lie on its segment within a quarter of the cell size (a
-    shifted or moved copy of the tree is refused).
+    must equal the network's, the region labels (if any) must have the field's shape, and every blood piece must lie
+    on its segment within a quarter of the cell size (a shifted or moved copy of the tree is refused).
 
     Args:
         data: Result of scripts.oxygen_whole_tree.load.
@@ -367,6 +371,8 @@ def check_tree(data: dict, network: netflow.Network) -> None:
     needed = TREE_ARRAYS + (TIP_ARRAYS if "territory" in data else ())
     if missing := [name for name in needed if name not in data]:
         raise ValueError(f"the file lacks {', '.join(missing)} (written by another version of the runner?)")
+    if "regions" in data and data["regions"].shape != data["po2"].shape:
+        raise ValueError("its region labels do not have the shape of its tissue field")
     saved, diameters = data["segment_diameter"], network.diam
     if saved.shape != diameters.shape:
         raise ValueError(
@@ -467,6 +473,24 @@ def whole_tree_layers(data: dict, network: netflow.Network) -> tuple[list[napari
     return layers, names[: len(layers)]
 
 
+def regions_layer(data: dict) -> napari.layers.Labels | None:
+    """Build the hidden Labels layer of the nerve regions of a whole-tree result (a view of its array, no copy).
+
+    Args:
+        data: Result of scripts.oxygen_whole_tree.load that passed check_tree.
+
+    Returns:
+        The layer, or None for a result without the `regions` array (a run without --regions).
+    """
+    if "regions" not in data:
+        return None
+    h, ok = data["spacing"], data["summary"]["converged"]
+    return napari.layers.Labels(
+        data["regions"].transpose(2, 1, 0), name=TREE_PREFIX + REGION_LAYER + ("" if ok else NOT_CONVERGED),
+        scale=(h, h, h), translate=data["origin"][::-1] + h / 2, units=("um",) * 3, opacity=0.5, visible=False,
+    )  # fmt: skip
+
+
 def tree_summary(data: dict) -> str:
     """Describe a whole-tree result in a few lines, from its JSON summary and its tip arrays; numbers that a diverged
     run left null read n/a.
@@ -515,6 +539,31 @@ def tree_summary(data: dict) -> str:
             if values["count"] == 0
             else f"{labels[group]}: mean {number(values['mean'], '.1f')}, median {number(values['median'], '.1f')} "
             f"mmHg, {number(below, '.1f')} % below 10 mmHg"
+        )
+    regions = summary.get("regions") or {}
+    for name, values in ((n, v) for n, v in regions.items() if n != "nerve_inflow"):
+        below = None if values["fraction_below_10"] is None else 100 * values["fraction_below_10"]
+        fraction = None if values["fraction_of_demand"] is None else 100 * values["fraction_of_demand"]
+        lines.append(
+            f"region {name}: {number(values['volume_mm3'], '.1f')} mm3, "
+            + ("no cell" if values["count"] == 0 else f"mean {number(values['mean'], '.1f')}, median "
+               f"{number(values['median'], '.1f')} mmHg, {number(below, '.1f')} % below 10 mmHg")
+            + f"; uses {number(values['consumption'])} cm3 O2/s ({number(fraction, '.0f')} % of its demand)"
+        )  # fmt: skip
+        if "depth_below_1" in values:
+            lines.append(f"core PO2 falls below 1 mmHg at {number(values['depth_below_1'], '.0f')} um depth")
+            if "depth_below_1_reliable" in values:
+                excluded = values["surface_excluded_fraction"]
+                lines.append(
+                    f"  without the excluded outline ({number(None if excluded is None else 100 * excluded, '.0f')} % "
+                    f"of the core surface): {number(values['depth_below_1_reliable'], '.0f')} um"
+                )
+    for name, values in regions.get("nerve_inflow", {}).items():
+        union, flow = name.replace("_", " + "), values["inflow"]
+        lines.append(
+            f"oxygen entering {union} by diffusion: {number(flow)} cm3 O2/s"
+            if flow >= 0
+            else f"net oxygen outflow from {union} by diffusion: {number(-flow)} cm3 O2/s"
         )
     if "tip_po2_venous" in data:
         venous = data["tip_po2_venous"][np.isfinite(data["tip_po2_venous"])]
@@ -569,6 +618,7 @@ class OxygenPanel(QScrollArea):
         self.region, self.status, self.summary, self.note = TextLabel(), TextLabel(), TextLabel(), TextLabel()
         self.tree_note, self.tree_status, self.tree_summary = TextLabel(), TextLabel(), TextLabel()
         self.tree_layers: list[napari.layers.Layer] = []  # the layers of the displayed whole-tree result
+        self.region_layer: napari.layers.Labels | None = None  # its nerve regions layer, if it has regions
         self.tree_base, self.tree_converged = "", True  # its summary text and convergence
         self.tree_flow, self.tree_used = flow_panel.result, None  # the first flow; the flow shown with the result
         self.staging: Path | None = None  # the folder the running whole-tree solver writes into
@@ -1238,6 +1288,7 @@ class OxygenPanel(QScrollArea):
             data = load(path)
             check_tree(data, self.flow.network)
             layers, names = whole_tree_layers(data, self.flow.network)
+            region = regions_layer(data)
             text = f"{path.name}\n{tree_summary(data)}"
             point = self.viewer.dims.point[0]
             self.swapping = True
@@ -1245,13 +1296,22 @@ class OxygenPanel(QScrollArea):
                 swap_layers(self.viewer.layers, old, layers, names)
             finally:
                 self.swapping = False
+            before = self.region_layer if self.region_layer in self.viewer.layers else None
+            if region is not None:
+                name, place = region.name, len(self.viewer.layers)
+                self.viewer.layers.insert(self.viewer.layers.index(before) if before else place, region)
+            if before is not None:
+                self.viewer.layers.remove(before)
+            if region is not None:
+                region.name = name  # napari renamed it while the old layer held the name
         except Exception as error:  # noqa: BLE001 - whatever fails, the panel must keep its previous state
             reason = f"the file lacks the entry {error}" if isinstance(error, KeyError) else str(error)
             self.fail(self.tree_status, f"{path.name} cannot be shown: {reason}", type(error).__name__)
             self.refresh()
             return
-        for layer in self.tree_layers:
+        for layer in (*self.tree_layers, *([self.region_layer] if self.region_layer else [])):
             empty_layer(layer)
+        self.region_layer = region
         self.tree_layers, self.tree_base, self.tree_converged = layers, text, data["summary"]["converged"]
         self.tree_used = self.flow.result
         for layer in (*layers[:2], *layers[4:]):
