@@ -86,6 +86,8 @@
     let pointerWatched = false;
     let pointerTarget = null;
     let pressPoint = null;
+    // the last hovered mouse position (global coordinates), the fallback of mousePosition
+    let pointerPosition = null;
     let viewTimer = 0;
     let lastView = null;
     const busyButtons = new Set();
@@ -272,6 +274,7 @@
       try {
         const mouseState = viewer.contentWindow.viewer.mouseState;
         if (!mouseState.active) {
+          pointerPosition = null;
           hoverLatest = null;
           clearTimeout(hoverTimer);
           hoverTimer = 0;
@@ -284,6 +287,7 @@
           return;
         }
         hoverLatest = [Number(position[0]), Number(position[1]), Number(position[2])];
+        pointerPosition = hoverLatest;
         if (!hoverTimer) {
           const wait = Math.max(0, hoverLastSent + 250 - Date.now());
           hoverTimer = setTimeout(sendHover, wait);
@@ -301,35 +305,45 @@
       pointerTarget = event.target;
     }
 
-    /** Remember the client point of a left button press for the following click test.
+    /** Return the mouse position in global coordinates now: neuroglancer updates its mouse state lazily (on the next
+     * frame), so it is brought up to date first, as neuroglancer's own actions do; the last hovered position is the
+     * fallback.
+     * @returns {number[]|null} [x, y, z], or null when the mouse is not over data.
+     */
+    function mousePosition() {
+      try {
+        const mouseState = viewer.contentWindow.viewer.mouseState;
+        if (typeof mouseState.updateUnconditionally === "function") {
+          mouseState.updateUnconditionally();
+        }
+        const position = mouseState.position;
+        if (mouseState.active && position && position.length >= 3) {
+          return [Number(position[0]), Number(position[1]), Number(position[2])];
+        }
+      } catch (error) {
+        // The viewer internals may change; the last hovered position remains.
+      }
+      return pointerPosition;
+    }
+
+    /** Remember the client point and the mouse position of a left button press for the following click test
+     * (capture phase: before neuroglancer handles the press, which leaves its mouse state inactive).
      * @param {MouseEvent} event - The viewer's mousedown event.
      * @returns {void}
      */
     function onPointerDown(event) {
-      pressPoint = event.button === 0 ? { x: event.clientX, y: event.clientY } : null;
+      pressPoint = event.button === 0 ? { x: event.clientX, y: event.clientY, position: mousePosition() } : null;
     }
 
-    /** POST the current mouse position and view normal as a pick, ignoring refused picks.
+    /** POST a mouse position and the view normal as a pick, ignoring refused picks.
+     * @param {number[]|null} position - The mouse position at the press, in global coordinates, or null.
      * @returns {Promise<void>} Resolves when the request has been handled.
      */
-    async function pick() {
-      if (!state || !state.flow) {
+    async function pick(position) {
+      if (!state || !state.flow || !position) {
         return;
       }
-      let mouseState = null;
-      try {
-        mouseState = viewer.contentWindow.viewer.mouseState;
-      } catch (error) {
-        return;
-      }
-      const position = mouseState ? mouseState.position : null;
-      if (!mouseState || !mouseState.active || !position || position.length < 3) {
-        return;
-      }
-      const body = {
-        position: [Number(position[0]), Number(position[1]), Number(position[2])],
-        normal: viewNormal(),
-      };
+      const body = { position, normal: viewNormal() };
       try {
         await fetch("api/flow/pick", {
           method: "POST",
@@ -357,7 +371,7 @@
       if (Math.abs(event.clientX - press.x) > 4 || Math.abs(event.clientY - press.y) > 4) {
         return;
       }
-      pick();
+      pick(press.position);
     }
 
     /** POST the xy view's pixel size when it changes, so the server can size the box. */
