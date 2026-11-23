@@ -614,13 +614,15 @@ def server_url() -> Iterator[str]:
 
 @pytest.fixture(scope="module")
 def browser() -> Iterator[Browser]:
-    """Launch one headless Chromium browser for the whole test module.
+    """Launch one headless Chromium browser for the whole test module, on the graphics backend of the owner's Chrome
+    on Windows (ANGLE on Direct3D 11), as the viewer's own browser tests do.
 
     Yields:
         The running browser.
     """
     with sync_playwright() as playwright:
-        instance = playwright.chromium.launch(headless=True)
+        instance = playwright.chromium.launch(headless=True, args=["--use-angle=d3d11", "--enable-gpu",
+                                                                   "--ignore-gpu-blocklist"])  # fmt: skip
         try:
             yield instance
         finally:
