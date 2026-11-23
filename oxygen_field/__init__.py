@@ -2,6 +2,7 @@
 
 from .capillary import CapillaryParams
 from .coupling import tissue_mask
-from .solver import FieldResult, solve
+from .regions import region_extent, region_labels
+from .solver import FieldResult, solve, solve_grid
 
-__all__ = ["CapillaryParams", "FieldResult", "solve", "tissue_mask"]
+__all__ = ["CapillaryParams", "FieldResult", "region_extent", "region_labels", "solve", "solve_grid", "tissue_mask"]
