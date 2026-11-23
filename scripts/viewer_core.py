@@ -12,6 +12,8 @@ TODO after the merge of the web-viewer branch with netflow-oxygen-solvers: quant
 tree_result, saved_tree_result, tree_run_arguments, tree_notes, install_tree_result and pick_segment are copies of
 code that the napari modules (scripts.view_netflow_napari, scripts.oxygen_napari) still keep as their own methods
 (kept there so that the merge stays mechanical); make the napari modules use these and delete their copies.
+check_tree and tree_summary already hold the region check and lines of the nerve regions support that
+netflow-oxygen-solvers adds to its own (moved) copies: at the merge keep these and drop those edits.
 """
 
 from __future__ import annotations
