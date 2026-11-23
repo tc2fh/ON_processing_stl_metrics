@@ -959,6 +959,7 @@ def test_the_view_only_page_hides_every_control_that_changes_something(viewer: t
         for control in ("#flow-run", "#flow-solver", "#box-run", "#box-spacing", "#oxygen-load", "#oxygen-run",
                         "#oxygen-spacing"):  # fmt: skip
             assert not page.locator(control).is_visible(), control
+        assert not page.locator("#box").is_visible()  # nothing to show there without a box result
         network = app.flow.result.network
         start, end = segment_ends(network)
         segment = int(np.argmax(network.diam))

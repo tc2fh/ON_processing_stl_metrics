@@ -636,7 +636,8 @@
         lastBoxDevices = null;
         return;
       }
-      boxSection.hidden = false;
+      // a view-only page shows the box section only for a result: its controls are hidden there
+      boxSection.hidden = state.view_only === true && !box.summary;
 
       const problem = typeof box.problem === "string" ? box.problem : "";
       boxRegion.textContent = problem === "" ? box.region : `${box.region}\n${problem}`;
