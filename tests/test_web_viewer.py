@@ -14,12 +14,15 @@ import io
 import json
 import logging
 import shutil
+import sys
+import threading
 import time
 import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import netflow
+import neuroglancer
 import numpy as np
 import pytest
 from neuroglancer.downsample import downsample_with_averaging, downsample_with_striding
@@ -152,7 +155,7 @@ def wait(condition: Callable[[], bool], timeout: float = 30.0) -> None:
 def request(
     url: str, method: str = "GET", body: bytes | None = None, headers: dict | None = None
 ) -> tuple[int, dict, bytes]:
-    """Send one HTTP request to the viewer; an event stream is read until its first message.
+    """Send one HTTP request to the viewer.
 
     Args:
         url: Full URL on 127.0.0.1.
@@ -161,17 +164,13 @@ def request(
         headers: Request headers.
 
     Returns:
-        Status, response headers (lower-case names) and body (for an event stream: the first data line's JSON).
+        Status, response headers (lower-case names) and body.
     """
     host, path = url.removeprefix("http://").split("/", 1)
     connection = http.client.HTTPConnection(host, timeout=10)
     connection.request(method, "/" + path, body=body, headers=headers or {})
     response = connection.getresponse()
     found = {key.lower(): value for key, value in response.getheaders()}
-    if found.get("content-type") == "text/event-stream":
-        line = response.readline()
-        connection.close()
-        return response.status, found, line.removeprefix(b"data: ").strip()
     data = response.read()
     connection.close()
     return response.status, found, data
@@ -231,10 +230,11 @@ def test_the_page_needs_the_token(viewer: tuple[App, str]) -> None:
 
 def test_the_event_stream_sends_the_whole_state_at_once(viewer: tuple[App, str]) -> None:
     """The first event carries both sections and the colour bar of the visible flow layer."""
-    _app, url = viewer
-    status, _, data = request(f"{url}api/events")
-    state = json.loads(data)
-    assert status == 200 and state["viewer_url"] == f"/v/{TOKEN}/"
+    app, url = viewer
+    status, _, data = request(f"{url}api/state")
+    state = json.loads(data)["state"]
+    assert status == 200 and state["viewer_url"] == f"/v/{app.viewer.token}/" and app.viewer.token not in url
+    assert state["view_only"] is False
     assert state["flow"]["summary"].startswith("1130 / 1130 segments flowing\nconverged")
     assert sorted(state["oxygen"]["results"]) == ["good.npz", "late.npz", "other.npz"]
     assert [bar["label"] for bar in state["colorbars"]][:1] == ["flow, log10 [nl/min]"]
@@ -344,8 +344,9 @@ def test_a_flow_run_replaces_the_flow_layers_in_place_and_outdates_the_oxygen_re
     assert app.panel["flow"]["status"] in ("Cancelled", "")  # a run may finish before the cancel arrives
 
 
-def test_meshes_are_gzipped_and_event_streams_are_not(viewer: tuple[App, str]) -> None:
-    """A vessel mesh comes gzip-encoded to a client that accepts it and decodes to the served bytes."""
+def test_meshes_and_the_panel_state_are_gzipped(viewer: tuple[App, str]) -> None:
+    """A vessel mesh and the panel state come gzip-encoded to a client that accepts it and decode to what is
+    served."""
     app, url = viewer
     key = str(app.viewer.state.layers["flow, log10 [nl/min]"].source[0].url).removeprefix("python://volume/")
     volume = app.viewer.volume_manager.volumes[key.split(".", 1)[1]]
@@ -354,8 +355,8 @@ def test_meshes_are_gzipped_and_event_streams_are_not(viewer: tuple[App, str]) -
     status, headers, body = request(f"{base}/neuroglancer/mesh/{key}/{segment}", headers={"Accept-Encoding": "gzip"})
     assert status == 200 and headers.get("content-encoding") == "gzip"
     assert gzip.decompress(body) == volume.get_object_mesh(segment)
-    _, headers, _ = request(f"{url}api/events", headers={"Accept-Encoding": "gzip"})
-    assert "content-encoding" not in headers
+    status, headers, body = request(f"{url}api/state", headers={"Accept-Encoding": "gzip"})
+    assert status == 200 and json.loads(gzip.decompress(body))["state"]["title"]
 
 
 @pytest.fixture(scope="module")
@@ -506,12 +507,21 @@ def test_a_viewer_of_imaris_files_alone_shows_their_layers_and_cache(tmp_path: P
         level = app.files[0].level(0, 0)
         assert np.allclose(translation * level.scale, app.files[0].extent_min)
         assert request(url)[0] == 200
-        assert not state.layers["channel 0: image"].volume_rendering_mode  # slices in 3D by default
+        channels = ["channel 0: image", "channel 1: image"]
+        slices = state.layout.children[0].layout  # the 3D view with the images' slice planes, by default
+        assert isinstance(slices, neuroglancer.DataPanelLayout) and slices.cross_sections
+        assert not any(state.layers[name].volume_rendering_mode for name in channels)
         assert post(url, "imaging/volume", {"on": True}) == (200, {"ok": True}) and app.panel["imaging"]["volume"]
-        assert app.viewer.state.layers["channel 0: image"].volume_rendering_mode == "max"
+        state = app.viewer.state  # the whole volume: every channel projected, no slice planes, no clipping
+        assert [state.layers[name].volume_rendering_mode for name in channels] == ["max", "max"]
+        assert state.layout.children[0].layout.type == "3d" and not state.layout.children[0].layout.cross_sections
+        assert state.projection_depth == pytest.approx(app.depth) and app.depth > 0
+        assert all("emitIntensity" in state.layers[name].shader for name in channels)
         assert post(url, "imaging/volume", {"on": "yes"})[0] == 400
         assert post(url, "imaging/volume", {"on": False}) == (200, {"ok": True})
-        assert not app.viewer.state.layers["channel 0: image"].volume_rendering_mode
+        state = app.viewer.state
+        assert [state.layers[name].volume_rendering_mode for name in channels] == ["off", "off"]
+        assert state.layout.children[0].layout.cross_sections and state.projection_depth is None
     finally:
         for ims in app.files:
             ims.close()
@@ -658,14 +668,14 @@ def test_routes_refuse_a_wrong_token_host_or_content_type_and_bind_only_the_loop
     app, url = viewer
     base = url.split("/app/", 1)[0]
     key = str(app.viewer.state.layers["flow, log10 [nl/min]"].source[0].url).removeprefix("python://volume/")
-    routes = [url, f"{url}static/panel.js", f"{url}api/events", f"{base}/v/{TOKEN}/",
+    routes = [url, f"{url}static/panel.js", f"{url}api/state", f"{base}/v/{app.viewer.token}/",
               f"{base}/neuroglancer/mesh/{key}/1", f"{base}/neuroglancer/info/{key}"]  # fmt: skip
     for route in routes:
         assert request(route, headers={"Host": "attacker.example:80"})[0] == 403, route
         assert request(route)[1].get("referrer-policy") == "no-referrer", route
     wrong = url.replace(TOKEN, "w" * 40)
     other = "w" * 40
-    assert [request(route)[0] for route in (wrong, f"{wrong}api/events", f"{base}/v/{other}/")] == [404] * 3
+    assert [request(route)[0] for route in (wrong, f"{wrong}api/state", f"{base}/v/{other}/")] == [404] * 3
     action = f"{url}api/oxygen/load"
     body = json.dumps({"name": "good.npz"}).encode()
     assert request(action, "POST", body, {"Content-Type": "text/plain"})[0] == 415
@@ -791,7 +801,8 @@ def test_a_2d_pick_finds_a_vessel_off_the_slice_plane_along_the_view_normal(view
     text = post(url, "flow/hover", {"position": above.tolist(), "normal": [0, 0, 1]})[1]["text"]
     assert text.startswith(f"segment {network.segname[segment]},")
     assert post(url, "flow/hover", {"position": above.tolist(), "normal": None}) == (200, {"text": ""})
-    assert post(url, "flow/pick", {"position": above.tolist(), "normal": [0, 0, -1]}) == (200, {"ok": True})
+    status, answer = post(url, "flow/pick", {"position": above.tolist(), "normal": [0, 0, -1]})
+    assert status == 200 and answer["details"] == app.panel["flow"]["details"]
     assert app.panel["flow"]["details"].startswith(f"segment {network.segname[segment]}\n")
     assert post(url, "flow/pick", {"position": [0, 0, "x"], "normal": None})[0] == 400
 
@@ -834,25 +845,26 @@ def test_the_server_is_secured_before_it_listens_and_redacts_the_token(
 
     from scripts.web_viewer import MAX_REQUEST_BYTES
 
-    _, url = viewer
+    app, url = viewer
+    token = app.viewer.token  # neuroglancer's own routes use the viewer's token
     server = neuroglancer.server.global_server
     assert neuroglancer.server.Server._attempt_to_start_server.secured
     assert server.http_server.max_buffer_size == server.http_server.conn_params.max_body_size == MAX_REQUEST_BYTES
     base = url.split("/app/", 1)[0]
     try:
-        status = request(f"{base}/action/{TOKEN}", "POST", b" " * (MAX_REQUEST_BYTES + 1))[0]
+        status = request(f"{base}/action/{token}", "POST", b" " * (MAX_REQUEST_BYTES + 1))[0]
     except (ConnectionError, http.client.HTTPException):
         status = 400  # tornado may also drop the connection
     assert status == 400
     json_post = {"Content-Type": "application/json", "Origin": "https://attacker.example"}
     assert request(f"{url}api/oxygen/load", "POST", b"{}", json_post)[0] == 403
-    assert request(f"{base}/state/{TOKEN}", "POST", b"{}", {"Origin": "https://attacker.example"})[0] == 403
+    assert request(f"{base}/state/{token}", "POST", b"{}", {"Origin": "https://attacker.example"})[0] == 403
     same = {"Content-Type": "application/json", "Origin": base}
     assert request(f"{url}api/oxygen/load", "POST", b'{"name": "nothing"}', same)[0] == 400  # refused by the action
     with caplog.at_level(logging.ERROR, logger="tornado.application"):
-        assert request(f"{base}/action/{TOKEN}", "POST", b"not json")[0] == 500
+        assert request(f"{base}/action/{token}", "POST", b"not json")[0] == 500
         wait(lambda: "Uncaught exception" in caplog.text, 10)
-    assert "<token>" in caplog.text and TOKEN not in caplog.text
+    assert "<token>" in caplog.text and token not in caplog.text
 
 
 def test_chunks_of_the_vessel_meshes_and_hand_made_scales_are_refused(viewer: tuple[App, str]) -> None:
@@ -904,3 +916,120 @@ def test_a_3d_pick_follows_the_camera_ray_through_the_mouse(viewer: tuple[App, s
     assert post(url, "flow/hover", ahead)[1]["text"].startswith(f"segment {network.segname[segment]},")
     behind = {**sent, "ray": {**ray, "origin": (point + 5 * network.diam[segment] / step * direction).tolist()}}
     assert post(url, "flow/hover", behind)[1]["text"] != post(url, "flow/hover", sent)[1]["text"]
+
+
+def test_the_view_only_link_looks_but_changes_nothing(viewer: tuple[App, str]) -> None:
+    """The view-only token has its own panel page and event stream (state marked view_only), hover and pick answer
+    there (a pick's details come back to the page only), and every other action route answers 403 and changes
+    nothing; the iframe address is neuroglancer's own token, neither panel token."""
+    app, url = viewer
+    view = app.view_url
+    assert view.startswith("http://127.0.0.1:") and view != url and app.viewer.token not in view
+    assert request(view)[0] == 200
+    state = json.loads(request(f"{view}api/state")[2])["state"]
+    assert state["view_only"] is True and state["viewer_url"] == f"/v/{app.viewer.token}/"
+    before = app.snapshot()[1]
+    sections = {"oxygen": ("load", "options", "run", "cancel"), "box": ("options", "run", "cancel", "view"),
+                "flow": ("run", "cancel"), "imaging": ("volume",)}  # fmt: skip
+    for section, actions in sections.items():
+        for action in actions:
+            answer = post(view, f"{section}/{action}", {"name": "good.npz", "on": True})
+            assert answer[0] == 403 and "view-only" in answer[1]["error"], (section, action)
+    assert app.snapshot()[1] == before
+    network = app.flow.result.network
+    start, end = segment_ends(network)
+    segment = int(np.argmax(network.diam))
+    middle = ((start[segment] + end[segment]) / 2 / (app.viewer.state.dimensions.scales[0] / 1e-6)).tolist()
+    assert post(view, "flow/hover", {"position": middle})[1]["text"].startswith(f"segment {network.segname[segment]},")
+    status, answer = post(view, "flow/pick", {"position": middle, "normal": None})
+    assert status == 200 and answer["details"].startswith(f"segment {network.segname[segment]}\n")
+    assert app.snapshot()[1] == before  # the shared panel did not change
+    with pytest.raises(ValueError, match="differ"):
+        serve(NETWORK, token="s" * 32, view_token="s" * 32)
+
+
+def test_the_view_only_page_hides_every_control_that_changes_something(viewer: tuple[App, str], page: Page) -> None:
+    """Opened with the view-only token, the panel shows the shared-view note and hides the run, load, option and 3D
+    switch controls; a click on a vessel shows its details on that page only."""
+    app, _ = viewer
+    page.goto(app.view_url)
+    try:
+        page.locator("#view-only").wait_for()
+        assert "shared" in page.locator("#view-only").inner_text()
+        for control in ("#flow-run", "#flow-solver", "#box-run", "#box-spacing", "#oxygen-load", "#oxygen-run",
+                        "#oxygen-spacing"):  # fmt: skip
+            assert not page.locator(control).is_visible(), control
+        network = app.flow.result.network
+        start, end = segment_ends(network)
+        segment = int(np.argmax(network.diam))
+        with app.viewer.txn() as state:
+            for layer in state.layers:
+                layer.visible = layer.name == "flow, log10 [nl/min]"
+        shared = app.panel["flow"]["details"]
+        _, box = view(app, page, "xy", (start[segment] + end[segment]) / 2, network.diam[segment] / 40)
+        page.mouse.move(box["x"] + box["width"] / 2 - 3, box["y"] + box["height"] / 2)
+        page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.locator("#flow-details").filter(has_text=f"segment {network.segname[segment]}").wait_for(timeout=10000)
+        assert app.panel["flow"]["details"] == shared
+    finally:
+        page.goto(app.view_url.replace(app.view_url.split("/app/")[1].strip("/"), TOKEN))
+        page.locator("#flow-summary").wait_for()
+
+
+def test_the_panel_state_is_long_polled(viewer: tuple[App, str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """api/state answers at once for another version, waits for a change of the page's own version (answering the
+    new one), and answers the same version after POLL_SECONDS without news, so proxies never see an idle request."""
+    import scripts.web_viewer as web
+
+    app, url = viewer
+    first = json.loads(request(f"{url}api/state?after=-1")[2])
+    assert first["state"]["title"] and first["version"] == app.snapshot()[0]
+    monkeypatch.setattr(web, "POLL_SECONDS", 1.0)
+    for _ in range(10):  # the panel page of other tests may still change the state now and then
+        version, start = app.snapshot()[0], time.monotonic()
+        if json.loads(request(f"{url}api/state?after={version}")[2])["version"] == version:
+            break
+    assert 0.9 < time.monotonic() - start < 5
+    monkeypatch.setattr(web, "POLL_SECONDS", 20.0)
+    version = app.snapshot()[0]
+    threading.Timer(0.5, lambda: app.update("flow", details="long poll test")).start()
+    start = time.monotonic()
+    while time.monotonic() - start < 5:  # each answer is a newer version; the test's change comes within 0.5 s
+        answer = json.loads(request(f"{url}api/state?after={version}")[2])
+        assert answer["version"] > version
+        version = answer["version"]
+        if answer["state"]["flow"]["details"] == "long poll test":
+            break
+    assert answer["state"]["flow"]["details"] == "long poll test" and time.monotonic() - start < 5
+    app.update("flow", details="")
+
+
+@pytest.mark.parametrize("mode", ["ok", "429"])
+def test_a_quick_tunnel_gives_its_host_or_says_why_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """start_tunnel runs cloudflared (here a stand-in), takes the trycloudflare host from its log and leaves it running
+    until terminated; a cloudflared that gives no address ends with its last message in the error."""
+    import psutil
+
+    import scripts.web_viewer as web
+    from scripts.viewer_core import terminate
+
+    program = tmp_path / "cloudflared.cmd"
+    program.write_text(f'@"{sys.executable}" "{ROOT / "tests" / "fake_cloudflared.py"}" %*\n', encoding="utf-8")
+    monkeypatch.setattr(web.shutil, "which", lambda name: str(program))
+    monkeypatch.setenv("FAKE_CLOUDFLARED", mode)
+    monkeypatch.setattr(web, "TUNNEL_SECONDS", 20.0)
+    if mode == "429":
+        with pytest.raises(RuntimeError, match="status 429"):
+            web.start_tunnel(8899)
+        return
+    host, process, job = web.start_tunnel(8899)
+    try:
+        assert host == "fake-quick-tunnel.trycloudflare.com" and process.poll() is None
+        started = psutil.Process(process.pid).children(recursive=True)  # the stand-in under its cmd.exe
+        assert started
+    finally:
+        terminate(process, job)
+    assert process.poll() is not None
+    assert not psutil.wait_procs(started, timeout=10)[1]  # every process it started is gone too

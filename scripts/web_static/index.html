@@ -21,6 +21,8 @@
       <span id="connection-text"></span>
       <button id="reload" type="button" hidden>Reload</button>
     </div>
+    <div id="view-only" class="connection" hidden>View-only link: you can look, hover and click vessels. The view
+      (camera, layers, slices) is shared: everyone with a link to this viewer sees and moves the same one.</div>
     <div id="colorbars" class="colorbars" hidden></div>
     <section id="flow" class="section" hidden>
       <h2 class="section-heading">Blood flow</h2>
@@ -31,7 +33,7 @@
       </div>
       <div id="flow-warnings" hidden></div>
       <div id="flow-status" class="status" hidden></div>
-      <div class="controls">
+      <div class="controls editor">
         <div class="field">
           <label for="flow-solver">Solver</label>
           <select id="flow-solver"></select>
@@ -55,10 +57,10 @@
     </section>
     <section id="box" class="section" hidden>
       <h2 class="section-heading">Oxygen: box</h2>
-      <div id="box-hint" class="summary hint">The box is the visible area of the xy view by a z thickness<!--
+      <div id="box-hint" class="summary hint editor">The box is the visible area of the xy view by a z thickness<!--
         --> equal to its larger side: zoom and pan the xy view to choose it.</div>
-      <div id="box-region" class="summary"></div>
-      <div class="controls">
+      <div id="box-region" class="summary editor"></div>
+      <div class="controls editor">
         <div class="field">
           <label for="box-spacing">Grid spacing [um]</label>
           <input type="number" id="box-spacing" min="1" max="1000" step="5">
@@ -87,15 +89,15 @@
     </section>
     <section id="oxygen" class="section" hidden>
       <h2 class="section-heading">Oxygen: whole tree</h2>
-      <div class="field">
+      <div class="field editor">
         <label for="oxygen-result">Result</label>
         <div class="result-row">
           <select id="oxygen-result"></select>
           <button id="oxygen-load" type="button">Load</button>
         </div>
       </div>
-      <h3 class="sub-heading">Run on the whole tree</h3>
-      <div class="controls">
+      <h3 class="sub-heading editor">Run on the whole tree</h3>
+      <div class="controls editor">
         <div class="field">
           <label for="oxygen-spacing">Grid spacing [um]</label>
           <input type="number" id="oxygen-spacing" min="1" max="1000" step="5">
@@ -124,9 +126,9 @@
     <section id="imaging" class="section" hidden>
       <h2 class="section-heading">Imaging</h2>
       <div id="imaging-files" class="summary"></div>
-      <label class="check">
-        <input type="checkbox" id="imaging-volume">Volume rendering of the first channel in the 3D view
-        (more data to load)
+      <label class="check editor">
+        <input type="checkbox" id="imaging-volume">3D view: the whole image volume with the network, nothing clipped
+        (maximum projection of every channel instead of slice planes; more data to load)
       </label>
       <div id="imaging-status" class="status" hidden></div>
       <div id="imaging-cache" class="status"></div>

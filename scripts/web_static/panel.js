@@ -33,6 +33,7 @@
     const flowHematocrit = document.getElementById("flow-hematocrit");
     const flowRun = document.getElementById("flow-run");
     const flowDetails = document.getElementById("flow-details");
+    const viewOnlyNote = document.getElementById("view-only");
     const boxSection = document.getElementById("box");
     const boxRegion = document.getElementById("box-region");
     const boxSpacing = document.getElementById("box-spacing");
@@ -66,6 +67,7 @@
     const imagingCache = document.getElementById("imaging-cache");
 
     let state = null;
+    let ownDetails = ""; // a view-only page's last clicked vessel (its clicks do not change the shared state)
     let viewerSet = false;
     let retries = 0;
     const connection = document.getElementById("connection");
@@ -384,11 +386,16 @@
       }
       const body = { position: press.position, ...press.geometry };
       try {
-        await fetch("api/flow/pick", {
+        const response = await fetch("api/flow/pick", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
+        const payload = await response.json();
+        if (state && state.view_only && typeof payload.details === "string") {
+          ownDetails = payload.details;
+          render(state);
+        }
       } catch (error) {
         // A click beside a vessel is normal; pick errors are ignored.
       }
@@ -416,7 +423,7 @@
     /** POST the xy view's pixel size when it changes, so the server can size the box. */
     function reportBoxView() {
       const box = state ? state.box : null;
-      if (!box) {
+      if (!box || state.view_only) {
         return;
       }
       let width = null;
@@ -606,11 +613,12 @@
       flowRun.disabled = busyButtons.has(flowRun);
       flowRun.textContent = flow.running ? "Cancel" : "Run";
 
-      if (flow.details === "") {
+      const details = state && state.view_only ? ownDetails : flow.details;
+      if (details === "") {
         flowDetails.textContent = DETAILS_HINT;
         flowDetails.classList.add("hint");
       } else {
-        flowDetails.textContent = flow.details;
+        flowDetails.textContent = details;
         flowDetails.classList.remove("hint");
       }
 
@@ -821,6 +829,8 @@
         viewerSet = true;
       }
       title.textContent = next.title;
+      document.body.classList.toggle("view-only", next.view_only === true);
+      viewOnlyNote.hidden = next.view_only !== true;
 
       colorbars.replaceChildren();
       for (const bar of next.colorbars) {
@@ -1166,61 +1176,49 @@
       connection.hidden = text === "";
     }
 
-    /** Find out why the event stream failed, by fetching the page without following redirects. A redirect, 401 or
-     * 403 is a lost sign-in (a tunnel's access gate such as Cloudflare Access: its redirect to the sign-in origin is
-     * a network error to the stream, which the browser would retry forever) and 404 a restarted viewer (new token):
-     * only a reload or the new address mends those, so the stream is closed. Anything else (5xx from a tunnel whose
-     * origin is down, a network error) is retried: by the browser while the stream is still connecting, else here,
-     * later each time.
-     * @param {EventSource} events - The failed stream.
-     * @returns {Promise<void>} Resolves once the banner shows the outcome.
+    /** Keep the panel state current by long polling (api/state?after=VERSION answers when the state changes), each
+     * answer a complete response, so it also passes proxies that hold back streams. The request does not follow
+     * redirects: a redirect, 401 or 403 is a lost sign-in (a tunnel's access gate such as Cloudflare Access sends the
+     * browser to its sign-in origin) and 404 a restarted viewer (new token), which only a reload or the new address
+     * mends, so polling stops and the banner says so; anything else (5xx from a tunnel whose origin is down, a
+     * network error) is retried, later each time, with "reconnecting" shown.
+     * @returns {Promise<void>} Resolves only when polling stops for good.
      */
-    async function diagnose(events) {
-      let status = 0;
-      try {
-        const response = await fetch("./", { cache: "no-store", redirect: "manual" });
-        status = response.type === "opaqueredirect" ? 302 : response.status;
-      } catch (error) {
-        status = 0;
-      }
-      if (events.readyState === EventSource.OPEN) {
-        return; // it reconnected meanwhile
-      }
-      if (status === 302 || status === 401 || status === 403 || status === 404) {
-        events.close();
-        showConnection(status === 404 ? RESTARTED : SIGNED_OUT, true);
-        return;
-      }
-      showConnection(CONNECTION_LOST, false);
-      if (events.readyState === EventSource.CLOSED) {
-        setTimeout(connect, RETRY_MS[Math.min(retries, RETRY_MS.length - 1)]);
-        retries += 1;
-      }
-    }
-
-    /** Open the event stream that carries the whole state; a failure is diagnosed (diagnose).
-     * @returns {void}
-     */
-    function connect() {
-      const events = new EventSource("api/events");
-      events.onmessage = (event) => {
+    async function poll() {
+      let version = -1;
+      for (;;) {
+        let status = 0;
+        let payload = null;
+        try {
+          const response = await fetch(`api/state?after=${version}`, { cache: "no-store", redirect: "manual" });
+          status = response.type === "opaqueredirect" ? 302 : response.status;
+          payload = response.ok ? await response.json() : null;
+        } catch (error) {
+          status = 0;
+        }
+        if (status === 302 || status === 401 || status === 403 || status === 404) {
+          showConnection(status === 404 ? RESTARTED : SIGNED_OUT, true);
+          return;
+        }
+        if (payload === null) {
+          showConnection(CONNECTION_LOST, false);
+          await new Promise((resolve) => setTimeout(resolve, RETRY_MS[Math.min(retries, RETRY_MS.length - 1)]));
+          retries += 1;
+          continue;
+        }
         retries = 0;
         showConnection("", false);
-        render(JSON.parse(event.data));
-      };
-      events.onerror = () => {
-        if (connection.classList.contains("error")) {
-          return; // already told to reload
+        if (payload.version !== version) {
+          version = payload.version;
+          render(payload.state);
         }
-        showConnection(CONNECTION_LOST, false);
-        diagnose(events);
-      };
+      }
     }
 
     reloadButton.addEventListener("click", () => {
       window.location.reload();
     });
-    connect();
+    poll();
   }
 
   if (document.readyState === "loading") {

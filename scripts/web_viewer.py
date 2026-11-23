@@ -3,21 +3,26 @@
 
 The web counterpart of scripts/view_netflow_napari.py. One process: the neuroglancer Python server (tornado, bound to
 127.0.0.1 only) serves the neuroglancer client, its python:// data sources and, through routes added to its own
-application, the panel page /app/TOKEN/ (TOKEN is the viewer's token, so the URL is the only key), which shows
-neuroglancer in an iframe beside the panel. The panel receives its whole state as Server-Sent Events whenever it
-changes and acts through small POSTs; the page also sends the mouse position (hover and click) with the normal of
-the 2D view under the mouse, for picking vessels as napari does. Rotating, zooming and slicing run in the browser
-without round trips, so the viewer stays usable over a slow, high-latency link (for example a tunnel to this port).
+application, the panel page under two tokens (each URL is its own key): /app/TOKEN/ controls everything, and
+/app/VIEW_TOKEN/ is view-only (it can look, hover and click vessels; the actions that change, run or load answer 403
+and its panel hides them). Both pages show the same neuroglancer viewer (its own token, in an iframe beside the
+panel), so everyone sees and moves one shared view. The panel receives its whole state by long polling whenever it
+changes (StateHandler) and acts through small POSTs; the page also sends the mouse position (hover and click) with
+the line along which the view under the mouse picks a vessel, as napari does. Rotating, zooming and slicing run in the
+browser without round trips, so the viewer stays usable over a slow, high-latency link (for example a tunnel to this
+port; --tunnel cloudflare starts a Cloudflare quick tunnel and prints its public addresses).
 
 Panel sections: "Blood flow" shows the network's flow solution (one tube layer per quantity, of which one is visible
 at a time, boundary nodes and node pressures), describes the vessel clicked in the viewer and re-runs the simulation
 in a separate, killable process (scripts.solver_worker); "Oxygen: whole tree" shows a saved result of
 scripts.oxygen_whole_tree (the .npz files in TREE/whole_tree_results and the ones named with --result) or runs it on the
-tree (when --params is the tree folder's RheolParams.dat); "Imaging" lists the Imaris files. Colour bars of the
+tree (when --params is the tree folder's RheolParams.dat); "Imaging" lists the Imaris files and switches the 3D view
+between the images' slice planes and the whole volume with nothing clipped (App.set_whole_volume). Colour bars of the
 visible layers sit above the sections; the PO2 layers share one.
 
 Usage: python -m scripts.web_viewer --network TREE/Network.dat [--params RheolParams.dat] [--solver sor|direct]
-    [--mesh STL]... [--skeleton SWC]... [--result OUT.npz]... [--port 8800] [--token TOKEN]
+    [--mesh STL]... [--skeleton SWC]... [--result OUT.npz]... [--image IMS]... [--labels IMS]... [--port 8800]
+    [--token TOKEN] [--view-token TOKEN] [--allowed-host HOST]... [--tunnel cloudflare]
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ import logging
 import os
 import pickle
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -97,12 +103,16 @@ from scripts.web_layers import (
 )
 
 STATIC = Path(__file__).resolve().parent / "web_static"
-KEEPALIVE_SECONDS = 15.0  # an idle event stream gets a comment line this often, so proxies keep it open
+POLL_SECONDS = 20.0  # a state request without news answers after this long (proxies drop idle requests at 100 s)
 CLICK_PIXELS = 3.0  # a click this many pixels of a 2D view outside a vessel wall still picks it
 FLOW_NAMES = [name for _, name, _ in QUANTITIES]
 FLOW_LAYERS = (*FLOW_NAMES, "boundary nodes", NODE_BAR)
 TUBES = (TREE_PREFIX + "vessel PO2", BOX_PREFIX + "vessel PO2")  # tube layers that take turns with the flow quantities
 VIEW_PIXELS = 420  # the data's longest side spans this many pixels of a 2D view at the start
+VIEW_ACTIONS = {("flow", "hover"), ("flow", "pick")}  # the actions a view-only link may use (they change nothing)
+CLOUDFLARED = Path(r"C:\Program Files (x86)\cloudflared\cloudflared.exe")  # used when cloudflared is not on PATH
+TUNNEL_SECONDS = 60.0  # the longest wait for a quick tunnel's address
+VOLUME_SAMPLES = 512  # depth samples of the whole-volume 3D view's projections (finer levels for more)
 STEP_UM = 50.0  # the 2D views' slice step without images: one cell of the default whole-tree grid
 VIEWS = ("xy", "xz", "yz")  # the 2D views beside the large 3D view
 ORIENTATIONS = {"xy": [0.0, 0.0, 0.0, 1.0], "xz": [0.5**0.5, 0.0, 0.0, 0.5**0.5], "yz": [0.0, 0.5**0.5, 0.0, 0.5**0.5]}
@@ -120,8 +130,8 @@ OUTDATED = "OUTDATED: the NetFlow result has changed since this result was shown
 
 
 class Compress(tornado.web.GZipContentEncoding):
-    """Gzip text and mesh responses for clients that accept it, but not event streams (they must not be buffered) and
-    not volume chunks (neuroglancer's npz chunks are zlib-compressed already)."""
+    """Gzip text and mesh responses for clients that accept it, but not event streams (neuroglancer's own state stream
+    must not be buffered) and not volume chunks (neuroglancer's npz chunks are zlib-compressed already)."""
 
     def __init__(self, request: tornado.httputil.HTTPServerRequest) -> None:
         """Decide per request.
@@ -278,7 +288,7 @@ class App:
         self.viewer, self.loop = viewer, neuroglancer.server.global_server.loop
         self.lock = threading.Lock()
         self.version = 0
-        self.listeners: set[asyncio.Event] = set()  # one per open event stream, used on the event loop only
+        self.listeners: set[asyncio.Event] = set()  # one per waiting state request, used on the event loop only
         self.bars: dict[str, dict] = {}  # the colour bar of every layer that has one, by layer name
         self.bars_lock = threading.Lock()  # replace writes the bars on any thread, follow_state reads them
         self.visible: set[str] = set()
@@ -287,7 +297,10 @@ class App:
         self.oxygen: OxygenSection | None = None
         self.box: BoxSection | None = None
         self.files: list[ImsFile] = []  # open Imaris files whose layers are shown
-        self.volume = ""  # the image layer that the Imaging section's switch volume-renders in 3D
+        self.view_url = ""  # the view-only panel URL (serve)
+        self.channels: list[str] = []  # the image channel layers, maximum projections in the whole-volume 3D view
+        self.slices: object = "3d"  # the 3D view's layout with the images' slice planes (set_whole_volume)
+        self.depth = 0.0  # the whole-volume 3D view's depth range, global units: the data's diagonal
         self.panel = {
             "title": title, "viewer_url": f"/v/{viewer.token}/", "colorbars": [], "flow": None, "box": None,
             "oxygen": None, "imaging": None,
@@ -297,7 +310,7 @@ class App:
             config.show_layer_panel = False  # the layers are listed in a side panel (state.layer_list_panel)
 
     def update(self, section: str | None, **fields: object) -> None:
-        """Change panel fields and wake the event streams if anything changed.
+        """Change panel fields and wake the waiting state requests if anything changed.
 
         Args:
             section: "flow" or "oxygen" for fields of that section, None for top-level fields.
@@ -314,14 +327,18 @@ class App:
         if changed:
             self.loop.call_soon_threadsafe(lambda: [event.set() for event in self.listeners])
 
-    def snapshot(self) -> tuple[int, str]:
+    def snapshot(self, view_only: bool = False) -> tuple[int, str]:
         """Return the panel state as JSON with its version.
+
+        Args:
+            view_only: For a page opened with the view-only token: the state says so ("view_only"), and the page then
+                hides the controls that change anything.
 
         Returns:
             (version, JSON text).
         """
         with self.lock:
-            return self.version, json.dumps(self.panel)
+            return self.version, json.dumps({**self.panel, "view_only": view_only})
 
     def replace(self, old: Callable[[str], bool], shown: list[Shown]) -> None:
         """Replace layers in one state transaction: the new ones take the place of the first layer whose name passes
@@ -407,6 +424,31 @@ class App:
                     stops = hex_colours(colour_table(bar["table"]))
                     bars.append({"label": bar["label"], "low": bar["low"], "high": bar["high"], "stops": stops})
         self.update(None, colorbars=bars)
+
+    def set_whole_volume(self, on: bool) -> None:
+        """Switch the 3D view between the images' slice planes and the whole volume with nothing clipped.
+
+        With slices (the default) the 3D view draws each image as three opaque planes through the cursor, like
+        napari's slicing: whatever lies behind a plane, vessels included, is hidden, and the planes move with the
+        cursor. The whole-volume view drops the planes and shows every image channel as a maximum intensity
+        projection (additive, in the channel colours, dark voxels see-through) together with the vessel meshes;
+        its depth range is set to the data's diagonal (absolute, not the default 50 zooms), so no part of the data
+        falls outside the near and far planes as the camera turns or zooms, and the projection samples
+        VOLUME_SAMPLES depths across it, which picks the resolution level it reads.
+
+        Args:
+            on: True for the whole volume, False for the slices.
+
+        Returns:
+            None.
+        """
+        with self.viewer.txn() as state:
+            for name in self.channels:
+                state.layers[name].volume_rendering_mode = "max" if on else "off"
+                state.layers[name].volume_rendering_depth_samples = VOLUME_SAMPLES
+            if isinstance(state.layout, neuroglancer.StackLayout):  # the 3D view is the first group of the row
+                state.layout.children[0].layout = "3d" if on else self.slices
+            state.projection_depth = self.depth if on else None
 
     def watch_cache(self) -> None:
         """Show how much of its budget each Imaris file's chunk cache uses, every CACHE_SECONDS (daemon thread).
@@ -1115,7 +1157,8 @@ class Redact(logging.Filter):
 
 
 class AppHandler(tornado.web.RequestHandler):
-    """Base of the panel's handlers: holds the App and answers actions."""
+    """Base of the panel's handlers: holds the App, whether the URL's token is the view-only one, and answers
+    actions."""
 
     def prepare(self) -> None:
         """Check the request (guard).
@@ -1125,16 +1168,17 @@ class AppHandler(tornado.web.RequestHandler):
         """
         guard(self)
 
-    def initialize(self, app: App) -> None:
+    def initialize(self, app: App, view_only: bool = False) -> None:
         """Keep the app.
 
         Args:
             app: The App.
+            view_only: Whether the route serves the view-only token (VIEW_ACTIONS only).
 
         Returns:
             None.
         """
-        self.app = app
+        self.app, self.view_only = app, view_only
 
     def answer(self, refusal: str) -> None:
         """Answer an action: {"ok": true}, or status 400 with {"error": refusal}.
@@ -1163,35 +1207,36 @@ class PageHandler(AppHandler):
         self.finish((STATIC / "index.html").read_bytes())
 
 
-class EventsHandler(AppHandler):
-    """Stream the panel state as Server-Sent Events: once at once, then on every change, with keep-alive comments."""
+class StateHandler(AppHandler):
+    """Answer the panel state by long polling: GET api/state?after=VERSION answers at once if the state's version is
+    not VERSION (the page's), else when it changes or after POLL_SECONDS. Every answer is a complete response, so it
+    passes proxies that hold back streamed bytes (a Cloudflare quick tunnel forwards nothing of a stream before
+    128 KB), which an event stream would not."""
 
     async def get(self) -> None:
-        """Run the stream until the client goes away.
+        """Answer {"version": int, "state": the panel state}.
 
         Returns:
             None.
         """
-        self.set_header("Content-Type", "text/event-stream")
-        self.set_header("Cache-Control", "no-cache")
-        self.set_header("X-Accel-Buffering", "no")
-        event, sent = asyncio.Event(), -1
+        try:
+            after = int(self.get_query_argument("after", "-1"))
+        except ValueError:
+            after = -1
+        event = asyncio.Event()
         self.app.listeners.add(event)
         try:
-            while True:
-                event.clear()
-                version, text = self.app.snapshot()
-                self.write(f"data: {text}\n\n" if version != sent else ": keep-alive\n\n")
-                sent = version
-                await self.flush()
+            if self.app.snapshot()[0] == after:
                 try:
-                    await asyncio.wait_for(event.wait(), KEEPALIVE_SECONDS)
+                    await asyncio.wait_for(event.wait(), POLL_SECONDS)
                 except TimeoutError:
                     pass
-        except tornado.iostream.StreamClosedError:
-            pass
         finally:
             self.app.listeners.discard(event)
+        version, text = self.app.snapshot(self.view_only)
+        self.set_header("Cache-Control", "no-store")
+        self.set_header("Content-Type", "application/json; charset=utf-8")
+        self.finish(f'{{"version": {version}, "state": {text}}}')
 
 
 class ActionHandler(AppHandler):
@@ -1220,7 +1265,10 @@ class ActionHandler(AppHandler):
             body = json.loads(self.request.body or b"{}")
         except ValueError:
             body = None
-        if not isinstance(body, dict):
+        if self.view_only and (section, action) not in VIEW_ACTIONS:
+            self.set_status(403)
+            self.finish({"error": "this link is view-only: it cannot change, run or load anything"})
+        elif not isinstance(body, dict):
             self.answer("the request body is not a JSON object")
         elif section == "oxygen" and action == "load" and self.app.oxygen is not None:
             name = body.get("name")
@@ -1246,19 +1294,22 @@ class ActionHandler(AppHandler):
             self.answer("")
         elif section == "imaging" and action == "volume" and self.app.panel["imaging"] is not None:
             on = body.get("on")
-            if isinstance(on, bool) and self.app.volume:
-                with self.app.viewer.txn() as state:
-                    state.layers[self.app.volume].volume_rendering_mode = "max" if on else False
+            if isinstance(on, bool) and self.app.channels:
+                self.app.set_whole_volume(on)
                 self.app.update("imaging", volume=on)
-            self.answer("" if isinstance(on, bool) and self.app.volume else "no image channel to render")
+            self.answer("" if isinstance(on, bool) and self.app.channels else "no image channel to render")
         elif section == "flow" and action == "hover":
             segment = self.app.vessel_at(body)
             self.finish({"text": "" if segment is None else describe_segment(self.app.flow.result, segment, ",  ")})
         elif section == "flow" and action == "pick":
             segment = self.app.vessel_at(body)
-            if segment is not None:
-                self.app.update("flow", details=describe_segment(self.app.flow.result, segment, "\n"))
-            self.answer("" if segment is not None else "no vessel there")
+            details = "" if segment is None else describe_segment(self.app.flow.result, segment, "\n")
+            if segment is not None and not self.view_only:  # a view-only page shows the details to itself only
+                self.app.update("flow", details=details)
+            if segment is None:
+                self.answer("no vessel there")
+            else:
+                self.finish({"ok": True, "details": details})
         elif section == "flow" and action == "cancel" and self.app.flow is not None:
             self.app.flow.run.cancel()
             self.answer("")
@@ -1300,6 +1351,7 @@ def serve(
     port: int = 0,
     token: str | None = None,
     allowed_hosts: tuple[str, ...] = (),
+    view_token: str | None = None,
 ) -> tuple[App, str]:
     """Load and simulate everything, then start the server and the viewer.
 
@@ -1314,13 +1366,17 @@ def serve(
         images: Imaris image files, one additive layer per channel, read in place.
         labels: Imaris label files, one label layer each, read in place.
         port: Port on 127.0.0.1 (0 picks a free one).
-        token: The viewer's token (the key in every URL): at least 32 letters, digits, "-" or "_"; None for a random
-            one (40 hex digits).
+        token: The control token, the key of the panel URL /app/TOKEN/ that can change, run and load anything: at
+            least 32 letters, digits, "-" or "_"; None for a random one (40 hex digits).
         allowed_hosts: Host header values besides 127.0.0.1:PORT and localhost:PORT that requests may carry, such
             as a tunnel's public host name (host[:port]).
+        view_token: The view-only token, of the panel URL /app/VIEW_TOKEN/ that can only look, hover and click
+            vessels (VIEW_ACTIONS), as for `token`. Both pages show the same neuroglancer viewer, whose token is
+            random and separate (an iframe address reveals neither panel token).
 
     Returns:
-        The App (its `files` are the open Imaris files, for the caller to close) and the panel URL.
+        The App (its `files` are the open Imaris files, for the caller to close; `view_url` is the view-only panel
+        URL) and the control panel URL.
 
     Raises:
         OSError: If an input cannot be read.
@@ -1328,8 +1384,12 @@ def serve(
     """
     import trimesh  # imported here: only meshes need it
 
-    if token is not None and not re.fullmatch(r"[A-Za-z0-9_-]{32,}", token):
-        raise ValueError("the token must be at least 32 letters, digits, '-' or '_' (it is the URL's only key)")
+    for given in (token, view_token):
+        if given is not None and not re.fullmatch(r"[A-Za-z0-9_-]{32,}", given):
+            raise ValueError("a token must be at least 32 letters, digits, '-' or '_' (it is the URL's only key)")
+    if token is not None and token == view_token:
+        raise ValueError("the control token and the view-only token must differ")
+    token, view_token = token or secrets.token_hex(20), view_token or secrets.token_hex(20)
 
     from scripts.swc_to_netflow import read_swc
 
@@ -1364,7 +1424,7 @@ def serve(
     elif not getattr(neuroglancer.server.Server._attempt_to_start_server, "secured", False):
         raise RuntimeError("the neuroglancer server was started before the web viewer could secure it")
     policy = asyncio.get_event_loop_policy()
-    viewer = neuroglancer.Viewer(token=token, allow_credentials=False)
+    viewer = neuroglancer.Viewer(allow_credentials=False)  # its own random token
     # neuroglancer switches the whole process to the selector event loop on Windows for its server thread, whose loop
     # exists now; later loops (subprocesses, for example a test's browser) need the policy they had
     asyncio.set_event_loop_policy(policy)
@@ -1389,7 +1449,7 @@ def serve(
     if files:
         described = [describe_ims(ims, index >= len(images)) for index, ims in enumerate(files)]
         app.panel["imaging"] = {"files": described, "cache": "", "volume": False}
-        app.volume = next((name for name, *_ in shown if images and name.endswith(f": {files[0].path.stem}")), "")
+        app.channels = [name for name, *_ in shown if not name.startswith("labels: ")]
         threading.Thread(target=app.watch_cache, daemon=True).start()
     if not corners:
         raise ValueError("nothing to show: give a network, an image or a label file")
@@ -1416,20 +1476,22 @@ def serve(
             neuroglancer.LayerGroupViewer(layout=three_d, layers=names, flex=2),
             neuroglancer.column_layout([neuroglancer.LayerGroupViewer(layout=view, layers=names) for view in VIEWS]),
         ])  # fmt: skip
+        app.slices, app.depth = three_d, float(np.linalg.norm(high - low)) / step
         state.cross_section_background_color = "#000000"
         state.layer_list_panel = neuroglancer.LayerListPanelState(visible=True, side="left", size=LIST_PIXELS)
-    prefix = f"/app/{viewer.token}"
-    TOKENS.add(viewer.token)
+    prefix, view_prefix = f"/app/{token}", f"/app/{view_token}"
+    TOKENS.update({token, view_token, viewer.token})
     ALLOWED_HOSTS.update({f"127.0.0.1:{server.port}", f"localhost:{server.port}"})
     ALLOWED_HOSTS.update(host.lower() for host in allowed_hosts)
-    pattern = re.escape(prefix)
-    handlers = [
-        (rf"{pattern}/", PageHandler, {"app": app}),
-        (rf"{pattern}/static/(.*)", StaticHandler, {"path": str(STATIC)}),
-        (rf"{pattern}/api/events", EventsHandler, {"app": app}),
-        (rf"{pattern}/api/(oxygen|flow|box|imaging)/(load|options|run|cancel|hover|pick|view|volume)", ActionHandler,
-         {"app": app}),
-    ]
+    handlers = []
+    for pattern, view_only in ((re.escape(prefix), False), (re.escape(view_prefix), True)):
+        handlers += [
+            (rf"{pattern}/", PageHandler, {"app": app, "view_only": view_only}),
+            (rf"{pattern}/static/(.*)", StaticHandler, {"path": str(STATIC)}),
+            (rf"{pattern}/api/state", StateHandler, {"app": app, "view_only": view_only}),
+            (rf"{pattern}/api/(oxygen|flow|box|imaging)/(load|options|run|cancel|hover|pick|view|volume)",
+             ActionHandler, {"app": app, "view_only": view_only}),
+        ]  # fmt: skip
     done = concurrent.futures.Future()
 
     def install() -> None:
@@ -1443,7 +1505,65 @@ def serve(
 
     server.loop.call_soon_threadsafe(install)
     done.result()
+    app.view_url = f"http://127.0.0.1:{server.port}{view_prefix}/"
     return app, f"http://127.0.0.1:{server.port}{prefix}/"
+
+
+def start_tunnel(port: int) -> tuple[str, subprocess.Popen, int | None]:
+    """Start a Cloudflare quick tunnel (no account: a random https://NAME.trycloudflare.com address, public on the
+    internet, the URL tokens its only key) to this server, as a process that dies with the viewer. Quick tunnels hold
+    back a streamed response until 128 KB have come (measured 2026-11-22), so neuroglancer's state stream is switched
+    to one update per response.
+
+    A named tunnel behind Cloudflare Access (a fixed host name and a sign-in, `cloudflared tunnel run NAME`, which
+    would need --tunnel-hostname) can be added later as another kind of --tunnel; its host name would go to the
+    allowed hosts the same way.
+
+    Args:
+        port: The server's port on 127.0.0.1.
+
+    Returns:
+        The tunnel's public host name, its process and job handle (scripts.viewer_core.spawn).
+
+    Raises:
+        RuntimeError: If cloudflared is missing or gives no address within TUNNEL_SECONDS.
+    """
+    program = shutil.which("cloudflared") or (str(CLOUDFLARED) if CLOUDFLARED.is_file() else None)
+    if program is None:
+        raise RuntimeError("--tunnel cloudflare needs cloudflared (not found on PATH or at the usual place)")
+    process, job = spawn([program, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                         encoding="utf-8", errors="replace")  # fmt: skip
+    found: concurrent.futures.Future = concurrent.futures.Future()
+    last = [""]  # cloudflared's last log line, for the error message
+
+    def read() -> None:
+        """Read cloudflared's log until it ends (so its pipe never fills), taking the first trycloudflare address.
+
+        Returns:
+            None.
+        """
+        for line in process.stderr:
+            last[0] = line.strip() or last[0]
+            match = re.search(r"https://([a-z0-9-]+\.trycloudflare\.com)", line)
+            if match and not found.done():
+                found.set_result(match.group(1))
+        if not found.done():
+            found.set_result(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    # the tunnel holds back streamed bytes, so neuroglancer must end its state stream after every update (its mode for
+    # proxies that buffer whole responses; its client reconnects at once): the panel's state is long-polled already
+    neuroglancer.server._IS_GOOGLE_COLAB = True
+    try:
+        host = found.result(TUNNEL_SECONDS)
+    except concurrent.futures.TimeoutError:
+        host = None
+    if host is None:
+        terminate(process, job)
+        raise RuntimeError(f"cloudflared gave no trycloudflare address; its last message: {last[0] or 'none'} "
+                           "(status 429: too many quick tunnels were asked for lately, try again later)")
+    return host, process, job
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1468,8 +1588,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--image", type=Path, action="append", default=[], help="Imaris .ims image (repeatable)")
     parser.add_argument("--labels", type=Path, action="append", default=[], help="Imaris .ims labels (repeatable)")
     parser.add_argument("--port", type=int, default=8800, help="port on 127.0.0.1 (default 8800)")
-    parser.add_argument("--token", help="fixed token in the URLs, at least 32 letters, digits, - or _ "
-                        "(default: random on every start)")
+    parser.add_argument("--token", help="fixed control token (the panel URL that can change, run and load), at "
+                        "least 32 letters, digits, - or _ (default: random on every start)")
+    parser.add_argument("--view-token", help="fixed view-only token (the panel URL to share), as --token")
+    parser.add_argument("--tunnel", choices=("cloudflare",),
+                        help="also serve through a Cloudflare quick tunnel (a public https://*.trycloudflare.com "
+                        "address; the tokens are its only key)")
     parser.add_argument("--allowed-host", action="append", default=[],
                         help="Host header a tunnel sends, such as viewer.example.org (repeatable)")
     args = parser.parse_args(argv)
@@ -1478,18 +1602,30 @@ def main(argv: list[str] | None = None) -> None:
     try:
         app, url = serve(args.network, args.params, args.solver, tuple(args.mesh), tuple(args.skeleton),
                          tuple(args.result), tuple(args.image), tuple(args.labels), args.port, args.token,
-                         tuple(args.allowed_host))  # fmt: skip
+                         tuple(args.allowed_host), args.view_token)  # fmt: skip
+        tunnel = start_tunnel(urlsplit(url).port) if args.tunnel else None
     except (OSError, ValueError, RuntimeError, KeyError, OverflowError) as error:
         parser.error(" ".join(str(error).split()))
+    bases = ["http://127.0.0.1:" + str(urlsplit(url).port)]
+    if tunnel is not None:
+        ALLOWED_HOSTS.add(tunnel[0])  # Host and Origin of the tunnel's requests, allowed before the address is shown
+        bases.append(f"https://{tunnel[0]}")
     if args.result:
         first = args.result[0].resolve()
         app.oxygen.request_load(next(name for name, path in app.oxygen.results.items() if path == first))
-    print(f"Web viewer: {url}", flush=True)
+    for base in bases:
+        print(f"Web viewer at {base}:\n  control (keep it private: it can run, cancel and load): "
+              f"{base}{urlsplit(url).path}\n  view only (to share): {base}{urlsplit(app.view_url).path}", flush=True)
+    print("Everyone who opens either link sees and moves the same view (camera, layers, slices).", flush=True)
+    if tunnel is not None:
+        print("The tunnel address can take half a minute to answer after it is printed.", flush=True)
     try:
         threading.Event().wait()
     except KeyboardInterrupt:
         pass
     finally:
+        if tunnel is not None:
+            terminate(tunnel[1], tunnel[2])
         for ims in app.files:
             ims.close()
 

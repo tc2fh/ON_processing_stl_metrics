@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from playwright.sync_api import Browser, Page, expect, sync_playwright
@@ -117,9 +118,10 @@ IMAGING_VOLUMES: list[dict[str, Any]] = []
 LOAD_ERROR: str | None = None
 FLOW_ERROR: str | None = None
 FLOW_RUN_DELAY = 0.0
-# what the page and the event stream answer: 200 (normal), or a gate's or a dead origin's answer (302 to another
-# origin as an expired Cloudflare Access session, 403, 404 as a restarted viewer, 503); open streams end on a change
+# what the page and the state requests answer: 200 (normal), or a gate's or a dead origin's answer (302 to another
+# origin as an expired Cloudflare Access session, 403, 404 as a restarted viewer, 503); waiting requests answer it
 OUTAGE = 200
+POLL_SECONDS = 1.0  # a state request without news answers after this long (the real server: 20 s)
 OXYGEN_RUN_ERROR: str | None = None
 BOX_RUN_ERROR: str | None = None
 IMAGING_VOLUME_ERROR: str | None = None
@@ -217,7 +219,7 @@ def reset_state() -> None:
 
 
 def set_state(**changes: Any) -> None:
-    """Merge changes into the stub state and wake every SSE connection.
+    """Merge changes into the stub state and answer every waiting state request.
 
     Args:
         **changes: State fields to replace.
@@ -233,7 +235,7 @@ def set_state(**changes: Any) -> None:
 
 
 def set_outage(status: int) -> None:
-    """Make the page and the event stream answer a status (200 restores them); open streams end.
+    """Make the page and the state requests answer a status (200 restores them), waiting ones too.
 
     Args:
         status: 200, 302 (redirect to another origin), 403, 404 or 503.
@@ -382,7 +384,7 @@ def viewer_body(with_viewer: bool) -> bytes:
 
 
 class StubHandler(BaseHTTPRequestHandler):
-    """Serve the panel files, a fake viewer, the SSE stream and the action APIs."""
+    """Serve the panel files, a fake viewer, the long-polled state and the action APIs."""
 
     protocol_version = "HTTP/1.1"
 
@@ -440,61 +442,56 @@ class StubHandler(BaseHTTPRequestHandler):
         """
         self._send_bytes(path.read_bytes(), content_type)
 
-    def _stream_events(self) -> None:
-        """Send the current state immediately, then every later change, as SSE.
+    def _answer_state(self) -> None:
+        """Answer the state by long polling as the real server does: at once for another version than `after`, else
+        when the state changes (or an outage starts), at the latest after POLL_SECONDS.
 
         Returns:
             None
         """
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        after = int(parse_qs(urlsplit(self.path).query).get("after", ["-1"])[0])
+        with COND:
+            COND.wait_for(lambda: VERSION != after or OUTAGE != 200, timeout=POLL_SECONDS)
+            outage = OUTAGE
+            payload = json.dumps({"version": VERSION, "state": STATE})
+        if outage != 200:
+            self._send_outage(outage)
+        else:
+            self._send_bytes(payload.encode(), "application/json; charset=utf-8")
+
+    def _send_outage(self, status: int) -> None:
+        """Answer as an access gate or a dead origin would.
+
+        Args:
+            status: 302 (a redirect to the gate's sign-in page on another origin), 403, 404 or 503.
+
+        Returns:
+            None
+        """
+        self.send_response(status)
+        if status == 302:
+            self.send_header("Location", "http://sign-in.invalid/login")
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
-        with COND:
-            sent = VERSION
-            payload = json.dumps(STATE)
-        try:
-            self.wfile.write(f"data: {payload}\n\n".encode())
-            self.wfile.flush()
-            while True:
-                with COND:
-                    COND.wait_for(lambda current=sent: VERSION != current, timeout=1.0)
-                    if OUTAGE != 200:
-                        self.close_connection = True
-                        return
-                    if VERSION == sent:
-                        continue
-                    sent = VERSION
-                    payload = json.dumps(STATE)
-                self.wfile.write(f"data: {payload}\n\n".encode())
-                self.wfile.flush()
-        except OSError:
-            self.close_connection = True
-
     def do_GET(self) -> None:
-        """Route GET requests to the panel files, fake viewer or SSE stream.
+        """Route GET requests to the panel files, fake viewer or state.
 
         Returns:
             None
         """
         path = self.path.split("?", 1)[0]
-        if OUTAGE != 200 and path in (f"{PREFIX}/", f"{PREFIX}/api/events"):
-            self.send_response(OUTAGE)
-            if OUTAGE == 302:  # an access gate sends the browser to its sign-in page on another origin
-                self.send_header("Location", "http://sign-in.invalid/login")
-            self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+        if OUTAGE != 200 and path in (f"{PREFIX}/", f"{PREFIX}/api/state"):
+            self._send_outage(OUTAGE)
         elif path == f"{PREFIX}/":
             self._send_file(STATIC / "index.html", "text/html; charset=utf-8")
         elif path == f"{PREFIX}/static/panel.css":
             self._send_file(STATIC / "panel.css", "text/css; charset=utf-8")
         elif path == f"{PREFIX}/static/panel.js":
             self._send_file(STATIC / "panel.js", "application/javascript; charset=utf-8")
-        elif path == f"{PREFIX}/api/events":
-            self._stream_events()
+        elif path == f"{PREFIX}/api/state":
+            self._answer_state()
         elif path.startswith("/v/"):
             self._send_bytes(viewer_body(path != "/v/plain/"), "text/html; charset=utf-8")
         else:
@@ -1554,10 +1551,10 @@ def test_screenshot(page: Page) -> None:
 
 
 @pytest.mark.parametrize("status", [302, 403, 404])
-def test_a_stream_closed_for_good_says_how_to_go_on(page: Page, status: int) -> None:
-    """When the event stream ends and the server then answers with a sign-in redirect or 403 (an expired access
-    session) or 404 (a restarted viewer), the browser does not reconnect: the banner says so, without "reconnecting",
-    and a redirect or 403 offers a reload that brings the panel back."""
+def test_a_lost_sign_in_or_restart_says_how_to_go_on(page: Page, status: int) -> None:
+    """When the state requests get a sign-in redirect or 403 (an expired access session) or 404 (a restarted
+    viewer), the page stops polling: the banner says so, without "reconnecting", and offers a reload that brings the
+    panel back."""
     banner = page.locator("#connection")
     expect(banner).to_be_hidden()
     set_outage(status)

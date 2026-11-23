@@ -595,7 +595,8 @@ def ims_layers(ims: ImsFile, labels: bool) -> list[Shown]:
             f'#uicontrol vec3 color color(default="{colour}")\n'
             # in the 3D view's volume rendering dark voxels are see-through, so the vessels behind keep their colours
             "void main() {\n  float n = normalized();\n"
-            "  if (VOLUME_RENDERING) { emitRGBA(vec4(color * n, n)); } else { emitRGB(color * n); }\n}\n"
+            "  if (VOLUME_RENDERING) { emitRGBA(vec4(color * n, n)); emitIntensity(n); } else { emitRGB(color * n); }\n"
+            "}\n"
         )
         layer = neuroglancer.ImageLayer(source=served(volume, volume.placement), shader=shader, blend="additive",
                                         opacity=1.0)  # fmt: skip

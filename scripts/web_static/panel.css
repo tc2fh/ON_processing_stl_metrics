@@ -292,6 +292,10 @@ button:hover:not(:disabled) {
   background: #3a2020;
 }
 
+body.view-only .editor {
+  display: none !important;
+}
+
 .status {
   color: #9a9a9a;
   overflow-wrap: anywhere;
