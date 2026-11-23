@@ -12,6 +12,7 @@
       + "sign in again.";
     const RESTARTED = "The viewer no longer answers at this address: it was probably restarted. Open its new address.";
     const RETRY_MS = [1000, 2000, 5000, 10000, 30000];
+    const WHEEL_SCALE = 0.5; // the share of a wheel event's delta that zooms (about 2.8 mouse notches per factor 2)
     const DETAILS_HINT = "Click a vessel in the viewer to show its details.";
     const panel = document.getElementById("panel");
     const showButton = document.getElementById("show");
@@ -484,6 +485,25 @@
             childList: true, subtree: true, characterData: true,
           });
           hideConnection();
+          // A wheel step zooms by about 1.28 (neuroglancer's own step, exp(deltaY / 200), is 1.65 for a mouse notch
+          // of 100 px): the event is replaced by one with WHEEL_SCALE times its delta. Shift (slices, one per step
+          // whatever the delta) and Alt (depth range) wheels pass unchanged.
+          const copies = new WeakSet();
+          doc.addEventListener("wheel", (event) => {
+            if (copies.has(event) || event.shiftKey || event.altKey) {
+              return;
+            }
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            const copy = new viewer.contentWindow.WheelEvent("wheel", {
+              bubbles: true, cancelable: true, composed: true, view: viewer.contentWindow,
+              deltaX: event.deltaX * WHEEL_SCALE, deltaY: event.deltaY * WHEEL_SCALE, deltaZ: event.deltaZ,
+              deltaMode: event.deltaMode, clientX: event.clientX, clientY: event.clientY, screenX: event.screenX,
+              screenY: event.screenY, ctrlKey: event.ctrlKey, metaKey: event.metaKey, buttons: event.buttons,
+            });
+            copies.add(copy);
+            event.target.dispatchEvent(copy);
+          }, { capture: true, passive: false });
         }
       } catch (error) {
         // The iframe document may be unreachable; the page works without the tweaks.

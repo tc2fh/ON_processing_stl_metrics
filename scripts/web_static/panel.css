@@ -370,3 +370,8 @@ body.view-only .editor {
 .hint {
   color: #9a9a9a;
 }
+
+.keys {
+  margin-top: 4px;
+  font-size: 12px;
+}

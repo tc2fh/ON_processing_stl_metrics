@@ -109,6 +109,9 @@ FLOW_NAMES = [name for _, name, _ in QUANTITIES]
 FLOW_LAYERS = (*FLOW_NAMES, "boundary nodes", NODE_BAR)
 TUBES = (TREE_PREFIX + "vessel PO2", BOX_PREFIX + "vessel PO2")  # tube layers that take turns with the flow quantities
 VIEW_PIXELS = 420  # the data's longest side spans this many pixels of a 2D view at the start
+# The mouse wheel in every view: zoom (napari's wheel; neuroglancer's own wheel steps through slices and zooms only with
+# Ctrl, which stays), Shift+wheel one slice per step (neuroglancer's: ten). ",", "." step slices too (its defaults).
+WHEEL_BINDINGS = {"at:wheel": "zoom-via-wheel", "at:shift+wheel": "z+1-via-wheel"}
 VIEW_ACTIONS = {("flow", "hover"), ("flow", "pick")}  # the actions a view-only link may use (they change nothing)
 CLOUDFLARED = Path(r"C:\Program Files (x86)\cloudflared\cloudflared.exe")  # used when cloudflared is not on PATH
 TUNNEL_SECONDS = 60.0  # the longest wait for a quick tunnel's address
@@ -308,6 +311,8 @@ class App:
         viewer.shared_state.add_changed_callback(self.follow_state)
         with viewer.config_state.txn() as config:
             config.show_layer_panel = False  # the layers are listed in a side panel (state.layer_list_panel)
+            for event, action in WHEEL_BINDINGS.items():  # wheel zooms, as in napari (neuroglancer's wheel slices)
+                config.input_event_bindings.data_view[event] = action
 
     def update(self, section: str | None, **fields: object) -> None:
         """Change panel fields and wake the waiting state requests if anything changed.

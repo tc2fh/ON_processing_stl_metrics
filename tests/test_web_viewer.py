@@ -13,6 +13,7 @@ import http.client
 import io
 import json
 import logging
+import math
 import shutil
 import sys
 import threading
@@ -1070,3 +1071,66 @@ def test_a_fresh_viewer_shows_its_data_without_any_interaction(tmp_path: Path, p
     finally:
         for ims in app.files:
             ims.close()
+
+
+def test_the_wheel_zooms_every_view_and_shift_wheel_steps_slices(viewer: tuple[App, str], page: Page) -> None:
+    """As in napari: a wheel notch (100 px) zooms by 1.284 (about 2.8 notches per factor 2) in a 2D view, around the
+    mouse, and in the 3D view; Ctrl+wheel zooms too; Shift+wheel moves one slice per notch and leaves the zoom; the
+    panel shows the bindings."""
+    app, _ = viewer
+    step = math.exp(100 * 0.5 / 200)  # neuroglancer's exp(deltaY / 200) on half the delta (panel.js WHEEL_SCALE)
+    assert page.locator("#keys").inner_text().startswith("Wheel: zoom")
+
+    def settled(read: Callable[[], float], before: float) -> float:
+        """Wait until a state value changed and stopped changing (Playwright waits keep the browser running).
+
+        Args:
+            read: Reads the value from the Python-side state.
+            before: The value before the wheel.
+
+        Returns:
+            The settled value.
+        """
+        value = read()
+        for _ in range(50):
+            page.wait_for_timeout(200)
+            if read() != before and read() == value:
+                break
+            value = read()
+        return read()
+
+    for layout, read in (("xy", lambda: float(app.viewer.state.cross_section_scale)),
+                         ("3d", lambda: float(app.viewer.state.projection_scale))):  # fmt: skip
+        with app.viewer.txn() as state:
+            state.layout = layout
+        page.wait_for_timeout(1500)
+        box = page.frame_locator("#viewer").locator(".neuroglancer-panel").first.bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2 + 40, box["y"] + box["height"] / 2 + 20)
+        before, position = read(), np.array(app.viewer.state.position, float)
+        for _ in range(3):
+            page.mouse.wheel(0, -100)
+            page.wait_for_timeout(100)
+        zoomed = settled(read, before)
+        assert zoomed / before == pytest.approx(step**-3, rel=0.02), layout
+        moved = np.array(app.viewer.state.position, float) - position
+        if layout == "xy":  # around the mouse: the centre moves towards it, in the plane only
+            assert moved[0] > 0 and moved[1] > 0 and moved[2] == 0
+        page.keyboard.down("Control")
+        page.mouse.wheel(0, 100)
+        page.keyboard.up("Control")
+        assert settled(read, zoomed) / zoomed == pytest.approx(step, rel=0.02), layout
+    # slices: in the xz view (the example network is flat in z), along y, one slice per notch, the zoom unchanged
+    with app.viewer.txn() as state:
+        state.layout = "xz"
+    page.wait_for_timeout(1500)
+    box = page.frame_locator("#viewer").locator(".neuroglancer-panel").first.bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    y, scale = float(app.viewer.state.position[1]), float(app.viewer.state.cross_section_scale)
+    page.keyboard.down("Shift")
+    for _ in range(2):
+        page.mouse.wheel(0, 100)
+        page.wait_for_timeout(100)
+    page.keyboard.up("Shift")
+    settled(lambda: float(app.viewer.state.position[1]), y)
+    assert 1 <= abs(float(app.viewer.state.position[1]) - y) <= 2.5  # snapped to slice centres
+    assert float(app.viewer.state.cross_section_scale) == scale
