@@ -82,7 +82,9 @@ def solve(
         tol: Convergence tolerance (mmHg) on the largest vessel residual and on the largest tissue residual
             expressed in mmHg at the largest reaction slope (vol m0 / pcr, constant: scaling by the local slope
             amplified anoxic rows and collapsed the line search); the mass balance must close to tol relative to
-            the summed reaction slope (also mmHg).
+            the summed reaction slope (also mmHg). Without consumption (m0 = 0: the tissue sources are zero and the
+            vessels only exchange oxygen with each other) the summed conductance of the vessel points to the tissue,
+            sum of 1 / (gvv_ii / diff + gamma_i / ds_i), stands in for the largest reaction slope.
         max_steps: Newton step limit per stage.
         device: "cpu" or "gpu" for sums and FFTs.
         verbose: Print one line per step.
@@ -121,7 +123,8 @@ def solve(
         """Residual in mmHg: vessel rows (low-flow rows through the self potential), tissue rows at largest slope.
 
         Args:
-            res: residual() output. kt: (nnt,) reaction slopes at its tissue PO2. kref: largest reaction slope.
+            res: residual() output. kt: (nnt,) reaction slopes at its tissue PO2. kref: largest reaction slope
+                (flux unit per mmHg, positive).
 
         Returns:
             (nnv + nnt + 1,) vessel, tissue and mass residuals.
@@ -210,6 +213,8 @@ def solve(
             params = problem.params
             stage_tol = tol if stage == len(ramp) - 1 else 10 * tol
             kref = problem.vol * params.tissparam[0] / params.tissparam[1]
+            if kref == 0.0:  # no consumption: no reaction slope to express the flux residuals in mmHg
+                kref = (1.0 / selfscale).sum()
             lin = problem.linearize(qv, qt, g0, device)
             fresh = True  # the vessel factorization of `lin` was made at its own point
             f = measure(lin["res"], lin["kt"], kref)

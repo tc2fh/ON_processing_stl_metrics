@@ -160,6 +160,14 @@ against 20.31 mmHg and extraction 0.584 against 0.579 (blood within 0.05 mmHg fl
 Without capillaries, Km 1.6 mmHg with M0 2.5e-4 against Km 10.5 with M0 3.75e-4, both at 50 um: uptake 1.056e-5
 against 1.038e-5 cm3 O2/s, mean 8.4 against 10.1 mmHg, tissue below 1 mmHg 30.6% against 2.6%.
 
+## Decisions taken on 2026-11-29 (project owner, in the session)
+
+| Topic | Decision |
+|---|---|
+| Sideways oxygen transport through capillary compartments | Accept the lead's recommendation: accept it and state it in the results. It was 7.4% of net capillary uptake at default in the shared-tension model; the per-cell balance (e8b0f4b) replaced that model, so the statement in reports is: "capillary oxygen moves between cells only through tissue diffusion; the per-cell balance has no sideways blood transport". Remeasure the number with the per-cell model before quoting one. |
+| Cluster jobs of 2026-11-19/20 | All finished (o2_km25, o2_cmpc, o2_cmpk, and the direction A runs 23341216/17). Km 1.6 at 25 um against 50 um: uptake 1.0596e-5 against 1.0562e-5 cm3 O2/s, extraction 0.183, tissue below 1 mmHg 30.8% against 30.6%, blood within 0.05 mmHg flow-weighted (worst segment 1.7 mmHg). |
+| Advected capillary field | Not approved; owner reviewing the spec on a Lavish page before deciding whether to hand it to an Opus orchestrator. |
+
 ## Roadmap items stated by the project owner
 
 1. Nerve region, step 1: find a way to map out the region of the nerve (likely not trivial) and record and compare

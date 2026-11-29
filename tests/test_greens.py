@@ -1093,6 +1093,22 @@ def test_gpu_agrees_with_cpu_to_solver_tolerance() -> None:
 
 
 @needs_gpu
+def test_gpu_bicgstab_with_g0method_2_solves_the_system_lu_solves() -> None:
+    """With g0method 2 upstream hands the GPU BiCGSTAB nnv + 1 unknowns for a system of nnv (greens.cpp lines 490
+    and 500). Row and column nnv + 1 are inside the allocations and zero here (the runtime zero-fills them; upstream
+    leaves them uninitialized), so the extra unknown stays 0 and the solution is that of the nnv system: the same as
+    the LU solve of the same GPU run to float32 rounding (measured 7.6e-6 mmHg). This guards that zero filling."""
+    net, po2 = _network()
+    params = greens.SoluteParams(g0method=2, errfac=1e-6)
+    lu = greens.simulate(net, po2, dataclasses.replace(params, linmethod=2), device="gpu")
+    bicgstab = greens.simulate(net, po2, dataclasses.replace(params, linmethod=3), device="gpu")
+    assert lu.converged and bicgstab.converged and bicgstab.iterations == lu.iterations
+    assert not any("BICGSTB" in warning for warning in bicgstab.warnings)
+    assert np.abs(bicgstab.pt - lu.pt).max() < 1e-4 and np.abs(bicgstab.pv - lu.pv).max() < 1e-4
+    assert abs(bicgstab.g0 - lu.g0) < 1e-4
+
+
+@needs_gpu
 def test_gpu_runs_repeat_and_release_memory() -> None:
     """Repeated GPU runs give identical numbers and failures leave the device usable."""
     net, po2 = _network()

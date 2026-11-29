@@ -41,7 +41,8 @@ class GreensProblem:
         ax: (nnv, 3) vessel point positions (um).
         seg: (nnv,) index of the flowing segment of each point (position in `flowing`).
         flowing: (nseg_flowing,) indices of the flowing segments in the network arrays; names: their segment names.
-        ds: (nseg_flowing,) subsegment length; hd, qq, diam, gamma: per flowing segment.
+        ds: (nseg_flowing,) subsegment length; hd, qq, diam, gamma: per flowing segment (q and qq = |q| are the
+            network's flows times params.q0fac, nl/min).
         lowflow: (nseg_flowing,) bool, low-flow segments.
         axes: lattice plane coordinates (axt, ayt, azt) as upstream; req, vol: tissue cell constants.
         tisspoints: (nnt, 3) lattice indices of the tissue domain (hull of outboun.cpp method 1 unless given).
@@ -64,10 +65,32 @@ class GreensProblem:
             resistance: Intravascular resistance table.
             tisspoints: (nnt, 3) zero-based lattice indices of the tissue domain; None for the upstream hull
                 (outboun.cpp method 1).
+
+        Raises:
+            ValueError: If the grid has one point along z (upstream's two-dimensional case, whose logarithmic
+                kernels are not implemented here), a flowing segment has a flow that is zero or not finite after
+                scaling by params.q0fac (the convective march divides by it), the tissue domain is empty or outside
+                the lattice, or the flow network has a closed loop or a segment that no inflow reaches.
         """
+        if int(network.grid[2]) == 1:
+            raise ValueError(
+                "greens_fft solves three-dimensional problems only: the grid needs at least 2 points along z "
+                "(1 is upstream's two-dimensional case; use greens.simulate for it)"
+            )
         f32 = np.float32
         self.params, self.target_params, self.blood = params, params, Blood(params)
         self.flowing = np.flatnonzero(np.isin(network.segtyp, (4, 5)))
+        if not params.q0fac > 0:
+            raise ValueError(f"q0fac must be positive (upstream's reader requires it), got {params.q0fac}")
+        # Flows scaled by q0fac as upstream does (greens.cpp: q = qdata * q0fac) before anything uses them.
+        q = np.asarray(network.q, dtype=np.float64)[self.flowing] * float(params.q0fac)
+        stagnant = ~(np.isfinite(q) & (q != 0.0))
+        if stagnant.any():
+            raise ValueError(
+                "every flowing segment (segtyp 4 or 5) needs a finite nonzero flow q * q0fac; the segments named "
+                f"{np.asarray(network.segname)[self.flowing][stagnant][:10].tolist()} do not have one "
+                f"({int(stagnant.sum())} in all)"
+            )
         names = np.asarray(network.nodname)
         order = np.argsort(names)
 
@@ -100,7 +123,6 @@ class GreensProblem:
         self.by_segment = sparse.csr_matrix(
             (np.ones(len(self.seg)), (self.seg, np.arange(len(self.seg))))
         )
-        q = np.asarray(network.q, dtype=np.float64)[self.flowing]
         self.q, self.qq = q, np.abs(q)
         self.hd, self.diam = (
             np.asarray(network.hd, dtype=np.float64)[self.flowing],
