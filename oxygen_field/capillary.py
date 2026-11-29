@@ -7,7 +7,8 @@ compartment goes into a venous sink that is not modelled.
   - `CapillaryParams`: the parameters and `conductance`, the exchange conductance per capillary length k_L.
   - `territories`: the tips, their territory cells (non-overlapping "grown" regions or overlapping "balls", equal
     weights within a territory) and the conductance G_i of every compartment, built once per solve.
-  - `exchange`: the blood balance of every (tip, cell) pair for given cell tensions, one vectorized call.
+  - `exchange`: the blood balance of every (tip, cell) pair for given cell tensions, one vectorized call (with
+    `CapillaryParams.advected` the blood flows from cell to cell instead: advection.py).
 
 Tip i has flow Q_i (sum of the incoming segment flows), discharge hematocrit H_i and the blood tension P_in,i of the
 flux-weighted mix of its incoming segments (the mixing rule of `BloodPass`).
@@ -68,6 +69,8 @@ class CapillaryParams:
         sizing: "perfusion": V_i = Q_i / perfusion; "anatomy": V_i = N_i * length / length_density.
         length: Capillary length L_C (mm), used by sizing "anatomy" only (placeholder, no source).
         shape: "grown": non-overlapping regions grown from the tips; "balls": the ball around each tip, overlapping.
+        advected: False: the per-cell balance of this module (`exchange`); True: the advected field of advection.py,
+            where the capillary blood flows from cell to cell (needs shape "grown").
     """
 
     flow: float = 0.211
@@ -77,17 +80,21 @@ class CapillaryParams:
     sizing: str = "perfusion"
     length: float = 0.5
     shape: str = "grown"
+    advected: bool = False
 
     def __post_init__(self) -> None:
-        """Reject unknown strings and non-positive numbers.
+        """Reject unknown strings, non-positive numbers and the advected field with overlapping territories.
 
         Raises:
-            ValueError: If sizing or shape is not one of the listed values or a number is not positive.
+            ValueError: If sizing or shape is not one of the listed values, a number is not positive, or advected is
+                combined with shape "balls".
         """
         if self.sizing not in ("perfusion", "anatomy"):
             raise ValueError(f"sizing must be 'perfusion' or 'anatomy', not {self.sizing!r}")
         if self.shape not in ("grown", "balls"):
             raise ValueError(f"shape must be 'grown' or 'balls', not {self.shape!r}")
+        if self.advected and self.shape == "balls":
+            raise ValueError("advected needs non-overlapping territories: use shape 'grown', not 'balls'")
         for name in ("flow", "diameter", "length_density", "perfusion", "length"):
             if not getattr(self, name) > 0.0:
                 raise ValueError(f"{name} must be positive, not {getattr(self, name)!r}")
@@ -112,7 +119,7 @@ class CapillaryParams:
         Menten consumption in hypoxic tissue the real sleeve resistance is somewhat different.
 
         Args:
-            resistance: The wall resistance table (it must not be empty).
+            resistance: The wall resistance table (an empty table means no wall resistance, K = 0).
             d_alpha: Tissue D alpha in U / (um mmHg).
 
         Returns:

@@ -126,7 +126,8 @@ class BloodPass:
         Returns:
             (P_out (mmHg), z), each of shape (n,).
         """
-        blood, d, slope_in = self.blood, p_in - p_cell, self.blood.slope(p_in, hd)
+        blood, d = self.blood, p_in - p_cell
+        slope_in, content_in = blood.slope(p_in, hd), blood.content(p_in, hd)  # constant over the iteration
 
         def relaxation(x: np.ndarray) -> np.ndarray:
             """z at the trial tension x.
@@ -139,9 +140,11 @@ class BloodPass:
             """
             dp = p_in - x
             small = np.abs(dp) < 1.0e-3
-            simpson = (slope_in + 4.0 * blood.slope(0.5 * (p_in + x), hd) + blood.slope(x, hd)) / 6.0
-            secant = (blood.content(p_in, hd) - blood.content(x, hd)) / np.where(small, 1.0, dp)
-            return g / (q * np.where(small, simpson, secant))
+            s = (content_in - blood.content(x, hd)) / np.where(small, 1.0, dp)
+            if small.any():  # Simpson only where it is used (the same operations on the same values)
+                s_in, p0, x0, h0 = (np.broadcast_to(a, s.shape)[small] for a in (slope_in, p_in, x, hd))
+                s[small] = (s_in + 4.0 * blood.slope(0.5 * (p0 + x0), h0) + blood.slope(x0, h0)) / 6.0
+            return g / (q * s)
 
         def phi(x: np.ndarray) -> np.ndarray:
             """Residual of the relaxation equation at the trial tension x.

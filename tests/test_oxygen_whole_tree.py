@@ -199,6 +199,37 @@ def test_capillary_run_saves_the_tip_arrays_and_the_split_statistics(runs: dict[
     assert abs(extraction - (s["inflow"] - s["outflow"]) / s["inflow"]) > 1e-3
 
 
+def test_advected_run_saves_the_blood_tension_and_its_statistics(runs: dict[str, Path], tree: Path, tmp_path: Path) -> None:
+    """With --capillary --advected the run saves `capillary_po2` (finite exactly in the territory cells), records
+    advected in the capillary parameters and writes "capillary_blood": the statistics of that field over its finite
+    cells, "capillary_flow": the quality of the flow solve, and the "capillary" timing; the run without --advected has
+    none of them.
+
+    Args:
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+
+    Returns:
+        None.
+    """
+    d = cli(tree, tmp_path / "adv.npz", "--tissue-distance", "80", "--capillary", "--perfusion", "30", "--advected")
+    s, blood = d["summary"], d["capillary_po2"]
+    assert s["converged"] and s["capillary_params"]["advected"] is True and blood.shape == d["po2"].shape
+    assert np.array_equal(np.isfinite(blood), d["territory"] >= 0)
+    stats = s["capillary_blood"]
+    assert stats == owt.tissue_stats(blood, np.isfinite(blood), 50.0) and stats["count"] > 0
+    assert stats["mean"] == pytest.approx(blood[np.isfinite(blood)].mean(), rel=1e-12)
+    assert abs(s["mass_balance_error"]) < 2e-3 and s["capillary_uptake"] > 0
+    quality = s["capillary_flow"]
+    assert set(quality) == {"residual", "deviation", "unfed", "levels"} and quality["residual"] <= 1e-12
+    assert quality["deviation"] < 1e-6 and quality["unfed"] >= 0 and quality["levels"] > 1 and "capillary" in s["timings"]
+    plain = owt.load(runs["cap"])
+    assert "capillary_po2" not in plain and "capillary_blood" not in plain["summary"]
+    assert "capillary_flow" not in plain["summary"] and "capillary" not in plain["summary"]["timings"]
+    assert plain["summary"]["capillary_params"]["advected"] is False
+
+
 def test_every_option_reaches_the_solver_and_the_json(runs: dict[str, Path], tree: Path, tmp_path: Path) -> None:
     """--m0, --km, --inlet-po2, --tissue-distance (a number and none) and the capillary overrides are recorded in the
     JSON and change a result number in the expected direction.
@@ -244,6 +275,8 @@ def test_every_option_reaches_the_solver_and_the_json(runs: dict[str, Path], tre
         (["--spacing", "-25"], "spacing"),
         (["--margin", "-1"], "margin"),
         (["--perfusion", "30"], "need --capillary"),
+        (["--advected"], "need --capillary"),
+        (["--capillary", "--advected", "--shape", "balls"], "advected needs non-overlapping"),
         (["--tree", "NOTHING"], "tree folder"),
         (["--box-like", "NOTHING.npz"], "box-like"),
         (["--box-like", "RUN", "--spacing", "30"], "does not divide"),

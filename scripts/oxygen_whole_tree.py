@@ -2,6 +2,7 @@
 
 Run:      python -m scripts.oxygen_whole_tree OUT.npz [--tree DIR] [--spacing 50] [--capillary] [options]
 Compare:  python -m scripts.oxygen_whole_tree --compare A.npz B.npz
+Advected: add --advected (needs --capillary): the capillary blood flows from cell to cell (oxygen_field/advection.py)
 Regions:  add --regions nerve_regions.npz [--sheath-scale 0.1] [--gap-scale 1]
           [--territory-block nerve|sheath] (file of scripts/nerve_regions.py)
 
@@ -25,6 +26,9 @@ given), OUT.npz holds `regions` (uint8 label per cell: 3 core, 2 gap, 1 sheath, 
              of one cell of depth below the core surface) and `depth_below_1`; and `nerve_inflow` (exact diffusive
              inflow into gap + core and into sheath + gap + core from the face fluxes, see `region_statistics`).
 The box of a run with --regions also holds the labelled nerve padded by --margin.
+With --advected OUT.npz also holds `capillary_po2` (tension of the capillary blood leaving each territory cell, NaN
+elsewhere) and OUT.json holds "capillary_blood": its statistics (as for "tissue") over its finite cells, and
+"capillary_flow": the quality of the capillary flow solve (`FieldResult.capillary_flow`).
 The "tissue", "territory" and "band" statistics keep their meaning without regions: consuming cells outside the nerve
 (label 0), so a run with regions compares with one without.
 Units: po2 and tensions mmHg, lengths um, volumes mm3, oxygen rates cm3 O2/s, flows nl/min. `extraction` is the
@@ -223,7 +227,7 @@ def run(args: argparse.Namespace) -> dict:
     Args:
         args: Parsed options (see `main`): out (must end in .npz; its folder is created), tree, spacing, margin,
             box_like, tissue_distance (number or None), device, float32, inlet_po2, m0, km, capillary, perfusion,
-            length_density, shape, sizing, regions (file or None), sheath_scale, gap_scale.
+            length_density, shape, sizing, advected, regions (file or None), sheath_scale, gap_scale.
 
     Returns:
         The JSON summary that was written.
@@ -277,7 +281,9 @@ def run(args: argparse.Namespace) -> dict:
         NERVE_PARAMS, tissparam=(m0 if args.m0 is None else args.m0, km if args.km is None else args.km, third)
     )
     overrides = {k: v for k in CAPILLARY_OPTIONS if (v := getattr(args, k)) is not None}
-    capillary = dataclasses.replace(CAPILLARY_PARAMS, **overrides) if args.capillary else None
+    capillary = (
+        dataclasses.replace(CAPILLARY_PARAMS, advected=args.advected, **overrides) if args.capillary else None
+    )
     labels = scale = block = source = scales = None
     has_rim = False
     if args.regions is not None:
@@ -330,6 +336,9 @@ def run(args: argparse.Namespace) -> dict:
         in_territory = result.territory >= 0
         stats["territory"] = tissue_stats(arrays["po2"], outside & in_territory, result.spacing)
         stats["band"] = tissue_stats(arrays["po2"], outside & ~in_territory, result.spacing)
+    blood = None
+    if capillary is not None and capillary.advected:
+        blood = tissue_stats(result.capillary_po2, np.isfinite(result.capillary_po2), result.spacing)
     regions = None
     if labels is not None:
         grid = (result.origin, labels.shape, args.spacing)
@@ -362,6 +371,7 @@ def run(args: argparse.Namespace) -> dict:
         "overshoot": result.overshoot,
         "warnings": result.warnings,
         "tissue": stats,
+        **({} if blood is None else {"capillary_blood": blood, "capillary_flow": result.capillary_flow}),
         "regions": regions,
         "regions_source": source,
     })  # fmt: skip
@@ -556,6 +566,7 @@ def main(argv: list[str] | None = None) -> dict:
         "--territory-block", choices=("nerve", "sheath"),
         help="regions with --capillary: territories may not claim gap and core (nerve, default) or also not the sheath",
     )  # fmt: skip
+    parser.add_argument("--advected", action="store_true", help="capillary: blood flows from cell to cell")
     parser.add_argument("--perfusion", type=float, help="capillary: perfusion (ml/100 ml/min)")
     parser.add_argument("--length-density", type=float, help="capillary: length density (mm/mm3)")
     parser.add_argument("--shape", choices=("grown", "balls"), help="capillary: territory shape")
@@ -570,8 +581,10 @@ def main(argv: list[str] | None = None) -> dict:
         v is not None for v in (args.sheath_scale, args.gap_scale, args.territory_block)
     ):
         parser.error("--sheath-scale, --gap-scale and --territory-block need --regions")
-    if not args.compare and not args.capillary and any(getattr(args, k) is not None for k in CAPILLARY_OPTIONS):
-        parser.error("--perfusion, --length-density, --shape and --sizing need --capillary")
+    if not args.compare and not args.capillary and (
+        args.advected or any(getattr(args, k) is not None for k in CAPILLARY_OPTIONS)
+    ):
+        parser.error("--perfusion, --length-density, --shape, --sizing and --advected need --capillary")
     try:
         if args.compare:
             return compare(*args.compare)
