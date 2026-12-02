@@ -163,7 +163,8 @@ def test_dict_contract(found: list[dict]) -> None:
     keys = {"point", "ends", "length_um", "score", "contrast", "axis", "z_angle_deg", "beaded", "along_z", "faint"}
     assert [c["length_um"] for c in found] == sorted((c["length_um"] for c in found), reverse=True)
     for c in found:
-        assert set(c) == keys | {"line", "meets", "radius_um", "network", "prominence", "low_contrast"}
+        assert set(c) == keys | {"line", "meets", "radius_um", "network", "prominence", "low_contrast", "width_um"}
+        assert c["width_um"] is None or isinstance(c["width_um"], float)
         assert isinstance(c["low_contrast"], bool) and isinstance(c["prominence"], float)
         assert c["network"] is True and c["faint"] is False and c["along_z"] is (c["z_angle_deg"] < 45)
         assert isinstance(c["line"], list) and all(isinstance(v, float) for q in c["line"] for v in q)
@@ -336,3 +337,69 @@ def test_short_pieces_count_by_their_connected_group() -> None:
     for i, c in enumerate(found):  # groups of two at most here: a piece with the pieces it meets or that meet it
         members = linked[i] | {j for j, g in linked.items() if i in g}
         assert c["length_um"] >= 40.0 or sum(found[j]["length_um"] for j in members) >= 40.0
+
+
+def width_scene(shape: tuple[int, int, int], diameter: float, column: float = 0.0, rim: bool = False) -> list[dict]:
+    """The network of one straight tube at 20 degrees to x through the middle of a volume, 3 um voxels.
+
+    Args:
+        shape: (z, y, x) voxels.
+        diameter: Tube diameter in um (the tube is 3 times brighter than a column).
+        column: Width in um of a bright vertical column along the tube (0: none), centred on it, or with rim beside it.
+        rim: The column lies beside the tube, its edge on the tube's axis (a tube along the rim of a wide band).
+
+    Returns:
+        The pieces of network on the image (noise 3 counts).
+    """
+    z, y, x = np.indices(shape) * SPACING
+    middle = np.array(shape[::-1]) * SPACING / 2
+    u = np.array([np.cos(np.radians(20.0)), np.sin(np.radians(20.0))])
+    across = -(x - middle[0]) * u[1] + (y - middle[1]) * u[0]  # signed distance from the tube's axis in x, y
+    value = 150.0 * (np.hypot(across, z - middle[2]) <= diameter / 2)
+    if column:
+        offset = column / 2 if rim else 0.0
+        value += 50.0 * (np.abs(across - offset) <= column / 2)
+    image = ndimage.gaussian_filter(20.0 + value, (2.0, 2 / 3, 2 / 3))
+    return network_within(image + np.random.default_rng(6).normal(0.0, 3.0, shape), 60.0)
+
+
+def on_axis(found: list[dict], shape: tuple[int, int, int]) -> dict:
+    """The longest piece within 4 um of the scene's tube axis (in x, y), asserted to exist."""
+    middle = np.array(shape[::-1]) * SPACING / 2
+    u = np.array([np.cos(np.radians(20.0)), np.sin(np.radians(20.0))])
+    near = [
+        c
+        for c in found
+        if np.median(
+            np.abs(-(np.array(c["line"])[:, 0] - middle[0]) * u[1] + (np.array(c["line"])[:, 1] - middle[1]) * u[0])
+        )
+        <= 4.0
+    ]
+    assert near, "no piece on the tube"
+    return max(near, key=lambda c: c["length_um"])
+
+
+@pytest.mark.parametrize("diameter", [8.0, 20.0])
+def test_width_of_a_tube_of_its_own(diameter: float) -> None:
+    """A tube on dark ground reads its own width: the half-height width across it, within 4 um of the diameter
+    (blur 2 um across, 1.5 um sampling). Measured: 10.5 um for 8 um, 18.0 um for 20 um."""
+    shape = (30, 70, 70)
+    piece = on_axis(width_scene(shape, diameter), shape)
+    assert piece["width_um"] is not None and abs(piece["width_um"] - diameter) <= 4.0
+
+
+def test_width_inside_a_column_and_along_a_rim_reads_wide() -> None:
+    """The same 8 um tube inside a 60 um wide bright column reads over 30 um (the column), and so does a tube along
+    the rim of a 60 um band: the known wrong case, why width_um describes and never filters. Measured: 48.0 and
+    61.5 um."""
+    shape = (30, 70, 70)
+    inside = on_axis(width_scene(shape, 8.0, column=60.0), shape)
+    rim = on_axis(width_scene(shape, 8.0, column=60.0, rim=True), shape)
+    assert inside["width_um"] > 30.0 and rim["width_um"] > 30.0
+
+
+def test_width_is_none_without_far_background() -> None:
+    """In a block narrower (42 um) than twice the far-background distance across the tube the width is not measured."""
+    shape = (30, 14, 70)
+    found = width_scene(shape, 8.0)
+    assert found and all(c["width_um"] is None for c in found)

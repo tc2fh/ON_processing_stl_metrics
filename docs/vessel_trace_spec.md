@@ -780,3 +780,18 @@ copies: `pkg` (the normalised body, `vessel_score`), `pkg2` (the streak fix, now
 basin cure). Worth keeping if someone continues: pkg\vessel_trace\geometry.py (the normalised body and the basin
 cure), region.py (the region body with the saddle split), features.py and dist.py (the distributions of ratio and
 height), table.py and cure_table.py (the before / after tables), and the pictures named above.
+
+## Owner decisions of 2026-12-01
+
+- A fourth pilot batch runs on the tools as they stand after the two code reviews of 2026-11-30 (project
+  `pilot6`). It is the first batch in which a planted control cannot be told from a worker's line before the
+  verdict, and it tests the `low_contrast` flag on dense blocks it was not fitted on.
+- In a large run the verifier examines every accepted segment and a sample of the dismissed candidates, not all of
+  them. (In the three pilot batches no real vessel was lost among dismissals that were never looked at: all 614
+  dismissals of the third batch were made after a look.)
+- The radii of the hand-traced tree are recomputed (the stored ones come from rays cast in all directions and
+  averaged, which reads about pi/2 times the radius of a tube). New files go beside the old ones; until the owner
+  has seen the comparison, `score` still compares against the old radii and its radius ratio is read with that in
+  mind.
+- The tracing package is committed on the branch `netflow-oxygen-solvers`.
+- The work on wide vessels stays parked ("Known limit: wide vessels" above).

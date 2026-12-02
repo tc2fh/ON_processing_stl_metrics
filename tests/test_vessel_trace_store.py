@@ -458,6 +458,58 @@ def test_withdraw_reopens_only_blocks_of_accepted_segments(store: Store) -> None
     )
 
 
+def test_control_report_counts_the_verdict_held_at_the_first_reveal(store: Store) -> None:
+    """Before its first reveal in a block a verifier may change its mind (the latest verdict before the reveal
+    counts); after it, changes are listed apart and never count; a verifier never revealed there is counted by its
+    latest verdict; a control first judged after the reveal counts as seen without a verdict."""
+    seg = accepted(store, "b0_0_0", line((5, 5, 5), (45, 5, 5), 3))
+    close_ends(store, seg)
+    store.finish_block("w1", "b0_0_0", "x")
+    true = plant(store, "b0_0_0", line((5, 30, 5), (45, 30, 5), 3), "true")
+    false = plant(store, "b0_0_0", line((5, 45, 5), (45, 45, 5), 3), "false")
+    with pytest.raises(ValueError, match="record_reveal is for: verifier"):
+        store.record_reveal("w1", seg)
+    with pytest.raises(ValueError, match="no segment 's0'"):
+        store.record_reveal("v1", "s0")
+    store.add_review("v1", true, "uncertain", "faint")
+    store.add_review("v1", true, "confirmed")  # before the reveal: this one counts
+    store.record_reveal("v1", seg)
+    store.add_review("v1", false, "rejected", "no tube")  # first judged after the reveal
+    store.add_review("v1", true, "rejected", "on second thought")
+    store.record_reveal("v1", false)  # a later reveal does not move the moment
+    v1 = store.control_report()["v1"]
+    assert (v1["true_confirmed"], v1["false_seen"], v1["false_rejected"]) == (1, 1, 0)
+    assert v1["misses"] == [{"id": false, "control": "false", "verdict": None}]
+    assert sorted(v1["changed_after_reveal"], key=lambda c: c["id"]) == sorted(
+        [
+            {"id": true, "control": "true", "before": "confirmed", "after": "rejected"},
+            {"id": false, "control": "false", "before": None, "after": "rejected"},
+        ],
+        key=lambda c: c["id"],
+    )
+    store.add_review("v2", false, "rejected", "no tube")
+    store.add_review("v2", false, "confirmed")  # never revealed: the latest verdict counts
+    assert store.control_report()["v2"]["false_confirmed"] == 1
+    with sqlite3.connect(store.folder / "traces.sqlite") as db:
+        assert db.execute("SELECT job, target, block FROM reveals ORDER BY n").fetchall() == [
+            ("v1", seg, "b0_0_0"),
+            ("v1", false, "b0_0_0"),
+        ]
+    store.retire_controls("orch", "b0_0_0")
+    store.record_reveal("v2", true)  # a retired control the verifier judged can still be revealed
+    with sqlite3.connect(store.folder / "traces.sqlite") as db:
+        assert db.execute("SELECT job, target, block FROM reveals ORDER BY n DESC LIMIT 1").fetchone() == (
+            "v2",
+            true,
+            "b0_0_0",
+        )
+    store._db.execute("DROP TABLE reveals")  # a store made before reveals were recorded
+    store.close()
+    again = Store(store.folder)
+    assert again.control_report()["v1"]["true_confirmed"] == 0  # no reveal known: the latest verdicts count
+    again.close()
+
+
 def test_reviews_of_controls_are_hidden_unless_revealed(store: Store) -> None:
     """reviews() leaves out the reviews of live and retired controls; control_report still counts them."""
     seg = accepted(store, "b0_0_0", line((5, 5, 5), (45, 5, 5), 3))
@@ -1179,9 +1231,10 @@ def test_controls_look_like_accepted_segments(store: Store, tmp_path: Path) -> N
     assert store.export_tables("orch", tmp_path / "n.csv", tmp_path / "s.csv", verified_only=False)["segments"] == 2
 
 
-def test_retire_controls_and_report_first_verdicts(store: Store, tmp_path: Path) -> None:
-    """control_report counts each verifier's first verdict; retired controls disappear, the ends joined to them
-    and the candidates accepted onto them return as work, and their blocks reopen."""
+def test_retire_controls_and_report_verdicts_held_at_the_reveal(store: Store, tmp_path: Path) -> None:
+    """control_report counts the verdict each verifier held when it was first shown the notes of the block; retired
+    controls disappear, the ends joined to them and the candidates accepted onto them return as work, and their
+    blocks reopen."""
     real = accepted(store, "b0_0_0", line((5, 5, 5), (45, 5, 5), 3))
     close_ends(store, real)
     store.finish_block("w1", "b0_0_0", "x")
@@ -1195,6 +1248,7 @@ def test_retire_controls_and_report_first_verdicts(store: Store, tmp_path: Path)
     store.finish_block("w2", "b1_0_0", "x")
     store.add_review("v1", true, "confirmed")
     store.add_review("v1", false, "confirmed")  # a false alarm ...
+    store.record_reveal("v1", real)  # ... held when v1 is shown the notes of the block ...
     store.add_review("v1", false, "rejected", "no tube")  # ... that later verdicts cannot undo
     store.add_review("v2", true, "uncertain", "faint")
     store.add_review("v2", false, "rejected", "no tube")
@@ -1210,8 +1264,10 @@ def test_retire_controls_and_report_first_verdicts(store: Store, tmp_path: Path)
         "hit_rate": 1.0,
         "false_alarm_rate": 1.0,
         "misses": [{"id": false, "control": "false", "verdict": "confirmed"}],
+        "changed_after_reveal": [{"id": false, "control": "false", "before": "confirmed", "after": "rejected"}],
     }
     assert report["v2"]["hit_rate"] == 0.0 and report["v2"]["false_alarm_rate"] == 0.0
+    assert report["v2"]["changed_after_reveal"] == []
     assert report["v2"]["misses"] == [{"id": true, "control": "true", "verdict": "uncertain"}]
     assert store.control_report("b1_1_0") == {}
     out = store.retire_controls("orch", "b0_0_0")

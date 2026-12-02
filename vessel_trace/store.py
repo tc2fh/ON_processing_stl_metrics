@@ -106,6 +106,10 @@ LATEST_REVIEWER = (  # the job of the latest review in the block, else of the la
     "ORDER BY n DESC LIMIT 1))"
 )
 UNKNOWN_REVIEWER = f"status = 'reviewed' AND reviewed_by IS NULL AND ({LATEST_REVIEWER}) IS NOT NULL"
+REVEALS = (  # a verifier saw the worker's notes and evidence of target; review_mark: reviews made before
+    "CREATE TABLE IF NOT EXISTS reveals (n INTEGER PRIMARY KEY, job TEXT, target TEXT, block TEXT, "
+    "review_mark INTEGER, time TEXT)"
+)
 JSON_COLUMNS = {"low", "high", "data", "points", "radius", "measures", "evidence", "point", "join_point", "join_at"}
 SCHEMA = """
 BEGIN IMMEDIATE;
@@ -212,6 +216,8 @@ class Store:
                     self._db.execute("PRAGMA journal_mode = WAL")
                 if not self._db.execute("SELECT 1 FROM sqlite_master WHERE name = 'events'").fetchone():
                     self._db.executescript(SCHEMA)
+                if not self._db.execute("SELECT 1 FROM sqlite_master WHERE name = 'reveals'").fetchone():
+                    self._db.execute(REVEALS)  # stores made before reveals were recorded
                 for table, column, kind in ADDED_COLUMNS:  # stores made before these columns get them
                     if column not in [r[1] for r in self._db.execute(f"PRAGMA table_info({table})")]:
                         self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
@@ -1445,9 +1451,34 @@ class Store:
                 self._reopen([block], result)
         return {"reopened_blocks": []} | dict(result)
 
+    def record_reveal(self, job: str, target: str) -> None:
+        """Record that a verifier was shown the worker's notes and evidence of a segment or candidate (verifier).
+        Repeats are kept; `control_report` uses the first reveal of each job in each block.
+
+        Args:
+            job: id of the verifier.
+            target: segment id "s.." (any stored segment: rejected and retired ones too, since a verifier may
+                reveal what it judged whatever became of it) or candidate id "c..".
+        """
+        with self._transaction(job, "record_reveal", {"target": target}, ("verifier",)) as result:
+            table = "segments" if target.startswith("s") else "candidates"
+            found = self._db.execute(f"SELECT block FROM {table} WHERE id = ?", (target,)).fetchone()
+            if found is None:
+                raise ValueError(f"no {table[:-1]} {target!r} in the store")
+            row = {"block": found[0]}
+            self._db.execute(
+                "INSERT INTO reveals (job, target, block, review_mark, time) VALUES (?, ?, ?, ?, ?)",
+                (job, target, row["block"], self._review_count(), datetime.now(UTC).isoformat(timespec="milliseconds")),
+            )
+            result["block"] = row["block"]
+
     def control_report(self, block: str | None = None) -> dict:
-        """How each reviewing job did on the controls, from its FIRST verdict on each (later ones may be informed);
-        voided reviews count here too.
+        """How each reviewing job did on the controls. Per job and control it counts the verdict the job HELD when it
+        was first shown the notes and evidence of anything in the control's block (`record_reveal`): its latest
+        verdict on the control made before that reveal; when the job never had a reveal there, its latest verdict.
+        A job that reveals before giving a verdict counts as seen without a verdict (a miss). Voided reviews count:
+        a void discards a verifier's verdicts for the block, not the record of how it did. So a change after a reveal
+        never improves the score; such changes are listed apart.
 
         Args:
             block: only the controls of this block when given.
@@ -1455,15 +1486,33 @@ class Store:
         Returns:
             {job: {"controls_seen", "true_seen", "true_confirmed", "false_seen", "false_rejected", "false_confirmed",
             "hit_rate" (true confirmed / true seen), "false_alarm_rate" (false confirmed / false seen; None when
-            nothing was seen), "misses": [{"id", "control", "verdict"}] (true not confirmed, false not rejected)}}.
+            nothing was seen), "misses": [{"id", "control", "verdict"}] (true not confirmed, false not rejected, by
+            the counted verdict, None when there was none), "changed_after_reveal": [{"id", "control", "before",
+            "after"}] (the latest verdict differs from the counted one)}}.
         """
-        controls = {s["id"]: s["control"] for s in self.segments(block=block, reveal_controls=True) if s["control"]}
-        verdicts: dict[str, dict[str, str]] = {}
-        for r in self.reviews(block=block, reveal_controls=True):
-            if r["target"] in controls:
-                verdicts.setdefault(r["job"], {}).setdefault(r["target"], r["verdict"])
+        segments = {s["id"]: s for s in self.segments(block=block, reveal_controls=True) if s["control"]}
+        first_reveal = {  # (job, block) -> number of the last review made before the job's first reveal there
+            (j, b): mark
+            for j, b, mark in self._db.execute(
+                "SELECT job, block, review_mark FROM reveals "
+                "WHERE n IN (SELECT MIN(n) FROM reveals GROUP BY job, block)"
+            )
+        }
+        held: dict[str, dict[str, str | None]] = {}
+        latest: dict[str, dict[str, str]] = {}
+        for r in self.reviews(block=block, reveal_controls=True):  # oldest first
+            if r["target"] not in segments:
+                continue
+            latest.setdefault(r["job"], {})[r["target"]] = r["verdict"]
+            mark = first_reveal.get((r["job"], segments[r["target"]]["block"]))
+            if mark is None or int(r["id"][1:]) <= mark:
+                held.setdefault(r["job"], {})[r["target"]] = r["verdict"]
+        for job, judged in latest.items():  # a control first judged after the reveal: seen without a verdict
+            for target in judged:
+                held.setdefault(job, {}).setdefault(target, None)
+        controls = {k: s["control"] for k, s in segments.items()}
         report = {}
-        for job, seen in sorted(verdicts.items()):
+        for job, seen in sorted(held.items()):
             true = [v for c, v in seen.items() if controls[c] == "true"]
             false = [v for c, v in seen.items() if controls[c] == "false"]
             report[job] = {
@@ -1479,6 +1528,11 @@ class Store:
                     {"id": c, "control": controls[c], "verdict": v}
                     for c, v in seen.items()
                     if v != ("confirmed" if controls[c] == "true" else "rejected")
+                ],
+                "changed_after_reveal": [
+                    {"id": c, "control": controls[c], "before": v, "after": latest[job][c]}
+                    for c, v in seen.items()
+                    if latest[job][c] != v
                 ],
             }
         return report

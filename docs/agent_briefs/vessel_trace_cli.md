@@ -380,3 +380,40 @@ Channels closed after reviewer R6 (the principle: a control goes through what a 
   um of the image's face or with no data ahead (on the pilots no end was closed image_edge, and the 5 ends closed
   leaves_volume lay 1457 to 1611 um from the face, all running out of the nerve: leaves_nerve was meant); leaves_nerve only
   outside the labelled nerve (nerve distance > 0; any end without a regions file). Not checked before this.
+
+After the fourth batch (items 99 to 105):
+- 99/100: `review reveal` is refused until every segment of the block holds a verdict of this verifier ("judge all N
+  segments of block B first: K are left; `review list --block B` shows them"); the store records the first reveal
+  (`record_reveal`), and `control report` scores the verdict held then; a change after it is listed under
+  "changed_after_reveal", never scored. A control's measures carry "faint": False like a worker's line; its note is
+  drawn from the block worker's own usable notes of the same channel (template as fallback).
+- 101: the worker runner (`python -m vessel_trace.worker`) sets VT_BLOCK to the session's block (taken from the job's
+  claimed block when --block is not given; refused without one: "job J holds no block: give --block B"). `claim` of
+  another block in such a session is refused ("this session works on block B only"), and `finish` answers "next":
+  "this session's work is done: block B is finished; end the session".
+- 102: every evidence picture of a block uses one brightness window per channel (`block_window`: the median and the
+  99.9th percentile of the block's 30 um projections), so a faint line looks faint next to a bright one and a very
+  bright vessel saturates rather than a faint one disappearing. The `faint` window rule is gone.
+- 103: `control add --truth` tries every uncovered piece of the hand tree, longest first; a refused piece (a trace that
+  turns back, a hole, a trace off the hand line, under 40 um left after the cut at the work box and nerve margin) is
+  tried again as its two halves, down to 40 um. The answer's "source" and the refusal say how many pieces were tried.
+- 104: `--normal -0.6,0.7,0` (and `--centre`) take a value that starts with a minus sign without "=". `candidates
+  --counts` and `summary --counts` give numbers only. The orchestrator may run `review list --block B --as JOB`: the
+  verifier's list plus its reviews (target, verdict, reason, repair, current), read only. `adopt` answers one row per
+  segment: "line" ("357 um long, radius 8.6 um (5.9 to 41.1), 91% in the vessel body, faint"), "warnings" when any,
+  and the cut notes as text; `--full` gives every measure as before (4 candidates: about 1370 tokens full, 520 short).
+- 105: `reject` of a segment that holds a current confirmed verdict is refused ("sK is confirmed by a review: reject it
+  only with `--replaced-by sK` ... or with `--withdraw-confirmed` and a --note ..."). `--replaced-by` names a proposed
+  or accepted segment on which at least half of the rejected line lies (the overlap of the join code); its note is
+  "replaced by sK: NOTE". `--withdraw-confirmed` stores the note "confirmed vessel withdrawn: NOTE", counted in the
+  worker's and the orchestrator's summary as "confirmed by a review, then rejected by the worker".
+- 107: network candidates carry "width_um" (writer E: the median width of the bright structure across the line, a
+  description, never a filter; absent in older projects, then nothing is shown). `candidates` rows and `adopt` show it;
+  `adopt` warns over WIDE_UM = 30 um ("The line lies in a bright structure about N um wide: accept only if your own thin
+  views show a band of its own with a dark margin on both sides."). `accept` of an adopted segment whose candidate is
+  over 30 um wide or low_contrast is refused (`check_thin_views`) until this job has made, after the adopt (time kept in
+  views/JOB/.adopted.json; missing for segments adopted before this, then any view counts), views without traces, at
+  most THIN_VIEW_UM = 25 um thick per tile, that together hold HELD_SHARE = 0.9 of the line: from above (normal z) and
+  from the side (a horizontal normal). The refusal gives both commands, sized to the line and tiled along the depth
+  when it climbs. The accept then keeps the worker's confidence: no forced "low" for this rule. `held_by` (shared with
+  the release of a refused close) says which points a view holds.

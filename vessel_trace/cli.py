@@ -60,9 +60,8 @@ ALLOWED = {  # command -> roles that may run it
         ("view", "look", "click", "profile", "snap", "candidates", "summary", "trace --dry-run"),
         ("worker", "verifier", "orchestrator"),
     ),
-    **dict.fromkeys(
-        ("review list", "review evidence", "review verdict", "review reveal", "review finish"), ("verifier",)
-    ),
+    **dict.fromkeys(("review evidence", "review verdict", "review reveal", "review finish"), ("verifier",)),
+    **dict.fromkeys(("review list",), ("verifier", "orchestrator")),  # the orchestrator: --as JOB, read only
 }
 STAINS = {"sma": "SMA-488", "endomucin": "endomucin-568", "lyve1": "LYVE1-647"}
 PREPARE_SPACING_UM, PREPARE_MARGIN_UM = 3.0, 60.0
@@ -79,15 +78,17 @@ WORK_SLACK_UM = 5.0  # a trace may leave its block's work box by this much
 # a candidate whose middle point lies this close to an accepted line (or within its radius there) lies on it
 ON_SEGMENT_UM = 15.0
 NETWORK_CHANNELS: tuple[str, ...] = ("endomucin",)  # default of project.json's network_channels
-# evidence of a faint line: window top from this percentile of the straightened planes within this many um of the
-# line, raised by this factor above the low end
-FAINT_WINDOW = (30.0, 99.0, 1.15)
+
 CANDIDATE_PAGE = 24  # rows of a worker's `candidates` answer (`--offset`, `--all`)
 # closing an end as fades: tube response beyond the end over this reach, at least this share of the line's own, or a
 # candidate line within this distance going on (check_fades)
 FADES_REACH_UM, FADES_SHARE, FADES_CANDIDATE_UM = 30.0, 0.5, 15.0
 TRACE_STEP_UM = 8.0  # point spacing of a traced line (geometry.path's step_um); adopted lines are resampled to it
 ADOPT_MAX, ADOPT_ROW_WIDTH = 4, 1200  # `adopt`: candidates per call, width of a row of its picture
+WIDE_UM = 30.0  # a network line in a bright structure wider than this (width_um) is accepted after thin views
+THIN_VIEW_UM = 25.0  # thickest slab of such a view (per tile)
+HELD_SHARE = 0.9  # share of a segment's points the worker's views must hold
+CONFIRMED_WITHDRAWN = "confirmed vessel withdrawn"  # the note of a reject of a segment a review confirmed
 MIN_LINE_UM = 40.0  # a line shorter than this trips the length warning; a control is never shorter
 CLOSE_FACE_UM = 10.0  # image_edge and leaves_volume close an end only this close to the image's face (or no data ahead)
 NERVE_MARGIN_UM = 50.0  # candidates and lines are kept within this distance of a labelled voxel (sheath, gap, core)
@@ -313,7 +314,9 @@ def build_parser() -> Parser:
     p.add_argument("--no-snap", action="store_true")
     p.add_argument("--faint", action="store_true")  # follow the tube response of a faint thin vessel (geometry)
     p.add_argument("--points", dest="points_out", action="store_true")
-    leaf(commands, "adopt", "adopt").add_argument("candidates", nargs="+")
+    p = leaf(commands, "adopt", "adopt")
+    p.add_argument("candidates", nargs="+")
+    p.add_argument("--full", action="store_true")  # every measure of each line (the short answer has what to decide)
     p = leaf(commands, "accept", "accept")
     p.add_argument("segment")
     p.add_argument("--class", dest="vessel_class", required=True)
@@ -325,6 +328,8 @@ def build_parser() -> Parser:
     p.add_argument("segment")
     p.add_argument("--note", required=True)
     p.add_argument("--dismiss", action="store_true")  # an adopted segment: dismiss its candidate with the note too
+    p.add_argument("--replaced-by")  # a segment confirmed by a review: the accepted segment that takes its place
+    p.add_argument("--withdraw-confirmed", action="store_true")  # or: reject a confirmed vessel all the same
     p = leaf(commands, "end", "end")
     p.add_argument("end")
     p.add_argument("--state", required=True, choices=("joined", "leaves_block", "closed"))
@@ -365,11 +370,16 @@ def build_parser() -> Parser:
     p.add_argument("--disposition", choices=("pending", "accepted", "dismissed"))
     p.add_argument("--offset", type=number(0, strict=False, integer=True), default=0)  # rows skipped
     p.add_argument("--all", action="store_true")  # every row (a worker gets CANDIDATE_PAGE rows otherwise)
-    leaf(commands, "summary", "summary").add_argument("--block")
+    p.add_argument("--counts", action="store_true")  # numbers only
+    p = leaf(commands, "summary", "summary")
+    p.add_argument("--block")
+    p.add_argument("--counts", action="store_true")  # numbers only: the id lists as their lengths
     review = commands.add_parser("review", add_help=False).add_subparsers(
         dest="sub", required=True, parser_class=Parser
     )
-    leaf(review, "list", "review list").add_argument("--block", required=True)
+    p = leaf(review, "list", "review list")
+    p.add_argument("--block", required=True)
+    p.add_argument("--as", dest="as_job")  # the orchestrator reads a verifier's list and reasons (read only)
     leaf(review, "evidence", "review evidence").add_argument("segment")
     p = leaf(review, "verdict", "review verdict")
     p.add_argument("target")
@@ -823,6 +833,8 @@ class Session:
         summary["todo"]["rework_repair"] = [f"{t['id']}: {t['repair']}" for t in accepted if t.get("repair")]
         summary["segments"]["accepted"] -= len(disputed)
         summary["segments"]["accepted, disputed"] = len(disputed)
+        if withdrawn := withdrawn_confirmed(self, block):  # shown when it happened
+            summary["segments"]["confirmed by a review, then rejected by the worker"] = withdrawn
         length = sum(summary["accepted_length_um"].values())
         counts = summary["candidates"]
         summary["in_short"] = (
@@ -913,6 +925,20 @@ class Session:
             and found[0]["status"] == "accepted"
             and (found[0]["review"] in ("rejected", "uncertain") or bool(found[0].get("repair")))
         )
+
+
+def withdrawn_confirmed(s: Session, block: str) -> int:
+    """How many segments of a block a review confirmed and the worker then rejected (`reject --withdraw-confirmed`).
+
+    Args:
+        s: The session.
+        block: Block id.
+
+    Returns:
+        The count.
+    """
+    rejected = s.store.segments(block=block, status="rejected")
+    return sum(t["note"].startswith(CONFIRMED_WITHDRAWN) for t in rejected)
 
 
 def holders(s: Session, candidate: dict, but: str | None = None) -> list[tuple[str, str]]:
@@ -1365,6 +1391,27 @@ def near_projection(
     return np.where(np.isfinite(projected), projected, float(np.median(data)))
 
 
+def block_window(s: Session, block: str, channel: str) -> tuple[float, float]:
+    """The grey window of a block and channel for evidence pictures: the median to the 99.9th percentile of the
+    maximum projections along z, over slabs of twice EVIDENCE_DEPTH_UM, of the block's cached image (as the verifier's
+    views of the block show it). The same for every segment of the block.
+
+    Args:
+        s: The session.
+        block: Block id.
+        channel: Channel name.
+
+    Returns:
+        (low, high) in counts.
+    """
+    data = s.cache(block, channel)
+    step = max(1, round(2 * EVIDENCE_DEPTH_UM / float(data["spacing"][2])))
+    image = data["image"]
+    projected = np.maximum.reduceat(image, np.arange(0, image.shape[0], step), axis=0).astype(np.float32)
+    low, high = (float(v) for v in np.percentile(projected, (50.0, 99.9)))
+    return low, max(high, low + 1.0)
+
+
 def evidence(
     project,
     channel: str,
@@ -1373,7 +1420,7 @@ def evidence(
     weakest: int,
     out: Path,
     title: str,
-    faint: bool = False,
+    window: tuple[float, float] | None = None,
     across_um: float | None = None,
 ) -> None:
     """Draw the evidence PNG of a centre line from level 0 data smoothed by 2.5 um.
@@ -1388,10 +1435,9 @@ def evidence(
     that a brighter vessel above or below does not cover the line's own; with
     the line as orange dots, the 8 cross-section positions numbered and the weakest point
     marked "w"; the two straightened planes through the line (path on the middle row, start on the left); the 8
-    cross-sections (centre on the line, ticks at the edges). One window for all panels: from the median of the
-    neighbourhood to its 99.9th percentile; for a faint line to the line's own brightness instead (FAINT_WINDOW: a
-    high percentile of the two straightened planes within FAINT_WINDOW[0] um of the line, with headroom), so that a
-    bright neighbour saturates and the faint tube stays visible.
+    cross-sections (centre on the line, ticks at the edges). One window for all panels: the block's own for the channel
+    (block_window), the same for every segment of the block, so that a faint line looks faint beside a bright one and
+    a very bright vessel saturates; without it, the median to the 99.9th percentile of the neighbourhood.
 
     Args:
         project: The project (volume.Project).
@@ -1401,7 +1447,7 @@ def evidence(
         weakest: Index of the weakest point.
         out: PNG path.
         title: Caption.
-        faint: The line is faint (a --faint trace or an adopted faint or network candidate): window from the line.
+        window: The grey window (low, high): the block's (block_window).
         across_um: A fixed width of the cuts in place of the radius rule (the verifier's: VERIFIER_CUT_UM).
 
     Returns:
@@ -1417,14 +1463,8 @@ def evidence(
     half = half if across_um is None else across_um / 2
     data, origin, spacing = project.read(channel, points.min(axis=0) - half - 10, points.max(axis=0) + half + 10)
     data = ndimage.gaussian_filter(data, 2.5 / spacing[::-1], mode="nearest")
-    low, high = float(np.median(data)), float(np.percentile(data, 99.9))
+    low, high = window if window is not None else (float(np.median(data)), float(np.percentile(data, 99.9)))
     planes = geometry.straighten(data, origin, spacing, points, half_width_um=half, step_um=1.5)
-    if faint:  # the line's own brightness sets the top: a bright neighbour saturates instead of hiding the tube
-        middle, reach = (planes[0].shape[0] - 1) / 2, FAINT_WINDOW[0] / 1.5
-        near = np.concatenate([p[max(0, round(middle - reach)) : round(middle + reach) + 1].ravel() for p in planes])
-        near = near[np.isfinite(near)]
-        if near.size:
-            high = low + FAINT_WINDOW[2] * (float(np.percentile(near, FAINT_WINDOW[1])) - low)
     high = high if high > low else low + 1.0
 
     def shade(array: np.ndarray) -> Image.Image:
@@ -1680,6 +1720,10 @@ def run(args: argparse.Namespace, s: Session) -> dict:
             segments = [t for t in segments if t["verified"]]
         return score(config["truth_nodes"], config["truth_segments"], segments, box, args.tolerance)
     if key == "claim":
+        session = os.environ.get("VT_BLOCK")  # a worker session's block, fixed by the runner (vessel_trace.worker)
+        if session and args.block not in (None, session):
+            raise ValueError(f"this session works on block {session} only")
+        args.block = args.block or session
         held = s.held(required=False)
         if held is not None:
             raise ValueError(f"job {s.job} holds block {held['id']}; `finish {held['id']} --note ...` it first")
@@ -1731,7 +1775,11 @@ def run(args: argparse.Namespace, s: Session) -> dict:
             "status": "traced",
             "accepted_length_um": summary["accepted_length_um"],
             "in_short": s.standing(args.block)["in_short"],
-        }
+        } | (
+            {"next": f"this session's work is done: block {args.block} is finished; end the session"}
+            if os.environ.get("VT_BLOCK")
+            else {}
+        )
     if key == "dismiss":
         held = s.held()
         own = {c["id"]: c for c in s.store.candidates(held["id"])}
@@ -1778,7 +1826,32 @@ def run(args: argparse.Namespace, s: Session) -> dict:
                         f"{adopted} is held by {live[0][1]} segment {live[0][0]}: it is not dismissed with "
                         f"{args.segment}; reject {args.segment} without --dismiss"
                     )
-            out = s.store.set_segment(s.job, args.segment, "rejected", note=args.note)
+            confirmed = any(
+                r["current"] and not r["void"] and r["verdict"] == "confirmed" for r in s.store.reviews(args.segment)
+            )
+            note = args.note
+            if confirmed:  # a vessel a review confirmed is not lost unseen: replaced on the same place, or withdrawn
+                if args.replaced_by:
+                    other = s.store.segments(ids=[args.replaced_by])  # proposed is fine: it is accepted after this
+                    if not other or other[0]["status"] not in ("proposed", "accepted"):
+                        raise ValueError(f"{args.replaced_by} is no proposed or accepted segment")
+                    on = overlap(s, found[0]["points"], found[0]["radius_um"], exclude=args.segment)
+                    if on["overlap_with"] != args.replaced_by or on["overlap_share"] < 0.5:
+                        raise ValueError(
+                            f"{args.replaced_by} does not lie on the place of {args.segment} ({on['overlap_share']:.0%} "
+                            f"of {args.segment} lies on {on['overlap_with'] or 'no accepted segment'}); name the "
+                            "segment that replaces it"
+                        )
+                    note = f"replaced by {args.replaced_by}: {args.note}"
+                elif args.withdraw_confirmed:
+                    note = f"{CONFIRMED_WITHDRAWN}: {args.note}"
+                else:
+                    raise ValueError(
+                        f"{args.segment} is confirmed by a review: reject it only with `--replaced-by sK` (the segment "
+                        "you traced on the same place, then accept that one) or with `--withdraw-confirmed` and a "
+                        "--note that says why the confirmed vessel is not one"
+                    )
+            out = s.store.set_segment(s.job, args.segment, "rejected", note=note)
             if args.dismiss:  # nothing to trace by hand there: the candidate goes with its line
                 s.store.dispose_candidate(s.job, adopted, "dismissed", args.note)
             return (
@@ -1823,6 +1896,8 @@ def run(args: argparse.Namespace, s: Session) -> dict:
                 )
             )
         own_candidates = {c["id"]: c for c in s.store.candidates(held["id"])}
+        if found[0].get("candidate") in own_candidates:  # a wide or low-contrast line: the worker's thin views first
+            check_thin_views(s, found[0], own_candidates[found[0]["candidate"]])
         own = set(own_candidates)
         candidates = distinct([c.strip() for c in args.candidates.split(",") if c.strip()], "--candidates")
         foreign = [c for c in candidates if c not in own]
@@ -1850,7 +1925,7 @@ def run(args: argparse.Namespace, s: Session) -> dict:
                 line["measures"]["weakest"]["index"],
                 s.folder / proof,
                 f"{args.segment} evidence | {line['channel']} | length {line['measures']['length_um']:.0f} um",
-                bool(line["measures"].get("faint")),
+                block_window(s, line["block"], line["channel"]),
             )
             s.images.append(s.folder / proof)
         s.store.set_segment(
@@ -1960,6 +2035,13 @@ def run(args: argparse.Namespace, s: Session) -> dict:
                 "a verifier lists candidates without --disposition: the review is blind to the worker's decisions"
             )
         found = s.screened(s.store.candidates(block, args.disposition))
+        if args.counts:  # numbers only
+            counts = {}
+            for c in found:
+                by = counts.setdefault(c["channel"], {})
+                key = c["disposition"] if s.role != "verifier" else "listed"  # a verifier is told no disposition
+                by[key] = by.get(key, 0) + 1
+            return {"block": block, "counts": counts, "total": len(found)}
         if s.role == "worker":  # short: only what the worker decides on, blob-like ones last, longest first
             found.sort(key=lambda c: (bool(c.get("along_z")), -c.get("length_um", 0.0), c["id"]))
             listed = [
@@ -1967,6 +2049,7 @@ def run(args: argparse.Namespace, s: Session) -> dict:
                  "along_z": bool(c.get("along_z")), "point": [round(v) for v in c["point"]],
                  "disposition": c["disposition"]}
                 | ({"prominence": c["prominence"]} if c.get("prominence") is not None else {})
+                | ({"width_um": c["width_um"]} if c.get("width_um") is not None else {})
                 | {k: c[k] for k in ("low_contrast", "faint", "reason", "segment", "review", "review_reason") if c.get(k)}
                 for c in found
             ]  # fmt: skip
@@ -1988,14 +2071,21 @@ def run(args: argparse.Namespace, s: Session) -> dict:
         held = s.held(required=False)
         block = s.block(args.block)["id"] if args.block else (held or {}).get("id")
         if s.role == "worker" and block is not None:
-            return s.standing(block)
+            summary = s.standing(block)
+            if args.counts:
+                summary["todo"] = {k: len(v) for k, v in summary["todo"].items()}
+            return summary
         summary = s.store.summary(block)
         task = s.block(block).get("reopen_note") if block else None
         if task and s.role == "orchestrator":
             summary = {"task": f"rework: {task}"} | summary
+        if s.role == "orchestrator" and block:
+            summary["segments"]["confirmed by a review, then rejected by the worker"] = withdrawn_confirmed(s, block)
         if s.role == "verifier":  # blind: no verdicts, no worker decisions, no end states or id lists that could
             # single out a control (planted with both ends closed, never on an accepted candidate)
             summary = {k: summary[k] for k in ("block", "segments", "accepted_length_um")}
+        elif args.counts and "todo" in summary:  # numbers only: the id lists as their lengths
+            summary["todo"] = {k: len(v) for k, v in summary["todo"].items()}
         return summary
     return review(args, s)
 
@@ -2573,7 +2663,14 @@ def trace(args: argparse.Namespace, s: Session) -> dict:
         out = s.picture(f"{segment}_evidence.png")
     title = f"{segment or 'dry run'} evidence | {args.channel} | length {line['length_um']:.0f} um"
     evidence(
-        s.project, args.channel, line["points"], line["radius_um"], line["weakest"]["index"], out, title, args.faint
+        s.project,
+        args.channel,
+        line["points"],
+        line["radius_um"],
+        line["weakest"]["index"],
+        out,
+        title,
+        block_window(s, data["block"], args.channel),
     )
     s.images.append(out)
     if s.role == "verifier":  # the verifier judges from its own pictures first: no numbers, no warnings
@@ -2631,9 +2728,10 @@ def adopt(args: argparse.Namespace, s: Session) -> dict:
         s: The session.
 
     Returns:
-        {"view" (the picture), "segments": [{"candidate", "segment", "measures", "warnings", "ends", "n_points",
-        "radius_um"} plus cut notes, or {"candidate", "segment": None, "refused": why} for a line that cannot be
-        measured or lies outside the nerve (the others are adopted all the same)], "next"}.
+        {"view" (the picture), "segments": [{"candidate", "segment", "line" (length, radius and body share in words),
+        "warnings" (when any)} plus cut notes, or {"candidate", "segment": None, "refused": why} for a line that cannot
+        be measured or lies outside the nerve (the others are adopted all the same)], "next"}; with --full each row
+        holds "measures", "ends", "n_points" and "radius_um" in place of "line".
 
     Raises:
         ValueError: If a candidate is unknown, not pending or has no line (nothing is adopted then), or no candidate
@@ -2691,15 +2789,28 @@ def adopt(args: argparse.Namespace, s: Session) -> dict:
         out = s.picture(f"{segment}_evidence.png")
         title = f"{segment} evidence | {c['channel']} | length {line['length_um']:.0f} um"
         evidence(
-            s.project, c["channel"], line["points"], line["radius_um"], line["weakest"]["index"], out, title, faint
+            s.project,
+            c["channel"],
+            line["points"],
+            line["radius_um"],
+            line["weakest"]["index"],
+            out,
+            title,
+            block_window(s, held["id"], c["channel"]),
         )
         pictures.append((out, f"{cid} adopted as {segment}"))
+        record = s.folder / "views" / s.job / ".adopted.json"  # when: the thin views of item 107 must come after it
+        adopted = json.loads(record.read_text(encoding="utf-8")) if record.is_file() else {}
+        record.write_text(json.dumps(adopted | {segment: time.time()}), encoding="utf-8")
         rows.append(
             {
                 "candidate": cid,
                 "segment": segment,
                 "measures": measures,
-                "warnings": alerts(measures, s.under_rework(measures.get("overlap_with"))) + low_contrast([c]),
+                "warnings": alerts(measures, s.under_rework(measures.get("overlap_with")))
+                + low_contrast([c])
+                + wide([c]),
+                "width_um": c.get("width_um"),
                 "ends": [line["points"][0], line["points"][-1]],
                 "n_points": len(line["points"]),
                 "radius_um": radius_summary(line["radius_um"]),
@@ -2711,6 +2822,24 @@ def adopt(args: argparse.Namespace, s: Session) -> dict:
     view = s.picture("")
     stack_pictures(pictures, view)
     s.images.append(view)
+    if not args.full:  # one line per segment: what the worker decides on; every number with --full
+        rows = [
+            {k: v for k, v in r.items() if k in ("candidate", "segment", "refused")}
+            | {k: [cut["note"] for cut in v] for k, v in r.items() if k.startswith("cut_at")}  # the note names the end
+            | (
+                {
+                    "line": f"{r['measures']['length_um']:.0f} um long, radius {r['radius_um']['median']:.1f} um "
+                    f"({r['radius_um']['min']:.1f} to {r['radius_um']['max']:.1f}), "
+                    f"{r['measures']['in_body_share']:.0%} in the vessel body"
+                    + (", faint" if r["measures"].get("faint") else "")
+                    + (f", in a bright structure {r['width_um']:.0f} um wide" if r.get("width_um") is not None else "")
+                }
+                if r.get("segment")
+                else {}
+            )
+            | ({"warnings": r["warnings"]} if r.get("warnings") else {})
+            for r in rows
+        ]
     ids = " ".join(r["segment"] for r in rows if r["segment"])
     return {
         "view": view.stem,
@@ -3206,11 +3335,10 @@ def control(args: argparse.Namespace, s: Session) -> dict:
             raise ValueError(f"{option} is empty: give a segment id (--shift sK) or a candidate id (--blob cN)")
     if block["status"] != "traced":
         raise ValueError(f"block {args.block} is {block['status']}; controls are planted in traced blocks only")
-    real = [
-        (t["class"], t["confidence"])
-        for t in s.store.segments(block=args.block, status="accepted", reveal_controls=True)
-        if not t["control"]
+    workers = [
+        t for t in s.store.segments(block=args.block, status="accepted", reveal_controls=True) if not t["control"]
     ]
+    real = [(t["class"], t["confidence"]) for t in workers]
     live = [t for t in s.store.segments(block=args.block, status="accepted", reveal_controls=True) if t["control"]]
     if len(live) >= MAX_CONTROLS:
         raise ValueError(f"the block has {len(live)} controls already (at most {MAX_CONTROLS} per block)")
@@ -3264,16 +3392,40 @@ def control(args: argparse.Namespace, s: Session) -> dict:
             raise ValueError(f"block {args.block} holds no uncovered piece of the hand-traced tree of 40 um or more")
         channel, kind = s.project.channels[0]["name"], "true"
         data, refused_pieces, line = s.cache(args.block, channel), [], None
-        for length, best in sorted(pieces, key=lambda piece: -piece[0]):  # traced with the worker's own tools
-            name = f"hand-traced nodes {int(nodes[best[0], 0])} to {int(nodes[best[-1], 0])} ({length:.0f} um)"
-            polyline, radius = nodes[best, 1:4], nodes[best, 4]
+        # longest first; a refused piece is tried again as its two halves (down to MIN_LINE_UM), so a piece that turns
+        # back or crosses a hole still gives its clean parts
+        queue = [
+            (
+                length,
+                nodes[best, 1:4],
+                nodes[best, 4],
+                f"hand-traced nodes {nodes[best[0], 0]:.0f} to {nodes[best[-1], 0]:.0f}",
+            )
+            for length, best in sorted(pieces, key=lambda piece: -piece[0])
+        ]
+        tried, source = 0, None
+        while queue:
+            length, polyline, radius, label = queue.pop(0)
+            tried += 1
+            name = f"{label} ({length:.0f} um)"
             arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(polyline, axis=0), axis=1))])
+            if length >= 2 * MIN_LINE_UM:  # its halves, queued in case this piece is refused
+                cut = np.array([np.interp(arc[-1] / 2, arc, polyline[:, a]) for a in range(3)])
+                r_cut = float(np.interp(arc[-1] / 2, arc, radius))
+                first = arc < arc[-1] / 2
+                halves = [
+                    (np.vstack([polyline[first], cut]), np.append(radius[first], r_cut), f"{label}, first half"),
+                    (np.vstack([cut, polyline[~first]]), np.insert(radius[~first], 0, r_cut), f"{label}, second half"),
+                ]
+            else:
+                halves = []
             at = np.linspace(0, arc[-1], max(2, math.ceil(arc[-1] / TRUTH_WAYPOINT_UM) + 1))
             waypoints = np.stack([np.interp(at, arc, polyline[:, a]) for a in range(3)], axis=1)
             try:
                 line = traced_line(data, waypoints, [f"hand-traced point {k + 1}" for k in range(len(waypoints))])[0]
             except ValueError as error:
                 refused_pieces.append(f"{name}: the tools cannot trace it ({error})")
+                queue += [(arc[-1] / 2, *half) for half in halves]
                 continue
             dense = np.linspace(0, arc[-1], max(2, math.ceil(arc[-1]) + 1))  # the hand line every 1 um
             hand = np.stack([np.interp(dense, arc, polyline[:, a]) for a in range(3)], axis=1)
@@ -3284,6 +3436,8 @@ def control(args: argparse.Namespace, s: Session) -> dict:
             hole = bool(outside.any()) and float(
                 np.nanmedian(sample_array(data["image"], data["origin"], data["spacing"], line["points"][outside]))
             ) >= float(np.percentile(data["image"], 95))
+            if tripped or np.any(distance > allowed):  # refused: its halves may do
+                queue += [(arc[-1] / 2, *half) for half in halves]
             if tripped:
                 refused_pieces.append(
                     f"{name}: the trace trips warnings ({' '.join(tripped)})"
@@ -3302,11 +3456,21 @@ def control(args: argparse.Namespace, s: Session) -> dict:
                     f"{allowed[worst]:.1f} um)"
                 )
             else:
-                source = name
+                try:  # what a worker's trace of it would keep: the cut at the work box and the nerve margin
+                    kept = cut_at_face(s, data, line)[0]
+                    if kept["length_um"] < MIN_LINE_UM:
+                        raise ValueError(f"only {kept['length_um']:.0f} um of it lie inside block {args.block}")
+                except ValueError as error:
+                    refused_pieces.append(f"{name}: {error}")
+                    queue += [(arc[-1] / 2, *half) for half in halves]
+                    continue
+                source = f"{name}, the {tried}. of the pieces tried"
                 break
-        else:
+        if line is None or source is None:
             raise ValueError(
-                f"no uncovered piece of the hand-traced tree makes a true control: {'; '.join(refused_pieces)}"
+                f"no uncovered piece of the hand-traced tree makes a true control ({tried} pieces and halves tried): "
+                + "; ".join(refused_pieces[:6])
+                + (f"; and {len(refused_pieces) - 6} more" if len(refused_pieces) > 6 else "")
             )
     elif args.shift:
         found = s.store.segments(ids=[args.shift], reveal_controls=True)
@@ -3417,8 +3581,8 @@ def control(args: argparse.Namespace, s: Session) -> dict:
             f"less than {MIN_LINE_UM:.0f} um only with a warning); plant another control"
         )
     points = line["points"]
-    # the radius is the one the geometry measures (and fills) on the line; the overlap is measured like a trace's
-    measures = measure(s.project, line) | overlap(s, line["points"], line["radius_um"])
+    # the radius is the one the geometry measures (and fills) on the line; the overlap and the keys are a trace's
+    measures = measure(s.project, line) | overlap(s, line["points"], line["radius_um"]) | {"faint": False}
     # it must look like the block worker's own segments: evidence where theirs lies, class and confidence drawn
     # from their accepted segments, a neutral note. The id is reserved under the lock every segment is added under,
     # so no worker's segment can take it (and overwrite or borrow the picture) in between.
@@ -3436,12 +3600,19 @@ def control(args: argparse.Namespace, s: Session) -> dict:
         along = int(np.argmax(np.ptp(points, axis=0)))
         middle = points[len(points) // 2]
         where = ", ".join(f"{'xyz'[a]}~{5 * round(middle[a] / 5):.0f}" for a in range(3) if a != along)
+        # a note the block's worker wrote on a line of the same channel (a template only when there is none): one that
+        # names no id and no coordinates, which would be wrong for the control
+        usable = sorted({t["note"].strip() for t in workers if t["channel"] == channel and t["note"].strip()
+                         and not re.search(r"\b[sc]\d+\b|\d{3,}", t["note"])})  # fmt: skip
         note = (
-            f"{channel} band along {'xyz'[along]} at {where}, about {10 * round(line['length_um'] / 10):.0f} um long, "
-            f"followed in the views and checked in the evidence"
+            usable[int(hashlib.sha256(f"{expected}:note".encode()).hexdigest(), 16) % len(usable)]
+            if usable
+            else f"{channel} band along {'xyz'[along]} at {where}, about {10 * round(line['length_um'] / 10):.0f} um "
+            "long, followed in the views and checked in the evidence"
         )
         try:
-            evidence(s.project, channel, points, line["radius_um"], line["weakest"]["index"], temporary, title)
+            window = block_window(s, args.block, channel)  # as for every line of the block
+            evidence(s.project, channel, points, line["radius_um"], line["weakest"]["index"], temporary, title, window)
             os.replace(temporary, final)
             segment = s.store.add_segment(
                 s.job, args.block, channel, points, line["radius_um"], measures, control=kind, evidence=[proof],
@@ -3548,6 +3719,123 @@ def low_contrast(candidates: list[dict]) -> list[str]:
     return [warning]
 
 
+def wide(candidates: list[dict]) -> list[str]:
+    """The warning for network pieces in a bright structure wider than WIDE_UM ("width_um" from vessel_trace.network).
+
+    Args:
+        candidates: Candidate dicts.
+
+    Returns:
+        [the warning] when any of them is that wide, else [].
+    """
+    widths = [c["width_um"] for c in candidates if (c.get("width_um") or 0.0) > WIDE_UM]
+    if not widths:
+        return []
+    return [
+        (
+            f"The line lies in a bright structure about {max(widths):.0f} um wide: accept only if your own thin views "
+            "show a band of its own with a dark margin on both sides."
+        )
+    ]
+
+
+def held_by(sidecar: dict, points: np.ndarray) -> np.ndarray:
+    """Which points a view holds: inside the image area of one of its tiles and within that tile's slab.
+
+    Args:
+        sidecar: The view's sidecar (views.render), with one panel or "panels".
+        points: (n, 3) points, um.
+
+    Returns:
+        (n,) bool.
+    """
+    held = np.zeros(len(points), bool)
+    for panel in sidecar.get("panels") or [sidecar]:
+        u, v, n = (np.asarray(panel[k], float) for k in ("u_um", "v_um", "normal"))
+        depth = (points - np.asarray(panel["centre"], float)) @ n
+        for tile in panel["tiles"]:
+            rel = points - np.asarray(tile["origin_um"], float)
+            i, j = rel @ u / (u @ u), rel @ v / (v @ v)
+            held |= (
+                (i >= -0.5)
+                & (i <= tile["width"] - 0.5)
+                & (j >= -0.5)
+                & (j <= tile["height"] - 0.5)
+                & (depth >= tile["depth_um"][0] - 1.0)
+                & (depth <= tile["depth_um"][1] + 1.0)
+            )
+    return held
+
+
+def check_thin_views(s: Session, segment: dict, candidate: dict) -> None:
+    """Refuse the accept of an adopted line whose candidate is wider than WIDE_UM or low_contrast until this job has
+    made, after the adopt, views of its own without traces, at most THIN_VIEW_UM thick, that hold HELD_SHARE of the
+    segment: from above (normal z) and from the side (a horizontal normal). The accept then keeps the worker's own
+    confidence.
+
+    Args:
+        s: The session.
+        segment: The segment (Store.segments dict).
+        candidate: The candidate it was adopted from.
+
+    Raises:
+        ValueError: With the two `view` commands to run, centred on the segment, and which of them is still missing.
+    """
+    from vessel_trace import views
+
+    width = candidate.get("width_um") or 0.0
+    if width <= WIDE_UM and not candidate.get("low_contrast"):
+        return
+    points = np.asarray(segment["points"], float)
+    arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+    dense = np.array([np.interp(np.arange(0.0, arc[-1] + 1e-9, 2.0), arc, points[:, k]) for k in range(3)]).T
+    record = s.folder / "views" / segment["job"] / ".adopted.json"
+    since = json.loads(record.read_text(encoding="utf-8")).get(segment["id"], 0.0) if record.is_file() else 0.0
+    looked = {"z": np.zeros(len(dense), bool), "side": np.zeros(len(dense), bool)}
+    for side in (s.folder / "views" / s.job).glob("v*.json"):
+        if side.stat().st_mtime <= since:
+            continue
+        sidecar = json.loads(side.read_text(encoding="utf-8"))
+        spec = sidecar.get("spec") or {}
+        thin = 0.0 < float(sidecar.get("thickness_um") or 0.0) <= THIN_VIEW_UM + 0.01
+        if not thin or spec.get("traces") or sidecar.get("panels"):
+            continue
+        n_z = abs(float(np.asarray(sidecar["normal"], float)[2]))
+        kind = "z" if n_z > 0.9 else "side" if n_z < 0.2 else None
+        if kind:
+            looked[kind] |= held_by(sidecar, dense)
+    missing = [kind for kind, held in looked.items() if held.mean() < HELD_SHARE]
+    if not missing:
+        return
+    low, high = dense.min(0), dense.max(0)
+    centre = ",".join(f"{v:.0f}" for v in (low + high) / 2)
+    extent = high - low
+    side = "y" if extent[0] >= extent[1] else "x"  # the side view looks across the line
+    commands = []
+    for normal in ("z", side):
+        n, u, v = (np.abs(np.asarray(x, float)) for x in views.view_frame(normal, None))
+        # room for the margins: the line plus 20 um each way, and at least the structure's width on each side of it
+        size = [math.ceil(max(float(a @ extent) + 40.0, 3 * width + 20.0, 120.0) / 10.0) * 10 for a in (u, v)]
+        tiles = min(36, math.ceil((float(n @ extent) + 6.0) / THIN_VIEW_UM))
+        commands.append(
+            f"`view --centre {centre} --normal {normal} --width {size[0]} --height {size[1]} --thickness "
+            f"{THIN_VIEW_UM:g}" + (f" --tiles {tiles}" if tiles > 1 else "") + " --no-traces`"
+        )
+    what = (
+        f"lies in a bright structure about {width:.0f} um wide"
+        if width > WIDE_UM
+        else "does not stand out from its surroundings (low_contrast)"
+    )
+    names = {"z": "the view from above", "side": "the view from the side"}
+    raise ValueError(
+        f"{segment['id']} {what}: before you accept it, look at it in two thin views of your own without the stored "
+        f"traces, made after the adopt: {commands[0]} and {commands[1]} (each holds the whole line"
+        + (", in tiles of 25 um along the depth" if "--tiles" in " ".join(commands) else "")
+        + "). Accept it, with your own confidence, if they show a band of its own with a dark margin on both sides; "
+        f"otherwise reject it; still missing: {' and '.join(names[k] for k in missing)}"
+    )
+
+
 def check_close(s: Session, end: dict, reason: str) -> None:
     """Check a closing reason against the end: fades and too_thin with check_fades (the tube must not go on, unless the
     worker has looked); image_edge and leaves_volume only within CLOSE_FACE_UM of the image's face or with no data
@@ -3652,17 +3940,9 @@ def check_fades(s: Session, end: dict, reason: str = "fades") -> None:
     refused = json.loads(record.read_text(encoding="utf-8")) if record.is_file() else {}
     if end["id"] in refused:
         for side in (s.folder / "views" / s.job).glob("v*.json"):
-            if side.stat().st_mtime > refused[end["id"]]:
-                sidecar = json.loads(side.read_text(encoding="utf-8"))
-                for panel in sidecar.get("panels") or [sidecar]:
-                    for tile in panel["tiles"]:
-                        u, v, n = (np.asarray(panel[k], float) for k in ("u_um", "v_um", "normal"))
-                        rel = np.asarray(end["point"]) - np.asarray(tile["origin_um"])
-                        i, j = rel @ u / (u @ u), rel @ v / (v @ v)
-                        depth = (np.asarray(end["point"]) - np.asarray(panel["centre"])) @ n
-                        if (-0.5 <= i <= tile["width"] - 0.5 and -0.5 <= j <= tile["height"] - 0.5
-                                and tile["depth_um"][0] - 1.0 <= depth <= tile["depth_um"][1] + 1.0):  # fmt: skip
-                            return  # looked at since the refusal
+            sidecar = json.loads(side.read_text(encoding="utf-8")) if side.stat().st_mtime > refused[end["id"]] else {}
+            if sidecar and held_by(sidecar, np.asarray([end["point"]], float))[0]:
+                return  # looked at since the refusal
     else:
         record.parent.mkdir(parents=True, exist_ok=True)
         record.write_text(json.dumps(refused | {end["id"]: time.time()}), encoding="utf-8")
@@ -3715,11 +3995,13 @@ def review(args: argparse.Namespace, s: Session) -> dict:
     """
     if args.key == "review list":
         s.block(args.block)
-        mine = {
-            r["target"]
-            for r in s.store.reviews(block=args.block, reveal_controls=True)
-            if r["job"] == s.job and r["current"]
-        }
+        if (s.role == "orchestrator") != bool(args.as_job):
+            raise ValueError("--as JOB goes with the orchestrator role only (to read that verifier's list and reasons)")
+        whose = args.as_job or s.job
+        if args.as_job and s.store.jobs().get(whose) != "verifier":
+            raise ValueError(f"{whose} is no verifier job of this project")
+        reviews = [r for r in s.store.reviews(block=args.block, reveal_controls=True) if r["job"] == whose]
+        mine = {r["target"] for r in reviews if r["current"]}
         accepted, sample = s.reviewable(args.block)
         segments = [
             {
@@ -3738,10 +4020,20 @@ def review(args: argparse.Namespace, s: Session) -> dict:
             for c in sample
             if c["id"] not in mine
         ]
-        return {"block": args.block, "segments": segments, "dismissed_candidates": chosen}
+        listed = {"block": args.block, "segments": segments, "dismissed_candidates": chosen}
+        if args.as_job:  # read only: what that verifier said, for the rework note
+            listed["reviews"] = [
+                {k: r[k] for k in ("target", "verdict", "reason", "repair", "current")}
+                for r in reviews
+                if not r["void"]
+            ]
+        return listed
     if args.key == "review evidence":
-        found = s.store.segments(ids=[args.segment])
-        if not found or found[0]["status"] != "accepted":
+        # a segment this verifier has judged stays reachable whatever became of it (rejected by the worker in rework,
+        # or a control retired after the review): refusing it would answer differently for a retired control
+        mine = any(r["job"] == s.job and not r["void"] for r in s.store.reviews(args.segment, reveal_controls=True))
+        found = s.store.segments(ids=[args.segment], reveal_controls=True)
+        if not found or (found[0]["status"] != "accepted" and not mine):
             raise ValueError(f"{args.segment} is no accepted segment; `review list --block B` lists them")
         line = found[0]
         out = s.picture(f"{args.segment}_evidence.png")
@@ -3754,8 +4046,7 @@ def review(args: argparse.Namespace, s: Session) -> dict:
             weakest,
             out,
             f"{args.segment} | {line['channel']}",
-            faint=True,  # the line's own window for every segment alike: a faint tube stays visible, and the picture
-            # does not tell a worker's faint trace from a control
+            window=block_window(s, line["block"], line["channel"]),  # the block's: brightness compares across segments
             across_um=VERIFIER_CUT_UM,  # one width for all: a control's radius, measured on empty ground, can be large
         )
         s.images.append(out)
@@ -3776,7 +4067,10 @@ def review(args: argparse.Namespace, s: Session) -> dict:
         if block is not None and s.block(block)["status"] in ("traced", "reviewed"):
             accepted, sample = s.reviewable(block)
             allowed = {t["id"] for t in accepted} | {c["id"] for c in sample}
-        if args.target not in allowed:
+        judged = args.key == "review reveal" and any(
+            r["job"] == s.job and not r["void"] for r in s.store.reviews(args.target, reveal_controls=True)
+        )
+        if args.target not in allowed and not judged:  # a reveal of its own verdict works whatever became of the line
             raise ValueError(
                 f"{args.target} is not among the segments and candidates `review list --block B` gives you; judge "
                 "only those"
@@ -3791,8 +4085,20 @@ def review(args: argparse.Namespace, s: Session) -> dict:
     if args.key == "review reveal":
         if not any(r["job"] == s.job and r["current"] for r in s.store.reviews(args.target, reveal_controls=True)):
             raise ValueError(f"record your verdict on {args.target} first (`review verdict {args.target} ...`)")
+        # no reveal before every segment of the block is judged: a reveal cannot inform a first verdict on another
+        if block is not None:
+            listed = [t["id"] for t in s.reviewable(block)[0]]
+            held = {r["target"] for r in s.store.reviews(block=block, reveal_controls=True)
+                    if r["job"] == s.job and r["current"]}  # fmt: skip
+            left = [sid for sid in listed if sid not in held]
+            if left:
+                raise ValueError(
+                    f"judge all {len(listed)} segments of block {block} first: {len(left)} are left; `review list "
+                    f"--block {block}` shows them"
+                )
+        s.store.record_reveal(s.job, args.target)  # the control report counts the verdicts held before the first
         if args.target.startswith("s"):
-            t = s.store.segments(ids=[args.target])[0]
+            t = s.store.segments(ids=[args.target], reveal_controls=True)[0]  # also a retired control (its kind unsaid)
             paths = [str((s.folder / p).resolve()) for p in t["evidence"]]
             return {
                 "target": args.target,
@@ -3851,7 +4157,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with contextlib.redirect_stdout(sys.stderr):
             parser = build_parser()
-            args, extra = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+            given, joined = list(sys.argv[1:] if argv is None else argv), []
+            while given:  # `--normal -0.6,0.7,0`: a value that starts with a minus sign is the option's value
+                token = given.pop(0)
+                if token in ("--normal", "--centre") and given and re.match(r"-\.?\d", given[0]):
+                    token = f"{token}={given.pop(0)}"
+                joined.append(token)
+            args, extra = parser.parse_known_args(joined)
             if extra:
                 parser.leaves[args.key].unknown(extra)
             s = Session(args)

@@ -115,7 +115,7 @@ def test_run_gives_the_note_to_the_model_verbatim_and_runs_none_of_it(
     monkeypatch.setenv("VT_PI", fake_pi(tmp_path, ECHO_TASK))
     marker = tmp_path / "HACKED.txt"
     note = f'the 3" vessel & echo HACKED> {marker} | %USERNAME% ^ $(whoami) `id`'
-    out = worker.run(tmp_path / "project", "w1", None, 1.0, note)
+    out = worker.run(tmp_path / "project", "w1", "b1_2_3", 1.0, note)
     assert out["ended"] == "finished" and out["last_message"].endswith(note)
     assert not marker.exists()
 
@@ -126,10 +126,10 @@ def test_run_refuses_a_batch_file_and_reports_a_missing_pi(tmp_path: Path, monke
     project = tmp_path / "project"
     monkeypatch.setenv("VT_PI", str(tmp_path / "pi.cmd"))
     with pytest.raises(ValueError, match="batch file"):
-        worker.run(project, "w1", None, 1.0, "")
+        worker.run(project, "w1", "b1_2_3", 1.0, "")
     monkeypatch.setenv("VT_PI", str(tmp_path / "no_such_pi_program"))
     with pytest.raises(ValueError, match="could not be started"):
-        worker.run(project, "w1", None, 1.0, "")
+        worker.run(project, "w1", "b1_2_3", 1.0, "")
     assert list((project / "logs").iterdir()) == []
     assert worker.main(["run", "--project", str(project), "--job", "w1"]) == 2
 
@@ -140,7 +140,7 @@ def test_run_keeps_an_existing_pi_settings_file(tmp_path: Path, monkeypatch: pyt
     settings = tmp_path / "project" / "pi" / ".pi" / "settings.json"
     settings.parent.mkdir(parents=True)
     settings.write_text('{"compaction": {"enabled": false}}', encoding="utf-8")
-    worker.run(tmp_path / "project", "w1", None, 1.0, "")
+    worker.run(tmp_path / "project", "w1", "b1_2_3", 1.0, "")
     assert json.loads(settings.read_text(encoding="utf-8")) == {"compaction": {"enabled": False}}
 
 
@@ -156,7 +156,7 @@ def test_run_takes_model_and_thinking_level_from_the_environment(
     monkeypatch.setenv("VT_PI", fake_pi(tmp_path, body))
     for name, value in (("VT_PI_PROVIDER", "lab"), ("VT_PI_MODEL", "big/model"), ("VT_PI_THINKING", "high")):
         monkeypatch.setenv(name, value)
-    argv = json.loads(worker.run(tmp_path / "project", "w1", None, 1.0, "")["last_message"])
+    argv = json.loads(worker.run(tmp_path / "project", "w1", "b1_2_3", 1.0, "")["last_message"])
     assert [argv[argv.index(k) + 1] for k in ("--provider", "--model", "--thinking")] == ["lab", "big/model", "high"]
     settings = json.loads((tmp_path / "project" / "pi" / ".pi" / "settings.json").read_text(encoding="utf-8"))
     assert list(settings["compaction"]["modelOverrides"]) == ["lab/big/model"]
@@ -174,7 +174,7 @@ def test_run_reports_a_session_that_the_model_server_ended(tmp_path: Path, monke
         ]
         body = f"print({chr(10).join(map(json.dumps, events))!r})"
         monkeypatch.setenv("VT_PI", fake_pi(tmp_path, body))
-        out = worker.run(tmp_path / f"project{last_failed}", "w1", None, 1.0, "")
+        out = worker.run(tmp_path / f"project{last_failed}", "w1", "b1_2_3", 1.0, "")
         assert out["ended"] == expected and out["model_errors"] == [refused] and "model_failed" not in out
     assert worker.main(["run", "--project", str(tmp_path / "projectTrue"), "--job", "w1"]) == 2  # still the failing pi
 
@@ -189,7 +189,7 @@ def test_run_stops_a_session_at_the_time_limit(tmp_path: Path, monkeypatch: pyte
             time.sleep(0.1)
     """
     monkeypatch.setenv("VT_PI", fake_pi(tmp_path, body))
-    out = worker.run(tmp_path / "project", "w1", None, 0.05, "")
+    out = worker.run(tmp_path / "project", "w1", "b1_2_3", 0.05, "")
     assert out["ended"] == "time limit" and out["seconds"] < 30
     seen = alive.read_text()
     time.sleep(0.5)

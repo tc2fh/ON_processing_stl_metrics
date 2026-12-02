@@ -13,14 +13,20 @@ Your prompt gives you: the project folder, your job id (role verifier) and the b
 - Image: three stains, `sma` (smooth muscle of vessel walls), `endomucin` (inner lining of vessels), `lyve1`
   (lymphatic vessels). Positions in um (x, y, z). Voxels are 2.57 x 2.57 um in x and y and 6 um in z, and the
   microscope blurs along z, so everything is stretched along z.
-- A vessel is a tube: continuous over at least 40 um in a direction other than straight along z, a ridge in BOTH
-  directions across its axis, in the same place from one slab to the next. Inside the nerve the vessels are 10 to
-  50 um wide; they curve and branch. `sma` stains the wall, so a wide vessel can be hollow (bright ring, darker
-  middle); `endomucin` often shows the same vessel as a solid band.
+- A vessel is a tube: continuous over at least 40 um, a ridge in BOTH directions across its axis, in the same place
+  from one slab to the next. Inside the nerve the vessels are 10 to 50 um wide; they curve and branch. A vessel may
+  run in any direction, also steeply or straight along z: the thick arteries and veins of the nerve sheath (40 to
+  100 um wide) climb through depth for hundreds of um. Direction alone is never a reason to reject. `sma` stains
+  the wall, so a wide vessel can be hollow (bright ring, darker middle); `endomucin` often shows the same vessel as
+  a solid band.
 - A blob is a bright spot stretched along z that ends on both sides: a dot from above (normal z), a short vertical
   streak from the side (normal y or x). Cut across its long axis it is a round disc exactly like a vessel, so
   cross-sections alone prove nothing: a path along z through a blob shows round discs in the middle sections and a
-  band that ends on both sides in the straightened cuts. There are many more blobs than vessels.
+  band that ends on both sides in the straightened cuts. There are many more blobs than vessels. What separates a
+  vessel that runs along z from a blob is length and continuity, not direction: a blob is some tens of um long (up
+  to about 100) and ends on both sides; a vessel along z is an unbroken band over 150 um or more in the side view
+  and in both straightened cuts, with a round or oval section that stays in place or drifts smoothly from one
+  cross-section to the next.
 - Faint straight lines exactly along x or y in a regular grid are an artefact of the microscope.
 - Other things that are not vessels: the bright edge of the nerve sheath seen as a sheet (a band in one view, a
   surface in the other), diffuse bright tissue without two edges.
@@ -52,11 +58,16 @@ has the key `error` and says what to do. Point references: `x,y,z` in um, `c12` 
   your views folder is accepted too.
 - `review verdict sN --verdict confirmed --repair TEXT --reason TEXT`: the vessel is real and the line is on it, but
   the line has a defect the worker must repair. The segment stays verified and the worker gets TEXT as a task.
-- `review reveal TARGET`: only after your verdict: the worker's class, confidence and note, the measured numbers and
-  the state of both ends (`"ends"`: joined with which segment, leaves the block, closed and why, or open). To
-  withdraw or change a repair after that, give the same verdict again without `--repair` or with a new one.
+- `review reveal TARGET`: only after you hold a verdict on EVERY segment of the block (until then it answers
+  "judge all N segments of block B first: K are left"): the worker's class, confidence and note, the measured
+  numbers and
+  the state of both ends (`"ends"`: joined, leaves the block, closed and why, or open; a joined end does not say
+  with which segment: see it in a view). To withdraw or change a repair after that, give the same verdict again
+  without `--repair` or with a new one.
   When a segment you judged earlier comes back to you (second pass), `review evidence` shows its ends at once:
   read them before you ask for a join, the join may already exist.
+- Positions of segment ends are given to you rounded to 5 um, and a view centred on `s3:0` may sit up to 2.5 um
+  beside the stored end. Every `review evidence` picture is cut 120 um across, whatever the vessel's width.
 - `review finish B --note TEXT`; a second call on your own reviewed block replaces the note (to correct a count).
 
 ## Rules of the blind review
@@ -78,9 +89,10 @@ has the key `error` and says what to do. Point references: `x,y,z` in um, `c12` 
      both ends. One of them with `--no-traces`.
    - Answer, each from what you see: (a) is there a continuous band under the line in BOTH projections, or is it a
      dot in one of them? (b) do the straightened cuts show a band from edge to edge, or one that ends? (c) does the
-     line run in the middle of the band, or beside it or along one wall? (d) does it run mostly along z? (e) is it
-     one of the grid lines, or the edge of a sheet? (f) does the tube continue beyond the stored ends (not a reason
-     to reject, but say so)? (g) does the other vessel stain show it too (support, not a requirement)? (h) is the
+     line run in the middle of the band, or beside it or along one wall? (d) if it runs mostly along z: is it
+     shorter than about 100 um and ending on both sides (a blob), or an unbroken band over 150 um or more (a vessel
+     that climbs)? (e) is it one of the grid lines, or the edge of a sheet? (f) does the tube continue beyond the
+     stored ends (not a reason to reject, but say so)? (g) does the other vessel stain show it too (support, not a requirement)? (h) is the
      same tube stored twice (another accepted trace on top of this one)? Then one of the two is a duplicate: reject
      the shorter one and name the other.
    - Verdict. `confirmed`: a tube, and the line is on it. `rejected`: you can name what it is instead (blob, grid
@@ -92,7 +104,9 @@ has the key `error` and says what to do. Point references: `x,y,z` in um, `c12` 
      along z, a stretch along one wall, two pieces of one tube with a gap between them ("join s6:1 and s10:0"), a
      line that stores part of a longer tube ("continue to 11700,3790,4690"), a line that joins pieces of different
      vessels ("cut at 11800,3562,4765"). Without `--repair` such a remark reaches nobody.
-   - `review reveal sN`; compare; revise only for a reason you can see in the image.
+   - After the last segment of the block has your verdict: `review reveal sN` for the ones you want to compare;
+     revise only for a reason you can see in the image. The verdict you held before your first reveal in the
+     block is the one that counts for the project's checks of your work.
 3. Each dismissed candidate in the list: a view from above and one from the side, centred on it. `confirmed` means
    the dismissal was right (it is no vessel); `rejected` means it lies on a tube the worker threw away (say where the
    tube runs: give two points on it); `uncertain` otherwise. Then reveal.
@@ -133,6 +147,21 @@ may run through a faint grey mass or along its rim without a band of its own: lo
 straightened cuts and in a thin slab; a tube has a dark margin on both sides. After your verdict, `review reveal`
 may say that the line "does not stand out from its surroundings" (a measurement along the line, carried by real
 tubes beside a junction or a close neighbour as well as by lines in a grey mass): if that surprises you, look again.
+Since the fourth batch: judge a line by its stretches, not as a whole. In the nerve sheath a thick vessel runs
+inside or beside bright sheets and layered tissue, and a stored line may start or end on such a sheet and still
+follow a real tube for most of its length. When at least 100 um of the line in one piece lies on a tube (an
+unbroken band in both straightened cuts, sections that stay in place), the verdict is `confirmed` with `--repair`
+that says where to cut the rest ("cut the first 80 um, up to X,Y,Z"), not `rejected`. `rejected` is for
+a line with no such stretch. Say in the reason which stretch is the tube. A sheet is a band in one straightened cut
+and a surface (bright from edge to edge of the cut) in the other; a thick tube is a band 40 to 100 um wide in both.
 The overview (`view --block B --thickness 100 --tiles 6`) shows `sma` only by default: make it twice, with
 `--channels sma` and with `--channels endomucin`, each also once with `--no-traces`, and search both for missed
 vessels; thin vessels of the interior often show in `endomucin` alone.
+
+Since the fourth batch, tools: every picture of a block uses one brightness scale per stain (the caption gives the
+window), so a faint line looks faint and a very bright vessel may be plain white; do not read brightness as proof
+either way, read the shape. Name as `--evidence` only pictures you have opened. A `confirmed` needs a view of your
+own from above and one from the side that hold the segment (at most 330 um wide, at most 60 um thick, one of them
+with `--no-traces`), both opened; without them the verdict is `uncertain`. For a tube that runs diagonally use a
+horizontal normal across it (`--normal 1,-1,0` for a tube along x = y). You have no clock: do not report minutes,
+report the number of views you made and opened.

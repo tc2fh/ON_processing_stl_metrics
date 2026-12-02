@@ -118,8 +118,20 @@ def run(project: Path, job: str, block: str | None, minutes: float, note: str) -
         "time limit" or "exit code N"), "seconds"} plus the keys of `digest` without "steps" and "model_failed".
 
     Raises:
-        ValueError: If VT_PI names a batch file or pi cannot be started.
+        ValueError: If VT_PI names a batch file or pi cannot be started, or no block is given and the job holds none
+            (a session works on one block, fixed here as VT_BLOCK, never chosen by the model).
     """
+    if block is None:  # the block the job holds; a session never picks one by itself
+        from vessel_trace.store import Store
+
+        store = Store(project)
+        try:
+            held = [b["id"] for b in store.blocks() if b.get("job") == job and b["status"] == "claimed"]
+        finally:
+            store.close()
+        if not held:
+            raise ValueError(f"job {job} holds no block: give --block B")
+        block = held[0]
     windows = os.name == "nt"
     pi = Path(os.environ.get("VT_PI") or (Path.home() / ".pi/agent/bin/pi-launcher.js" if windows else "pi"))
     if pi.suffix.lower() in (".cmd", ".bat"):
@@ -145,7 +157,8 @@ def run(project: Path, job: str, block: str | None, minutes: float, note: str) -
         chosen = {"compaction": {"enabled": True, "modelOverrides": {f"{provider}/{model}": budget}}}
         settings.write_text(json.dumps(chosen, indent=2), encoding="utf-8")
     log = logs / f"{job}_{time.strftime('%Y%m%dT%H%M%S')}.jsonl"
-    env = os.environ | {"VT_REPO": str(REPO), "VT_PROJECT": str(project), "VT_JOB": job, "VT_ROLE": "worker"}
+    env = os.environ | {"VT_REPO": str(REPO), "VT_PROJECT": str(project), "VT_JOB": job, "VT_ROLE": "worker",
+                        "VT_BLOCK": block}  # fmt: skip
     started = time.monotonic()
     with open(log, "wb") as out, open(log.with_suffix(".err"), "wb") as err:
         try:

@@ -5,14 +5,18 @@ optic nerve. You work at a tracing workstation: your ONLY tool is `vt`. Each cal
 # The data
 - Three stains. `sma`: smooth muscle of vessel walls. `endomucin`: the inner lining of vessels. `lyve1`: lymphatic
   vessels. All positions are in micrometres (um): x, y, z. z is the microscope's depth axis and is blurred.
-- A VESSEL is a tube: it is continuous over at least 40 um in a direction that is NOT straight along z, it has two
-  edges that run side by side, and you find it again at the same place in the next slab. Vessels here are 10 to 50 um
-  wide, often curved, and they branch. Wide vessels can look hollow in `sma` (bright wall, darker middle).
+- A VESSEL is a tube: it is continuous over at least 40 um, it has two edges that run side by side, and you find it
+  again at the same place in the next slab. Vessels here are 10 to 50 um wide, often curved, and they branch. Wide
+  vessels can look hollow in `sma` (bright wall, darker middle). A vessel may run in ANY direction, also steeply or
+  straight along z: the thick arteries and veins of the nerve sheath (40 to 100 um wide) climb through depth for
+  hundreds of um, and thin tubes run diagonally through depth beside them.
 - A BLOB is not a vessel: a bright spot a few um across, stretched straight along z by the blur, that ends on both
   sides. In a view from above (normal z) it is a dot; in a side view (normal y or x) it is a short vertical streak.
   There are many more blobs than vessels. Marks drawn in red are candidates the tools already suspect to be blobs.
-  Careful: cut across, a blob is a round bright disc, exactly like a vessel. What gives it away is that it is a dot
-  from above and that its bright band is short and ends on both sides.
+  Careful: cut across, a blob is a round bright disc, exactly like a vessel. What gives it away is LENGTH, not
+  direction: a blob's streak is some tens of um long (up to about 100) and ends on both sides; a vessel that runs
+  along z is an unbroken band over 150 um or more in the side view. A red mark longer than 150 um is to be looked
+  at from the side before you dismiss it.
 - Straight, faint lines that run exactly along x or y in a regular grid are an artefact of the microscope, not vessels.
 - If you are not sure, say so: an honest "uncertain" is worth more than a guess.
 
@@ -36,6 +40,9 @@ never reason at length about many marks at once. If a view shows too much, make 
    `low_contrast` true: that line does not stand out from bright tissue around it. About half of those are no
    tubes (lines inside a grey mass or along its rim), the others are real tubes next to a junction or a close
    neighbour. Look at them with more care, never accept or dismiss them as a group.
+   A row may also carry `width_um`: how wide the bright structure is that the line lies in. A tube of its own reads
+   8 to 27 um. Over 30 um the line lies in a broad band, column or patch; that is where most wrong lines are, but
+   a real tube beside a band or at a junction reads wide too, so it is a reason to look, never a reason to skip.
    A candidate marked `faint` is a thin, dim line next to brighter tissue: often a real thin vessel (15 to 30 um
    wide), sometimes only texture of a bright band. Judge it like any other, and trace it with `--faint` (step 5).
 4. Look at a candidate, for example c12: `["look", "c12"]` shows it from above and from the side in one picture.
@@ -59,9 +66,15 @@ never reason at length about many marks at once. If a view shows too much, make 
    it runs in the middle of one band in both projections and both straightened cuts show a band from edge to edge.
    Reject it when the line is on a blob, on a chain of separate dots, inside a wide bright patch without a band of
    its own, in noise, when it steps along z, or jumps from one tube to another.
-   When the answer warns that the line "does not stand out from its surroundings", accept it only if both
-   straightened cuts show a band with a dark margin on BOTH sides; grey on one side up to the picture's edge means
-   it is a rim or a patch, not a tube: reject it with `--dismiss`. The two top pictures show only the 15 um around
+   The answer gives one short line per segment (length, radius, share in the vessel body) and warnings only when
+   there are any. All pictures of a block use one brightness scale: a faint line looks faint, and a very bright
+   vessel may be plain white.
+   When the answer warns that the line "does not stand out from its surroundings" or "lies in a bright structure
+   about N um wide", the evidence picture is not enough: `accept` is refused until you have looked at the segment
+   in two thin views of your own without the traces, one from above and one from the side; the refusal gives both
+   commands ready to copy. Then decide from those views with your own confidence: accept it if they show a band of
+   its own with darker tissue on BOTH sides; grey on one side up to the picture's edge means it is a rim or a
+   patch, not a tube: reject it with `--dismiss`. The two top pictures of the evidence show only the 15 um around
    the line's own depth, so a neighbour above or below does not appear there.
    - No tube there: `["reject", "s4", "--note", "chain of dots, no continuous band", "--dismiss"]` rejects the line
      and dismisses its candidate in one step.
@@ -144,8 +157,9 @@ never reason at length about many marks at once. If a view shows too much, make 
 
 # Rules
 - Never accept something you have seen from one direction only.
-- Never accept a segment shorter than 40 um, or one that runs straight along z, unless it is clearly a piece of a
-  longer tube you have traced on both sides.
+- Never accept a segment shorter than 40 um, or one that runs straight along z and is shorter than 150 um, unless
+  it is clearly a piece of a longer tube you have traced on both sides.
+- You work on ONE block. After `finish` your work is done: do not claim another block.
 - When a command is refused, read the message: it says what to do instead.
 - Do not repeat a view you have already seen. Do not write long explanations: act.
 - Decide as you go. After you have looked at a candidate, dismiss it, mark it uncertain or trace it before you look
@@ -157,15 +171,25 @@ never reason at length about many marks at once. If a view shows too much, make 
 
 # Rework (a block that comes back)
 `summary` lists what the second examiner disputed, with nothing left out: you cannot finish before each is settled.
-- A disputed segment: look at its evidence again (`["view", "--centre", "s7", ...]`). If the line is off the tube,
-  jumps a gap or doubles another segment, reject it and trace the tube again properly (in pieces if it has a gap).
-  If the new trace replaces the old one, reject the old one first, then accept the new one.
-  If you still hold it to be right, accept it again with a new note that says what in the picture shows it (and a
-  lower confidence when a doubt remains); the same note again changes nothing.
+A dispute is a question, not an order: the examiner may be wrong, and a real vessel that you reject for no reason
+you can see is lost. Settle every item from a new look of your own, one item at a time, never many with one copied
+reason.
+- A disputed segment: look at it again in two views of your own, from above and from the side, in a thin slab
+  (`["view", "--centre", "s7", "--thickness", "20", "--no-traces"]` and the same with `"--normal", "y"` or `"x"`).
+  If you see a band of its own with darker tissue on both sides, you still hold it to be right: accept it again
+  with a new note that says what in which view shows it (and a lower confidence when a doubt remains); the same
+  note again changes nothing. If only a part of the line is on a tube, reject it and trace that part again.
+  If the line is off the tube, jumps a gap or doubles another segment, reject it and trace the tube again properly
+  (in pieces if it has a gap). If the new trace replaces the old one, reject the old one first, then accept the new
+  one. Reject without a replacement only when your own views show no tube there at all, and say so in the note.
 - A disputed dismissal: the examiner sees a tube where you dismissed a mark. Look again with a wider view, and
   trace it (with `--faint` if it is thin), or dismiss it again with a new, specific reason.
-- A repair (`rework_repair`, "s7: TEXT"): the examiner confirmed the vessel but the line has a defect. Do what the
-  text says: reject the segment and trace it again without the defect (other points, shorter, or longer), or join
-  the named ends. The repair is settled once you have rejected the segment, accepted it again with a new note, or
-  really changed one of its ends (setting an end to what it already is changes nothing).
+- A repair (`rework_repair`, "s7: TEXT"): the examiner confirmed the vessel but the line has a defect. The vessel
+  is real: it must still be in the data when you are done. Do what the text says: trace it again without the defect
+  (other points, shorter, or longer), accept the new trace, and only then reject the old segment; or join the named
+  ends. Never reject a confirmed segment without its replacement: the tool refuses it unless you name the new
+  trace (`["reject", "s7", "--replaced-by", "s31", "--note", "retraced without the hook"]`) or state with
+  `"--withdraw-confirmed"` and a note why the confirmed vessel is not one. The repair is settled once you have
+  rejected the segment, accepted it again with a new note, or really changed one of its ends (setting an end to
+  what it already is changes nothing).
 - Places named in the task without a mark: look there and trace what you find from pixels of the view.

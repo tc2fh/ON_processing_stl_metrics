@@ -2,7 +2,8 @@
  * pi extension of the vessel tracing toolkit: one tool, `vt`, that runs the toolkit's command line
  * (`uv run --no-sync --group viewer python -m vessel_trace <args>` in the repository VT_REPO) for the worker model.
  *
- * The project, job and role come from pi's environment (VT_PROJECT, VT_JOB, VT_ROLE) and cannot be overridden by
+ * The project, job and role come from pi's environment (VT_PROJECT, VT_JOB, VT_ROLE; for a worker session also its
+ * block, VT_BLOCK, which the command line honours in `claim`) and cannot be overridden by
  * the model. The tool returns the command's JSON as text and the PNGs it lists under `images` as image items
  * (at most MAX_IMAGES). Load with `pi -e vessel_trace/pi/vt.ts`.
  *
@@ -62,14 +63,15 @@ Points: "x,y,z" in um, "c12" (middle of candidate 12), "c12:0" / "c12:1" (its en
 "s3:0" / "s3:1" (its ends), "v4:PX,PY" (pixel PX,PY of your view v4; in trace and snap its depth is the middle of the vessel
 under that pixel).
 Worker commands:
-- claim [BLOCK]: take the next open block (or the named one); one block at a time.
+- claim [BLOCK]: take your block; a session works on one block only and cannot claim another.
 - view --block B | --centre POINT [--normal z|y|x|a,b,c] [--width UM] [--height UM] [--thickness UM] [--tiles N]
   [--channels sma,endomucin] [--marks auto|all|none|c3,c9] [--no-traces] [--outline]: render a labelled view
   (at most 12 marks by default: open ends cyan, then candidates, blob-like ones red; traces orange/yellow; block cell
   blue; the output names the candidates left unmarked). view --block B alone shows the whole block in 6 depth tiles.
 - candidates [--disposition pending|accepted|dismissed] [--offset N]: the block's candidates (id, channel, length,
-  along_z, point; faint ones marked: trace those with --faint; network lines carry "prominence", and
-  "low_contrast" when the line does not stand out from bright tissue around it), tubes first, longest first; at
+  along_z, point; faint ones marked: trace those with --faint; network lines carry "prominence", "low_contrast"
+  when the line does not stand out from bright tissue around it, and "width_um", the width of the bright
+  structure the line lies in: a tube of its own reads 8 to 27), tubes first, longest first; at
   most 24 per answer ("total" says how many there are: decide the ones shown, then call it again).
 - look c12 [c15 c18 c20]: up to 4 candidates in one picture, each from above and from the side (200 to 500 um wide,
   growing with the candidate; the slab from above spans the candidate's depth, 40 to 150 um; one grey window for all
@@ -85,15 +87,19 @@ Worker commands:
   go with --faint). A path leaving your block is cut at its face; cut_at_block_face says which end to mark
   leaves_block. A path leaving the nerve is cut too; cut_at_nerve says which end to close with leaves_nerve.
 - adopt c12 [c15 c18 c20]: up to 4 candidates; each candidate's own centre line becomes a proposed segment,
-  measured, warned about and cut like a trace. Output: per candidate its segment id, measures and warnings, and
-  one picture with the evidence of each. Then accept or reject every one of the segments. When you accept an
+  measured, warned about and cut like a trace. Output: per candidate its segment id, one line of measures,
+  warnings if any (--full gives every number), and one picture with the evidence of each. Then accept or reject
+  every one of the segments. A segment whose line is low_contrast or lies in a structure over 30 um wide is
+  accepted only after two thin views of your own without traces (the refusal gives the commands). When you accept an
   adopted segment its candidate is done, and its ends are joined to the accepted segments it meets at a branch
   point ("joined" lists them; "join_refused" says which were not and why).
 - accept SEGMENT --class artery|vein|capillary|lymphatic|unknown --confidence high|medium|low --note TEXT
   [--candidates c1,c2] [--evidence v3,v7]: accept a traced segment; the listed candidates become part of it. A trace
   with warnings is accepted only with --confidence low and a note saying why the warning is wrong.
-- reject SEGMENT --note TEXT [--dismiss]: reject a traced or adopted segment; --dismiss (adopted segments only)
-  also dismisses its candidate with the note as the reason, when there is no tube there at all.
+- reject SEGMENT --note TEXT [--dismiss] [--replaced-by SEGMENT | --withdraw-confirmed]: reject a traced or
+  adopted segment; --dismiss (adopted segments only) also dismisses its candidate with the note as the reason,
+  when there is no tube there at all. A segment a review confirmed is rejected only with --replaced-by (your new
+  trace on the same place) or --withdraw-confirmed and a note saying why it is no vessel.
 - dismiss CANDIDATE [CANDIDATE ...] --reason TEXT: dismiss candidates that are no vessel (say why).
 - end s3:1 --state joined --other SEGMENT | --state leaves_block | --state closed --reason
   fades|leaves_volume|leaves_nerve|image_edge|too_thin [--note TEXT]: settle an end of an accepted segment.

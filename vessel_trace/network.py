@@ -29,7 +29,8 @@ Made for the endomucin mesh, where the block threshold of geometry.candidates fi
    the other anywhere along it) shorter than min_length_um in total is dropped as a speck, and all pieces of longer
    groups are kept, whatever their own length. A kept piece without a band of its own in bright surroundings
    (inside a wide bright patch or along its edge: CONTRAST_REACH_UM, CONTRAST_PROMINENCE, CONTRAST_SURROUND) is
-   flagged "low_contrast", not dropped.
+   flagged "low_contrast", not dropped. Every piece carries the width of the bright structure across it
+   ("width_um", WIDTH_REACH_UM, WIDTH_FAR_UM) as a description.
 
 Coordinates follow geometry: arrays (z, y, x), points (x, y, z) in um, origin = um position of voxel [0, 0, 0].
 """
@@ -94,6 +95,17 @@ LINE_STEP_UM = 3.0  # step of the returned lines
 CONTRAST_REACH_UM = 25.0
 CONTRAST_PROMINENCE = 5.0
 CONTRAST_SURROUND = 2.0
+# "width_um": the median along the line of the width of the bright structure across it, in the horizontal plane:
+# per line point, the run of the across-profile (out to WIDTH_REACH_UM on each side, 1.5 um steps) that contains the
+# line and stays above half of (line - far background), far background = the lower of the medians of the profile from
+# WIDTH_FAR_UM to WIDTH_REACH_UM on the two sides (one side when the other leaves the block; None when both do). A
+# description, not a filter. Measured on the first-pass verdicts of pilot6 (249 adopted lines, five interior blocks):
+# median 19.5 um (p90 27) for confirmed lines, 25.5 for uncertain, 30 for rejected; fitted on four blocks and tested
+# on the fifth, "over 30 um" chose 30 in every fold and caught 25 of 52 rejected and 29 of 115 uncertain lines at a cost
+# of 1 of 48 confirmed. It is not a flag because a real tube beside a bright band or at a junction reads wide too: both
+# dismissed lines the verifiers called real tubes read 33 and 48 um, and two confirmed lines 35 and 36 um.
+WIDTH_REACH_UM = 80.0
+WIDTH_FAR_UM = 50.0
 SMOOTH_POINTS = 2.0  # Gaussian smoothing (points) of a track; without it steps of one filter voxel (5.4 um) in z made
 # half of the mesh lines steep somewhere
 GRID_UM = 60.0  # grid line: a stretch this long that runs straight (within GRID_OFF_UM) within GRID_DEG of the x or y
@@ -334,7 +346,9 @@ def network(
         geometry.radius, None where it cannot be measured), "network" (True), "prominence" (median along the line of
         its height over the base, see the comment at CONTRAST_PROMINENCE, in pixel-noise standard deviations, one
         decimal; None where it cannot be measured) and "low_contrast" (no band of its own in bright surroundings: a
-        warning, the piece is kept). Longest first, plain Python types.
+        warning, the piece is kept) and "width_um" (median width of the bright structure across the line at half
+        height, see WIDTH_REACH_UM; one decimal; None where no far background lies in the block; a description,
+        never a filter). Longest first, plain Python types.
 
     Raises:
         ValueError: If the image is not 3D or the spacing not isotropic.
@@ -441,6 +455,8 @@ def network(
     pixel_noise = max(1.4826 * float(np.median(np.abs(image - smooth))), 1e-6)
     dark = float(np.percentile(smooth, 20))  # the block's dark level
     reach = np.arange(3.0, CONTRAST_REACH_UM + 1e-9, 1.5)  # um out from the line on each side
+    across = np.arange(-WIDTH_REACH_UM, WIDTH_REACH_UM + 1e-9, 1.5)  # um across the line (width_um)
+    centre = len(across) // 2
     found = []
     for points, meets, is_steep in zip(pieces, meeting(pieces), steep, strict=True):
         arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
@@ -481,6 +497,24 @@ def network(
                 np.nanmedian(above) < CONTRAST_PROMINENCE * pixel_noise
                 and np.nanmedian(base) - dark > CONTRAST_SURROUND * pixel_noise
             )
+            # width of the bright structure across the line: the run above half height that holds the line
+            profile = g._sample(smooth, origin, s, points[:, None] + across[None, :, None] * level[:, None])
+            outer = np.abs(across) >= WIDTH_FAR_UM
+            far = np.fmin(
+                np.nanmedian(profile[:, outer & (across < 0)], 1), np.nanmedian(profile[:, outer & (across > 0)], 1)
+            )
+            widths = []
+            for row, low in zip(profile, far + 0.5 * (profile[:, centre] - far), strict=True):
+                if not np.isfinite(low):
+                    continue
+                above_half = np.nan_to_num(row, nan=-np.inf) >= low
+                if not above_half[centre]:
+                    widths.append(0.0)
+                    continue
+                left = np.argmin(above_half[centre::-1]) if not above_half[: centre + 1].all() else centre + 1
+                right = np.argmin(above_half[centre:]) if not above_half[centre:].all() else len(across) - centre
+                widths.append((left + right - 1) * 1.5)
+            width = round(float(np.median(widths)), 1) if widths else None
         found.append(
             {
                 "point": tuple(float(np.interp(arc[-1] / 2, arc, points[:, k])) for k in range(3)),
@@ -499,6 +533,7 @@ def network(
                 "network": True,
                 "prominence": prominence,
                 "low_contrast": low_contrast,
+                "width_um": width,
             }
         )
     return found

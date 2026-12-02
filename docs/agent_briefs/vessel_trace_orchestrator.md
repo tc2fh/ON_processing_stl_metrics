@@ -76,6 +76,15 @@ teammate name and job id, and your scratch folder.
    is cut (`cut_at_nerve`) and closed with `leaves_nerve`. A block with some hundreds of candidates needs more
    sessions: the limit of 6 sessions per block does not apply to it, go on while every session makes progress
    (candidates decided per session) and tell the lead when one stops making progress.
+   Since the third batch (2026-12-01): network candidates carry `prominence` and, when the line does not stand out
+   from bright tissue around it, `low_contrast` (a warning in the worker's `adopt` answer; such a segment is
+   accepted only with confidence low and a note). In the third batch one dense block had 92 accepted lines of
+   which 25 were confirmed; the flag is there to cut that, and whether it does is the main question of this round.
+   Every closing reason is checked by the tool (`fades` and `too_thin` are refused while the tube or another
+   candidate goes on, until the worker has made a view that holds the end; `image_edge` and `leaves_volume` only at
+   the image's face; `leaves_nerve` only outside the labelled nerve), so a worker can no longer close many ends in
+   one pass: ends cost more calls now, count them. A closed loop comes as two candidates that meet each other at
+   both ends. Evidence pictures show only the 15 um around the line's own depth in their two top panels.
 2. Start a worker session on B. When it ends, read its JSON and its digest, and `vt summary --block B`:
    - finished and the block is `traced`: go on to step 3;
    - work left (time limit, the model stopped early, or it reports being stuck): start another session for the same
@@ -91,7 +100,12 @@ teammate name and job id, and your scratch folder.
    for each of up to two dismissed `along_z` candidates, and in blocks that hold hand-traced vessels up to two
    `--truth`. A refusal ("no uncovered piece", "no measurable copy", "not known to be false") is normal: try
    another source or go on. Write down the control ids in your scratch folder, never in a message to the verifier.
-   A block whose worker accepted nothing gets no control.
+   A block whose worker accepted nothing gets no control. Keep to these numbers (the third batch planted three
+   shifts in two blocks). Since the third batch a control passes through the same cut at the block's work box and
+   at the nerve as a worker's line and is refused when less than 40 um of it remains ("the control line is only N
+   um long inside block B"): take another source. A `--truth` refusal that says the piece lies in a wide vessel
+   whose body has holes is a known limit of the tools: take another piece, and note the block as having no true
+   control if none can be planted.
 4. Tell the verifier (SendMessage to its teammate name): "Block B is ready for review." Nothing else. Wait for its
    report; while waiting, run the next block's worker.
 5. When the verifier has finished the block (`vt blocks list --status reviewed`): `vt control report --block B`.
@@ -135,7 +149,11 @@ how many candidates it dismissed and how (one by one after a look, or in groups)
 by hand, the joins the tool made at branch points and the joins it refused, the verifier's verdicts on adopted
 segments against hand-traced ones, the repairs it asked for on adopted lines, the tool calls and minutes per
 decided candidate, and whether the worker read the four-candidate `adopt` picture correctly (compare three of its
-accept or reject notes with the picture yourself); and in
+accept or reject notes with the picture yourself); for the `low_contrast` flag: how many candidates of the block
+carried it, how many of those the worker adopted, accepted, rejected and dismissed, and the verifier's verdicts on
+the accepted ones against the accepted unflagged ones (in the first pass, before any rework); for the ends: how many
+closes were refused per reason, what the worker did after a refusal (continued, adopted, joined, looked and closed
+again, or tried another reason), and the calls spent on ends; and in
 two or three sentences how the local model behaved: what it did well, where it wasted steps, what it got wrong. Give
 paths of the evidence pictures of three verified segments and of every disputed item, so the lead can look.
 Report to the lead after the first block is through every step (so that mistakes in the procedure are caught early),

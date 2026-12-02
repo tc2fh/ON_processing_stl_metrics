@@ -14,6 +14,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -542,7 +543,7 @@ def test_blind_review_and_controls(project: Path, monkeypatch: pytest.MonkeyPatc
     controls = {truth["segment"], shift["segment"], blob["segment"]}
     with contextlib.closing(sqlite3.connect(project / "traces.sqlite")) as db:
         notes = [db.execute("select note from segments where id = ?", (c,)).fetchone()[0] for c in sorted(controls)]
-    assert len(set(notes)) == 3 and all(" band along " in n for n in notes)  # no stock note that marks a control
+    assert notes == ["tube"] * 3  # the block worker's own note of the channel, not a template that marks a control
     assert {s["id"] for s in listed["segments"]} == {seg} | controls
     assert all(set(s) == {"id", "channel", "block", "ends", "length_um", "n_points"} for s in listed["segments"])
     chosen = listed["dismissed_candidates"]
@@ -608,11 +609,7 @@ def test_blind_review_and_controls(project: Path, monkeypatch: pytest.MonkeyPatc
     assert sorted(evidence) == ["images", "segment"]  # as for the controls below
     assert Path(evidence["images"][0]) == project / "views" / "v1" / f"{seg}_evidence.png"
     ok(project, "verifier", "v1", "review", "verdict", seg, "--verdict", "confirmed")
-    revealed = ok(project, "verifier", "v1", "review", "reveal", seg)
-    assert revealed["class"] == "artery" and revealed["note"] == "tube" and len(revealed["evidence"]) == 1
-    assert revealed["warnings"] == [] and revealed["measures"]["in_body_share"] == 1.0 and revealed["radius_um"]["max"]
-
-    assert Path(revealed["evidence"][0]).is_file()
+    assert "judge all 4 segments of block" in refused(project, "verifier", "v1", "review", "reveal", seg)  # 3 left
     assert "needs a reason" in refused(project, "verifier", "v1", "review", "verdict", shift["segment"], "--verdict",
                                        "rejected")  # fmt: skip
     for planted in controls:  # before a verdict every segment's evidence answer is the same: pictures only
@@ -620,11 +617,15 @@ def test_blind_review_and_controls(project: Path, monkeypatch: pytest.MonkeyPatc
     ok(project, "verifier", "v1", "review", "verdict", truth["segment"], "--verdict", "confirmed")
     shown_ends = ok(project, "verifier", "v1", "review", "evidence", truth["segment"])["ends"]  # like a worker's closed
     assert [e.split(" ", 1)[1].startswith("closed (") for e in shown_ends] == [True, True]
+    for false in (shift["segment"], blob["segment"]):
+        ok(project, "verifier", "v1", "review", "verdict", false, "--verdict", "rejected", "--reason", "no tube")
+    revealed = ok(project, "verifier", "v1", "review", "reveal", seg)  # every segment judged: reveals open
+    assert revealed["class"] == "artery" and revealed["note"] == "tube" and len(revealed["evidence"]) == 1
+    assert revealed["warnings"] == [] and revealed["measures"]["in_body_share"] == 1.0 and revealed["radius_um"]["max"]
+    assert Path(revealed["evidence"][0]).is_file()
     planted = ok(project, "verifier", "v1", "review", "reveal", truth["segment"])  # it looks like the worker's own
     assert (planted["class"], planted["confidence"]) == ("artery", "high") and planted["note"]
     assert Path(planted["evidence"][0]) == project / "views" / "w1" / f"{truth['segment']}_evidence.png"
-    for false in (shift["segment"], blob["segment"]):
-        ok(project, "verifier", "v1", "review", "verdict", false, "--verdict", "rejected", "--reason", "no tube")
     shown = ok(project, "verifier", "v1", "review", "reveal", blob["segment"])
     assert "within 25 degrees of z" in " ".join(shown["warnings"])  # the numbers only after the verdict
     second = ok(project, "verifier", "v1", "review", "verdict", blob["segment"], "--verdict", "confirmed")
@@ -712,6 +713,8 @@ def test_true_control_refusals(project: Path, monkeypatch: pytest.MonkeyPatch) -
         patch.setattr(geometry, "path", holed)
         message = refused(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--truth")
     assert "lies in a wide vessel whose body has holes (known limit" in message and "another block" in message
+    assert "pieces and halves tried" in message
+
     monkeypatch.setattr(cli, "alerts", lambda measures: [])
     original = geometry.path
 
@@ -723,6 +726,14 @@ def test_true_control_refusals(project: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(geometry, "path", aside)
     message = refused(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--truth")
     assert "the trace leaves the hand-traced line (by" in message and "radius is 5.0 um" in message
+    monkeypatch.setattr(
+        geometry, "path", original
+    )  # a piece refused as a whole (here: everything over 60 um "turns back") gives its halves a chance
+    monkeypatch.setattr(cli, "alerts", lambda measures, rework=False: ["The path turns back on itself."]
+                        if measures["length_um"] > 60 else [])  # fmt: skip
+    planted = ok(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--truth")
+    assert "half" in planted["source"] and "of the pieces tried" in planted["source"]
+    assert 40.0 <= planted["measures"]["length_um"] <= 60.0
 
 
 def test_shifted_control_must_be_off_every_vessel(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1378,7 +1389,7 @@ def test_adopt_and_the_joins_at_a_t(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         mixed = ok(folder, "worker", "w1", "adopt", a, b)["segments"]
     assert mixed[0]["segment"] is None and "no measurable tube" in mixed[0]["refused"] and mixed[1]["segment"]
     ok(folder, "worker", "w1", "reject", mixed[1]["segment"], "--note", "test")
-    adopted = ok(folder, "worker", "w1", "adopt", a, b)
+    adopted = ok(folder, "worker", "w1", "adopt", a, b, "--full")
     (row_a, row_b) = adopted["segments"]
     assert (row_a["candidate"], row_b["candidate"]) == (a, b) and row_a["cut_at_block_face"]  # A runs on to x 160
     assert row_b["measures"]["in_body_share"] > 0.9 and row_b["warnings"] == []
@@ -1393,7 +1404,7 @@ def test_adopt_and_the_joins_at_a_t(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     with monkeypatch.context() as patch:  # B as a network candidate: measured on the faint body along its line
         patch.setattr(Store, "candidates", lambda self, *args: [c | ({"network": True} if c["id"] == b else {})
                                                                 for c in plain(self, *args)])  # fmt: skip
-        network = ok(folder, "worker", "w1", "adopt", b)["segments"][0]
+        network = ok(folder, "worker", "w1", "adopt", b, "--full")["segments"][0]
     assert network["measures"]["faint"] and network["measures"]["in_body_share"] > 0.9
     ok(folder, "worker", "w1", "reject", network["segment"], "--note", "try again")
     again = ok(folder, "worker", "w1", "adopt", b)["segments"][0]  # still pending after the rejects
@@ -1405,32 +1416,6 @@ def test_adopt_and_the_joins_at_a_t(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert second["candidates_accepted"] == [b]
     assert [(j["end"], j["other"]) for j in second["joined"]] == [(f"{again['segment']}:0", row_a["segment"])]
     assert "is accepted; only a pending candidate is adopted" in refused(folder, "worker", "w1", "adopt", a)
-
-
-def test_faint_evidence_window(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The evidence of a faint line takes its grey window from the line's own surroundings: for a line in background
-    near bright tube B the top of the window falls far below the box's (where B sets it), and a faint line on a tube
-    keeps a top near the tube's brightness."""
-    from PIL import ImageDraw
-
-    from vessel_trace.volume import Project
-
-    texts = []
-    draw_text = ImageDraw.ImageDraw.text
-    monkeypatch.setattr(ImageDraw.ImageDraw, "text", lambda self, xy, text, *a, **k: texts.append(str(text))
-                        or draw_text(self, xy, text, *a, **k))  # fmt: skip
-
-    def top(points: list[list[float]], faint: bool) -> float:
-        """The window top the evidence of a line states in its header."""
-        texts.clear()
-        line = np.array(points, float)
-        cli.evidence(Project(project), "sma", line, np.full(len(line), 5.0), 0, project / "w.png", "w", faint)
-        return float(cli.re.search(r"window [\d.-]+-([\d.]+)", next(t for t in texts if "window" in t))[1])
-
-    beside = [[10.0, 15.0, 105.0], [30.0, 15.0, 105.0], [50.0, 15.0, 105.0]]  # 32 um and more from tube B
-    assert top(beside, True) < 0.5 * top(beside, False)
-    on_a = [[20.0, 40.0, 50.0], [50.0, 40.0, 50.0], [80.0, 40.0, 50.0]]
-    assert 0.5 * BRIGHT < top(on_a, True) < 1.3 * BRIGHT  # the blurred tube peaks well under BRIGHT
 
 
 def test_network_generator_per_channel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1533,23 +1518,24 @@ def test_worker_candidates_in_pages(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert {c["id"] for c in after["candidates"]} == {c["id"] for c in rest["candidates"]} and "more" not in after
 
 
-def test_low_contrast_network_pieces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A network piece flagged low_contrast (vessel_trace.network, here a stand-in on sma) shows its prominence in the
-    worker's rows, warns in the adopt answer and, for the verifier, in `review reveal` after its verdict; before the
-    verdict `review evidence` of the warned and the plain segment answer the same keys (pictures only)."""
+def stand_in_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[dict]) -> tuple[Path, dict]:
+    """A claimed block whose sma network candidates come from a stand-in for vessel_trace.network: tube A along x and
+    tube B along y, with the keys of `flags` (one dict per tube: prominence, low_contrast, width_um).
+
+    Returns:
+        The project folder and the worker's sma candidate rows {id: row}.
+    """
     import types
 
     import vessel_trace
 
     def pieces(image: np.ndarray, origin: np.ndarray, spacing: np.ndarray, **options: float) -> list[dict]:
-        """Tube A in the cell as a low-contrast piece, tube B as a clear one."""
-        found = []
-        for line, low in (([[x, 40.0, 50.0] for x in np.arange(10.0, 95.1, 5.0)], True),
-                          ([[70.0, y, 80.0] for y in np.arange(10.0, 90.1, 5.0)], False)):  # fmt: skip
-            found.append({"point": line[len(line) // 2], "ends": [line[0], line[-1]], "line": line,
-                          "length_um": 80.0, "along_z": False, "axis": [1.0, 0.0, 0.0], "network": True,
-                          "meets": [[], []], "prominence": 3.1 if low else 12.4, "low_contrast": low})  # fmt: skip
-        return found
+        """Tube A and tube B as network pieces with the given keys."""
+        lines = ([[x, 40.0, 50.0] for x in np.arange(10.0, 95.1, 5.0)],
+                 [[70.0, y, 80.0] for y in np.arange(10.0, 90.1, 5.0)])  # fmt: skip
+        return [{"point": line[len(line) // 2], "ends": [line[0], line[-1]], "line": line, "length_um": 80.0,
+                 "along_z": False, "axis": [1.0, 0.0, 0.0], "network": True, "meets": [[], []]} | keys
+                for line, keys in zip(lines, flags, strict=True)]  # fmt: skip
 
     fake = types.ModuleType("vessel_trace.network")
     fake.network = pieces
@@ -1564,17 +1550,73 @@ def test_low_contrast_network_pieces(tmp_path: Path, monkeypatch: pytest.MonkeyP
     ok(folder, "orchestrator", "o1", "blocks", "make", "--labels", "2,3")
     ok(folder, "orchestrator", "o1", "prepare", BLOCK, "--percentile", "97")
     ok(folder, "worker", "w1", "claim")
-    rows = {c["id"]: c for c in ok(folder, "worker", "w1", "candidates")["candidates"] if c["channel"] == "sma"}
+    return folder, {c["id"]: c for c in ok(folder, "worker", "w1", "candidates")["candidates"] if c["channel"] == "sma"}
+
+
+def look_thin(folder: Path, message: str) -> None:
+    """Run the thin views an accept refusal asks for (the `view ...` commands quoted in it).
+
+    Args:
+        folder: Project folder.
+        message: The refusal.
+    """
+    for command in re.findall(r"`(view [^`]+)`", message):
+        ok(folder, "worker", "w1", *command.split())
+
+
+def test_wide_or_low_contrast_lines_need_thin_views(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Item 107: `candidates` and `adopt` show width_um; a line over 30 um wide (or low_contrast) warns in the adopt
+    answer, and its accept is refused until the worker made, after the adopt, a thin view from above and one from the
+    side without traces that hold the segment; then it is accepted with the worker's own confidence."""
+    folder, rows = stand_in_network(tmp_path, monkeypatch, [
+        {"prominence": 12.4, "low_contrast": False, "width_um": 45.0},
+        {"prominence": 12.4, "low_contrast": False, "width_um": 12.0},
+    ])  # fmt: skip
+    wide = next(c for c in rows.values() if c.get("width_um") == 45.0)
+    plain = next(c for c in rows.values() if c.get("width_um") == 12.0)
+    adopted = {r["candidate"]: r for r in ok(folder, "worker", "w1", "adopt", wide["id"], plain["id"])["segments"]}
+    warning = (
+        "lies in a bright structure about 45 um wide: accept only if your own thin views show a band of its own with a "
+        "dark margin on both sides"
+    )
+    assert any(warning in w for w in adopted[wide["id"]]["warnings"])
+    assert "bright structure" not in " ".join(adopted[plain["id"]].get("warnings", []))
+    assert "wide" in adopted[wide["id"]]["line"]
+    seg = adopted[wide["id"]]["segment"]
+    accept = ("accept", seg, "--class", "artery", "--confidence", "high", "--note", "a band of its own")
+    ok(folder, "worker", "w1", "view", "--centre", "50,40,50", "--normal", "z", "--thickness", "60")  # too thick
+    message = refused(folder, "worker", "w1", *accept)
+    assert message.startswith(f"{seg} lies in a bright structure about 45 um wide: before you accept it")
+    commands = re.findall(r"`(view [^`]+)`", message)
+    assert len(commands) == 2 and all("--thickness 25" in c and "--no-traces" in c for c in commands)
+    assert "--normal z" in commands[0] and "--normal y" in commands[1]
+    ok(folder, "worker", "w1", *commands[0].split())  # one of the two
+    assert "still missing: the view from the side" in refused(folder, "worker", "w1", *accept)
+    ok(folder, "worker", "w1", *commands[1].split())
+    assert ok(folder, "worker", "w1", *accept)["status"] == "accepted"  # its own confidence, high
+    other = adopted[plain["id"]]["segment"]
+    ok(folder, "worker", "w1", "accept", other, "--class", "vein", "--confidence", "high", "--note", "B")
+
+
+def test_low_contrast_network_pieces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A network piece flagged low_contrast (vessel_trace.network, here a stand-in on sma) shows its prominence in the
+    worker's rows, warns in the adopt answer and, for the verifier, in `review reveal` after its verdict; before the
+    verdict `review evidence` of the warned and the plain segment answer the same keys (pictures only)."""
+    folder, rows = stand_in_network(tmp_path, monkeypatch, [
+        {"prominence": 3.1, "low_contrast": True}, {"prominence": 12.4, "low_contrast": False},
+    ])  # fmt: skip
     low = next(c for c in rows.values() if c.get("low_contrast"))
     clear = next(c for c in rows.values() if not c.get("low_contrast"))
     assert (low["prominence"], clear["prominence"]) == (3.1, 12.4)
     adopted = {r["candidate"]: r for r in ok(folder, "worker", "w1", "adopt", low["id"], clear["id"])["segments"]}
     warning = "does not stand out from its surroundings (prominence 3.1; tubes read 6 to 24)"
     assert any(warning in w for w in adopted[low["id"]]["warnings"])
-    assert not any("stand out" in w for w in adopted[clear["id"]]["warnings"])
-    for row in adopted.values():
-        ok(folder, "worker", "w1", "accept", row["segment"], "--class", "artery", "--confidence", "low", "--note", "x")
+    assert not any("stand out" in w for w in adopted[clear["id"]].get("warnings", []))
     warned, plain = adopted[low["id"]]["segment"], adopted[clear["id"]]["segment"]
+    accept = ("--class", "artery", "--confidence", "low", "--note", "x")
+    look_thin(folder, refused(folder, "worker", "w1", "accept", warned, *accept))  # item 107: thin views first
+    for seg in (warned, plain):
+        ok(folder, "worker", "w1", "accept", seg, *accept)
     for end in (f"{warned}:0", f"{warned}:1", f"{plain}:0", f"{plain}:1"):
         close(folder, "w1", end)
     pending = [
@@ -1697,7 +1739,7 @@ def test_real_network_generator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     on_a = [c for c in found if segment_distance(np.array([c["point"]]), *tube)[0] < 3.0]
     assert on_a and all(c["network"] and len(c["meets"]) == 2 for c in on_a)
     ok(folder, "worker", "w1", "claim")
-    adopted = ok(folder, "worker", "w1", "adopt", on_a[0]["id"])["segments"][0]
+    adopted = ok(folder, "worker", "w1", "adopt", on_a[0]["id"], "--full")["segments"][0]
     assert adopted["measures"]["faint"] and adopted["measures"]["in_body_share"] > 0.8
     # reject --dismiss: the adopted line and its candidate go in one call; "uncertain" works as with dismiss
     gone = ok(folder, "worker", "w1", "reject", adopted["segment"], "--note", "uncertain: a chain of dots", "--dismiss")
@@ -1944,7 +1986,7 @@ def mixed(tmp_path_factory: pytest.TempPathFactory) -> dict:
     """
     root = tmp_path_factory.mktemp("mixed")
     shape, voxel = (30, 150, 150), np.array([2.0, 2.0, 4.0])
-    blob = (np.array([30.0, 170.0, 60.0]), np.array([4.0, 4.0, 30.0]))
+    blob = (np.array([30.0, 170.0, 60.0]), np.array([4.0, 4.0, 45.0]))  # a streak along z long enough for a candidate
     z, y, x = np.indices(shape)
     points = (np.stack([x, y, z], axis=-1).reshape(-1, 3) + 0.5) * voxel
     in_blob = (((points - blob[0]) / blob[1]) ** 2).sum(axis=1) <= 1
@@ -2058,6 +2100,9 @@ def test_controls_go_through_the_workers_cut(mixed: dict) -> None:
     assert set(mixed["controls"]) >= {"truth", "shift_C"}, (mixed["controls"], mixed["refusals"])
     # the copy of K, beside the block face, is cut there and then too short: not planted, rather than reaching out
     assert "is only" in mixed["refusals"].get("shift_K", "is only"), mixed["refusals"]
+    worker_notes = {lines[sid]["note"] for sid in mixed["worker"].values() if lines[sid]["channel"] == "sma"}
+    for sid in mixed["controls"].values():  # each control's note is one the worker wrote on an sma line
+        assert lines[sid]["note"] in worker_notes, (sid, lines[sid]["note"])
     for sid in [*mixed["worker"].values(), *mixed["controls"].values()]:
         points = lines[sid]["points"]
         beyond = float(np.max(np.maximum(low - points, points - high)))
@@ -2130,6 +2175,7 @@ def test_reveal_names_no_other_segment(mixed: dict, tmp_path: Path) -> None:
 
     for sid in [*mixed["worker"].values(), *mixed["controls"].values()]:
         ok(folder, "verifier", "v1", "review", "verdict", sid, "--verdict", "confirmed")
+    for sid in [*mixed["worker"].values(), *mixed["controls"].values()]:
         for answer in (ok(folder, "verifier", "v1", "review", "reveal", sid),
                        ok(folder, "verifier", "v1", "review", "evidence", sid)):  # fmt: skip
             named = set(cli.re.findall(r"\bs\d+\b", json.dumps(answer))) - {sid}
@@ -2162,11 +2208,25 @@ def test_blind_review_of_every_origin(mixed: dict, tmp_path: Path, monkeypatch: 
         assert sorted(before) == ["images", "segment"], (name, before)
         assert on_lattice(ok(folder, "verifier", "v1", "view", "--centre", f"{sid}:0", "--width", "60")["centre"])
     assert widths == [cli.VERIFIER_CUT_UM / 2] * len(everyone)
-    for name, sid in everyone.items():
+    assert "blob" in mixed["controls"], mixed["refusals"]  # every kind of control is here
+    revealed = {}
+    for sid in everyone.values():
         ok(folder, "verifier", "v1", "review", "verdict", sid, "--verdict", "confirmed")
-        for answer in (ok(folder, "verifier", "v1", "review", "reveal", sid),
-                       ok(folder, "verifier", "v1", "review", "evidence", sid)):  # fmt: skip
+    for name, sid in everyone.items():
+        revealed[name] = ok(folder, "verifier", "v1", "review", "reveal", sid)
+        for answer in (revealed[name], ok(folder, "verifier", "v1", "review", "evidence", sid)):
             assert not set(cli.re.findall(r"\bs\d+\b", json.dumps(answer))) - {sid}, (name, answer)
+    # after the verdict: the same keys for all, in the answer and in the measures it gives (by construction)
+    assert len({tuple(sorted(answer)) for answer in revealed.values()}) == 1, {
+        n: sorted(a) for n, a in revealed.items()
+    }
+    for name, answer in revealed.items():
+        assert {"faint", "overlap_share", "length_um", "radius_median_um"} <= set(answer["measures"]), name
+    # after the controls are retired, the verifier's own judged segments still answer alike (no error for a control)
+    ok(folder, "orchestrator", "o1", "control", "retire", BLOCK)
+    for name, sid in everyone.items():
+        assert sorted(ok(folder, "verifier", "v1", "review", "reveal", sid)) == sorted(revealed[name]), name
+        assert "segment" in ok(folder, "verifier", "v1", "review", "evidence", sid), name
 
 
 def test_joins_leave_set_and_cut_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2218,11 +2278,57 @@ def test_joins_leave_set_and_cut_ends(tmp_path: Path, monkeypatch: pytest.Monkey
         end = next(e for e in stored.ends(BLOCK) if e["id"] == f"{s_stem}:0")
     assert (end["state"], end["reason"]) == ("closed", "fades")
     ok(folder, "worker", "w1", "reject", s_bar, "--note", "make room for P")
-    s_piece = ok(folder, "worker", "w1", "adopt", piece)["segments"][0]
+    s_piece = ok(folder, "worker", "w1", "adopt", piece, "--full")["segments"][0]
     assert s_piece["cut_at_block_face"][0]["end"] == f"{s_piece['segment']}:0"
     accepted = ok(folder, "worker", "w1", "accept", s_piece["segment"], "--class", "artery", "--confidence", "low",
                   "--note", "P")  # fmt: skip
     assert "joined" not in accepted and "join_refused" not in accepted  # (b) its cut end is not the candidate's end
+
+
+def test_reveal_waits_for_every_segment_verdict(mixed: dict, tmp_path: Path) -> None:
+    """Item 100: `review reveal` (of a segment or a candidate) is refused until this verifier holds a current verdict
+    on every accepted segment `review list` gives it for the block, so no reveal can inform a first verdict."""
+    folder = tmp_path / "copy"
+    shutil.copytree(mixed["folder"], folder)
+    listed = [t["id"] for t in ok(folder, "verifier", "v1", "review", "list", "--block", BLOCK)["segments"]]
+    first, *rest = listed
+    ok(folder, "verifier", "v1", "review", "verdict", first, "--verdict", "confirmed")
+    message = refused(folder, "verifier", "v1", "review", "reveal", first)
+    assert message == (f"judge all {len(listed)} segments of block {BLOCK} first: {len(rest)} are left; `review list "
+                       f"--block {BLOCK}` shows them")  # fmt: skip
+    for sid in rest:
+        ok(folder, "verifier", "v1", "review", "verdict", sid, "--verdict", "rejected", "--reason", "x")
+    assert ok(folder, "verifier", "v1", "review", "reveal", first)["target"] == first
+    # the control report counts the verdict held at the first reveal; a change after it is listed, never scored
+    shifted = next(sid for name, sid in mixed["controls"].items() if name != "truth" and sid in rest)
+    # rejected above: a false control rightly rejected
+    ok(folder, "verifier", "v1", "review", "verdict", shifted, "--verdict", "confirmed")  # changed after the reveal
+    report = ok(folder, "orchestrator", "o1", "control", "report", "--block", BLOCK)["report"]["v1"]
+    false_first = first in [sid for name, sid in mixed["controls"].items() if name != "truth"]  # confirmed above
+    assert report["false_confirmed"] == int(false_first) and report["false_rejected"] >= 1  # the change not scored
+    assert {"id": shifted, "control": "false", "before": "rejected", "after": "confirmed"} in report[
+        "changed_after_reveal"
+    ]
+
+
+def test_evidence_of_a_block_has_one_window(mixed: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Item 102: the evidence pictures of the segments of one block and channel share one grey window, the block's
+    own (as the verifier's views of the block have it), so that a faint line looks faint beside a bright one; the
+    caption keeps the numbers."""
+    from PIL import ImageDraw
+
+    texts = []
+    draw_text = ImageDraw.ImageDraw.text
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", lambda self, xy, text, *a, **k: texts.append(str(text))
+                        or draw_text(self, xy, text, *a, **k))  # fmt: skip
+    windows = set()
+    for sid in [*mixed["worker"].values(), *mixed["controls"].values()]:
+        texts.clear()
+        ok(mixed["folder"], "verifier", "v2", "review", "evidence", sid)
+        header = next(t for t in texts if "| window " in t)
+        if "| sma |" in header:
+            windows.add(cli.re.search(r"window ([\d.-]+-[\d.]+)", header)[1])
+    assert len(windows) == 1, windows
 
 
 def test_reaccept_keeps_an_end_the_worker_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2389,6 +2495,86 @@ def test_every_closing_reason_answers_for_itself(tmp_path: Path) -> None:
     ok(folder, "worker", "w1", "end", f"{b}:1", "--state", "closed", "--reason", "leaves_nerve")  # y 60: outside
 
 
+def test_a_worker_session_stays_in_its_block(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Item 101: the runner fixes the session's block (VT_BLOCK): `claim` of another block is refused, `claim` alone
+    takes the session's block, `finish` says the session's work is done; the runner refuses a job without --block that
+    holds no block before pi starts."""
+    from vessel_trace import worker
+
+    with pytest.raises(ValueError, match="job w1 holds no block: give --block B"):
+        worker.run(project, "w1", None, 1.0, "")
+    monkeypatch.setenv("VT_BLOCK", BLOCK)
+    assert refused(project, "worker", "w1", "claim", "b1_0_0") == f"this session works on block {BLOCK} only"
+    assert ok(project, "worker", "w1", "claim")["block"] == BLOCK
+    pending = [
+        c["id"] for c in ok(project, "worker", "w1", "candidates", "--disposition", "pending", "--all")["candidates"]
+    ]
+    ok(project, "worker", "w1", "dismiss", *pending, "--reason", "not a tube")
+    done = ok(project, "worker", "w1", "finish", BLOCK, "--note", "nothing here")
+    assert done["next"] == f"this session's work is done: block {BLOCK} is finished; end the session"
+    assert refused(project, "worker", "w1", "claim", "b1_0_0") == f"this session works on block {BLOCK} only"
+
+
+def test_small_things_of_batch_four(project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Item 104: `--normal -0.6,0.7,0` without "="; `candidates --counts` and `summary --counts` give numbers only;
+    the orchestrator reads a verifier's list and reasons with `review list --as JOB` (read only); the adopt answer
+    is one line per segment, every number with --full."""
+    seg = work_block(project)["segment"]
+    shown = ok(project, "worker", "w2", "view", "--centre", "50,40,50", "--normal", "-0.6,0.7,0", "--width", "40")
+    assert np.allclose(
+        shown["normal"], np.array([-0.6, 0.7, 0.0]) / np.linalg.norm([-0.6, 0.7, 0.0]), atol=1e-3
+    )  # rounded in the answer
+    counted = ok(project, "orchestrator", "o1", "candidates", "--block", BLOCK, "--counts")
+    assert set(counted) == {"block", "counts", "total", "images"} and counted["counts"]["sma"]["dismissed"] >= 1
+    summary = ok(project, "orchestrator", "o1", "summary", "--block", BLOCK, "--counts")
+    assert all(isinstance(v, int) for v in summary["todo"].values())
+    sample(monkeypatch)
+    ok(project, "verifier", "v1", "review", "verdict", seg, "--verdict", "rejected", "--reason", "runs beside the tube")
+    read = ok(project, "orchestrator", "o1", "review", "list", "--block", BLOCK, "--as", "v1")
+    assert read["reviews"] == [{"target": seg, "verdict": "rejected", "reason": "runs beside the tube", "repair": "",
+                                "current": True}]  # fmt: skip
+    assert "orchestrator role only" in refused(project, "verifier", "v1", "review", "list", "--block", BLOCK, "--as",
+                                               "v1")  # fmt: skip
+    assert "no verifier job" in refused(project, "orchestrator", "o1", "review", "list", "--block", BLOCK, "--as", "w1")
+    (tmp_path / "tee").mkdir()
+    folder, _, b = tee_project(tmp_path / "tee", monkeypatch)
+    short = ok(folder, "worker", "w1", "adopt", b)["segments"][0]
+    assert set(short) <= {"candidate", "segment", "line", "warnings"} and " um long, radius " in short["line"]
+    ok(folder, "worker", "w1", "reject", short["segment"], "--note", "again with every number")
+    full = ok(folder, "worker", "w1", "adopt", b, "--full")["segments"][0]
+    assert {"measures", "radius_um", "ends", "n_points"} <= set(full)
+
+
+@pytest.mark.parametrize("way", ["replaced", "withdrawn"])
+def test_a_confirmed_vessel_is_not_lost_unseen(project: Path, monkeypatch: pytest.MonkeyPatch, way: str) -> None:
+    """Item 105: a segment a review confirmed (with a repair) is rejected in rework only with `--replaced-by sK`, an
+    accepted segment on the same place, or with `--withdraw-confirmed`; a withdrawal is counted in the worker's and
+    the orchestrator's summary."""
+    seg = work_block(project)["segment"]
+    a = known_candidates(project)["A"]["id"]
+    sample(monkeypatch)
+    ok(project, "verifier", "v1", "review", "verdict", seg, "--verdict", "confirmed", "--repair", "trace it on")
+    ok(project, "verifier", "v1", "review", "finish", BLOCK, "--note", "x")
+    ok(project, "orchestrator", "o1", "blocks", "reopen", BLOCK, "--note", f"repair {seg}")
+    ok(project, "worker", "w2", "claim", BLOCK)
+    message = refused(project, "worker", "w2", "reject", seg, "--note", "cannot retrace")
+    assert message.startswith(f"{seg} is confirmed by a review: reject it only with `--replaced-by sK`")
+    count = "confirmed by a review, then rejected by the worker"
+    if way == "replaced":
+        other = ok(project, "worker", "w2", "trace", "70,15,80", "70,90,80", "--channel", "sma")["segment"]  # tube B
+        ok(project, "worker", "w2", "accept", other, "--class", "vein", "--confidence", "low", "--note", "B")
+        message = refused(project, "worker", "w2", "reject", seg, "--note", "x", "--replaced-by", other)
+        assert "does not lie on the place" in message  # B is elsewhere
+        again = ok(project, "worker", "w2", "trace", f"{a}:0", A_END, "--channel", "sma")["segment"]
+        ok(project, "worker", "w2", "reject", seg, "--note", "retraced", "--replaced-by", again)
+        ok(project, "worker", "w2", "accept", again, "--class", "artery", "--confidence", "high", "--note", "A again")
+        assert count not in ok(project, "worker", "w2", "summary")["segments"]
+    else:
+        ok(project, "worker", "w2", "reject", seg, "--note", "a fold of the sheath", "--withdraw-confirmed")
+        assert ok(project, "worker", "w2", "summary")["segments"][count] == 1
+        assert ok(project, "orchestrator", "o1", "summary", "--block", BLOCK)["segments"][count] == 1
+
+
 def test_picture_sizes(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Evidence cuts are at least 120 um and 4 median radii across (at most 300 um), the side view of the evidence
     looks along x at a line that runs in y (along y otherwise); look's slab from above holds the candidate's z extent
@@ -2532,7 +2718,7 @@ def test_point_references_and_errors(project: Path, monkeypatch: pytest.MonkeyPa
         is None
     )
     assert "worker role" in refused(project, "verifier", "v1", "trace", f"{b}:0", f"{b}:1", "--channel", "sma")
-    assert "verifier role" in refused(project, "worker", "w1", "review", "list", "--block", BLOCK)
+    assert "verifier or orchestrator role" in refused(project, "worker", "w1", "review", "list", "--block", BLOCK)
     assert (
         ok(
             project,
