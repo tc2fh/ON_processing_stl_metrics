@@ -130,8 +130,8 @@ def test_elliptic_tube_gives_the_equal_area_radius_and_the_hydraulic_factor() ->
 
 def test_non_convex_cut_reads_low_where_the_rays_cannot_see_all_of_it() -> None:
     """A Cassini oval with a deep waist (the documented limit): from the centre the cut is star-shaped and the radius
-    exact; from 0.7 of the way out along one lobe the rays cannot see behind the waist and read 5 to 15 % low;
-    the exact cut in the chosen plane, which the script stores, is exact."""
+    exact; from 0.7 of the way out along one lobe the rays (the stored value) cannot see behind the waist and read
+    5 to 15 % low; the exact cut in the chosen plane (the audit column) is exact."""
     shape = 1.02  # a / c of the oval: the waist is about a fifth of the width
 
     def cassini(phi: np.ndarray) -> np.ndarray:
@@ -153,6 +153,30 @@ def test_non_convex_cut_reads_low_where_the_rays_cannot_see_all_of_it() -> None:
     point = np.array([*lobe[:2], 201.3])
     _, _, normal, _, _ = plane_radii(ncollpyde.Volume(mesh.vertices, mesh.faces, validate=False), point[None], 1000.0)
     assert abs(cut_radius(triangles, cKDTree(triangles.mean(axis=1)), point, normal[0], 40.0) / truth - 1) < 0.01
+
+
+def test_neighbour_merged_at_a_neck_is_left_out_by_the_rays_but_not_by_the_cut() -> None:
+    """Two parallel tubes of radius 10, 30 apart, joined along their length by a neck 0.5 wide; node on the axis of
+    the first. The stored (ray) radius is that tube's own; the audit cut holds both tubes and reads about sqrt(2) R."""
+    half = np.arcsin(0.25 / R)  # half the neck width seen from a tube axis
+    left = np.linspace(half, 2 * np.pi - half, 128)  # first tube, around from the top of the neck to its bottom
+    right = np.linspace(np.pi + half, 3 * np.pi - half, 128)  # second tube, around from the bottom of the neck
+    outline = np.vstack([R * np.column_stack([np.cos(left), np.sin(left)]),
+                         [30, 0] + R * np.column_stack([np.cos(right), np.sin(right)])])  # fmt: skip
+    k, z = len(outline), np.linspace(0.0, 400.0, 41)
+    vertices = np.concatenate([np.column_stack([outline, np.full(k, level)]) for level in z])
+    a = np.arange(len(z) - 1)[:, None] * k + np.arange(k)[None]
+    b = np.arange(len(z) - 1)[:, None] * k + (np.arange(k)[None] + 1) % k
+    faces = np.concatenate([np.stack([a, b, b + k], -1), np.stack([a, b + k, a + k], -1)]).reshape(-1, 3)
+    mesh = trimesh.Trimesh(vertices, faces)
+    mesh.fix_normals()
+    point = np.array([0.0, 0.0, 201.3])
+    volume = ncollpyde.Volume(mesh.vertices, mesh.faces, validate=False)
+    radius, _, normal, _, _ = plane_radii(volume, point[None], 1000.0)
+    assert abs(radius[0] / R - 1) < TOLERANCE
+    triangles = mesh.vertices[mesh.faces]
+    audit = cut_radius(triangles, cKDTree(triangles.mean(axis=1)), point, normal[0], 40.0)
+    assert audit > 1.35 * R
 
 
 def test_rough_tube_against_its_exact_cross_section() -> None:

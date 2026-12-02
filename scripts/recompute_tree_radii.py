@@ -13,11 +13,16 @@ star-shaped around the node, also when the node is off-centre or the cross-secti
 the smallest over the planes: a plane that is not perpendicular to the vessel cuts a larger section. The skeleton's
 own direction is not used, because it is often far off (on the hand-traced optic nerve tree the best plane is more
 than 25 degrees from it at a fifth of the nodes, and there the plane perpendicular to the skeleton cuts a strip
-along the vessel). The rays only choose the plane: the stored radius is the equal-area radius of the exact cut of the
-surface by that plane (chained through the mesh edges; the region holding the node, minus its holes), because rays
-see only the part of a cut that is star-shaped around the node and read low in a cut with a deep waist. Where no
-closed loop of the cut holds the node (a hole of the surface in that plane) the ray radius is kept; such nodes are
-counted, as are those where the two differ by more than 5 %.
+along the vessel).
+
+Audit. For every measured node the exact cut of the surface by the chosen plane (chained through the mesh edges; the
+region holding the node, minus its holes) is reported beside the stored ray radius, with the count of nodes where the
+two differ by more than 5 %. It is not stored, because a difference means one of two things. Mostly the rays are
+lower because a neighbouring vessel merges with the node's vessel in that plane at a narrow neck: the rays stop at the
+neck and read the vessel's own section, the cut takes both, so the rays are right (on the hand-traced tree this is
+all of the 90 differing nodes, up to a cut 5 times the ray radius). Rarely the cut itself is not star-shaped around
+the node (a deep waist with the node in one lobe): then the rays read up to 10 to 15 % low and the cut is right (3 of
+468 sampled nodes below 0.95; the running median of the pipeline takes most of it).
 
 A ray counts only when its first hit is an inside face of the surface (outward-wound normals); a ray that misses or
 skims a mesh edge is cast again, rotated by a milliradian. A plane with a ray that does not count is left out (the ray
@@ -346,23 +351,27 @@ def main(argv: list[str] | None = None) -> dict:
     edges = np.column_stack([child, tree_parent[child]])
     leaf = np.bincount(edges.ravel(), minlength=len(xyz)) == 1
 
-    def measure(path: Path) -> tuple[np.ndarray, ...]:
-        """plane_radii on the surface at path, plus the exact cut radius in each chosen plane (NaN at leaves).
+    def measure(path: Path, audit: bool = True) -> tuple[np.ndarray, ...]:
+        """plane_radii on the surface at path, plus the exact cut radius in each chosen plane (the audit).
 
         Args:
             path: The surface file.
+            audit: Also cut the surface exactly in each chosen plane.
 
         Returns:
-            The outputs of plane_radii followed by the (N,) exact cut radius in um.
+            The outputs of plane_radii followed by the (N,) exact cut radius in um (NaN at leaves, unmeasured nodes
+            and without audit).
         """
         mesh = trimesh.load(path, process=False, force="mesh")
         volume = ncollpyde.Volume(np.asarray(mesh.vertices), np.asarray(mesh.faces), validate=False)
         result = plane_radii(volume, xyz, float(np.linalg.norm(np.ptp(mesh.bounds, axis=0))))
         del volume
+        exact = np.full(len(xyz), np.nan)
+        if not audit:
+            return (*result, exact)
         triangles = np.asarray(mesh.vertices)[np.asarray(mesh.faces)]
         del mesh
         centres = cKDTree(triangles.mean(axis=1))
-        exact = np.full(len(xyz), np.nan)
         for i in np.flatnonzero(np.isfinite(result[0]) & ~leaf):
             exact[i] = cut_radius(triangles, centres, xyz[i], result[2][i], max(4 * result[0][i], 50.0))
         return (*result, exact)
@@ -370,9 +379,8 @@ def main(argv: list[str] | None = None) -> dict:
     ray, hydraulic, normal, skipped, inside_share, exact = measure(args.surface)
     compared = np.full(len(xyz), np.nan)
     if args.compare_surface:
-        compared_ray, *_, compared_exact = measure(args.compare_surface)
-        compared = np.where(np.isfinite(compared_exact), compared_exact, compared_ray)
-    measured = np.where(np.isfinite(exact), exact, ray)
+        compared = measure(args.compare_surface, audit=False)[0]
+    measured = ray
     known = np.isfinite(measured) & ~leaf
     if known.sum() < len(xyz) / 2:
         raise SystemExit(f"only {known.sum()} of {len(xyz)} nodes measurable: is {args.surface} wound inward?")
@@ -428,9 +436,9 @@ def main(argv: list[str] | None = None) -> dict:
     stats = lambda x: dict(zip((f"p{p}" for p in PERCENTILES), np.nanpercentile(x, PERCENTILES).round(4).tolist()))
     unmeasured = ~known & ~leaf
     report = {
-        "method": "plane through the node with the smallest ray equal-area radius sqrt(mean d^2) (normals over a"
-        " hemisphere); radius = equal-area radius of the exact cut in that plane (ray radius where no closed loop"
-        " holds the node); leaves and unmeasurable nodes interpolated along the tree; then"
+        "method": "smallest ray equal-area radius sqrt(mean d^2) over planes through the node (normals over a"
+        " hemisphere; the exact cut in the chosen plane is reported as an audit only); leaves and unmeasurable"
+        " nodes interpolated along the tree; then"
         " swc_to_netflow's running median and floor (see the docstring of scripts/recompute_tree_radii.py)",
         "inputs": {
             "tree": str(tree),
@@ -454,8 +462,8 @@ def main(argv: list[str] | None = None) -> dict:
             "filled_outside_surface": int((unmeasured & (inside_share < 0.5)).sum()),
             "filled_rays_leave_surface_in_every_plane": int((unmeasured & (inside_share >= 0.5)).sum()),
             "measured_with_planes_left_out": int((known & (skipped > 0)).sum()),
-            "measured_ray_radius_kept_no_closed_cut": int((known & ~np.isfinite(exact)).sum()),
-            "measured_exact_and_ray_differ_over_5_percent": int((known & (np.abs(ray / exact - 1) > 0.05)).sum()),
+            "audit_no_closed_cut_holds_the_node": int((known & ~np.isfinite(exact)).sum()),
+            "audit_ray_and_cut_differ_over_5_percent": int((known & (np.abs(ray / exact - 1) > 0.05)).sum()),
             "raised_to_minimum_old": old_report["raised_to_minimum"],
             "raised_to_minimum_new": new_report["raised_to_minimum"],
         },
