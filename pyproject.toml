@@ -50,3 +50,6 @@ members = [
     "greens_py",
     "netflow_py",
 ]
+
+[tool.ruff]
+line-length = 120
