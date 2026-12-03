@@ -30,6 +30,11 @@ Your prompt gives you: the project folder, your job id (role verifier) and the b
 - Faint straight lines exactly along x or y in a regular grid are an artefact of the microscope.
 - Other things that are not vessels: the bright edge of the nerve sheath seen as a sheet (a band in one view, a
   surface in the other), diffuse bright tissue without two edges.
+- Septa (owner's decision of 2026-12-02): inside the nerve the endomucin stain shows wide bright columns and
+  bands, 40 um and more across, in a lattice about 100 um apart. They are the walls of connective tissue
+  around the nerve fibre bundles, not vessels. A line that only runs inside one is `rejected` (reason:
+  septum). A vessel inside or along a septum counts when it shows as a narrow band of its own, brighter than
+  the septum, with a margin on both sides.
 
 ## Tools
 One command line, run from the repository `E:\LivingEye\processing_stl\ON_processing_stl_metrics` (Git Bash):
@@ -92,9 +97,9 @@ has the key `error` and says what to do. Point references: `x,y,z` in um, `c12` 
      line run in the middle of the band, or beside it or along one wall? (d) if it runs mostly along z: is it
      shorter than about 100 um and ending on both sides (a blob), or an unbroken band over 150 um or more (a vessel
      that climbs)? (e) is it one of the grid lines, or the edge of a sheet? (f) does the tube continue beyond the
-     stored ends (not a reason to reject, but say so)? (g) does the other vessel stain show it too (support, not a requirement)? (h) is the
-     same tube stored twice (another accepted trace on top of this one)? Then one of the two is a duplicate: reject
-     the shorter one and name the other.
+     stored ends (not a reason to reject, but say so)? (g) does the other vessel stain show it too (support, not a
+     requirement)? (h) is the same tube stored twice (another accepted trace on top of this one)? Then one of the
+     two is a duplicate: reject the shorter one and name the other.
    - Verdict. `confirmed`: a tube, and the line is on it. `rejected`: you can name what it is instead (blob, grid
      line, sheet edge, noise) or the line is clearly off the tube (beside it, doubling back, cutting a corner through
      dark tissue). `uncertain`: faint, too short to tell, or the signs disagree. The reason states what you saw, in

@@ -158,3 +158,20 @@ two or three sentences how the local model behaved: what it did well, where it w
 paths of the evidence pictures of three verified segments and of every disputed item, so the lead can look.
 Report to the lead after the first block is through every step (so that mistakes in the procedure are caught early),
 then at the end of the round. Messages under 500 words.
+
+Since the fourth batch (2026-12-02):
+- A worker session works on one block: start every session, also a continuation, with `--block B`. A session
+  without a block claims the next open one by itself (this happened once; that block's work was not counted).
+- While the model server is fragile (it ran out of graphics memory with 4 sessions on 2026-12-01): at most 3
+  worker sessions at a time, each at most 25 minutes; continue a block with a new session.
+- Take times from the store (first and last event of a job in a block), never from an agent's own report: agents
+  have no clock and their minutes were wrong by a factor of five and more.
+- For your records: `candidates --counts --block B`, `summary --counts`, and `review list --block B --as JOB`
+  (what a verifier has judged and what is left) give counts without the long lists.
+- A verifier's `confirmed` counts only with opened views of its own (see the verifier brief); check the view
+  folder of the verifier job before you report a block as verified.
+- Wide bright columns and bands in a lattice inside the nerve are septa, not vessels (owner, 2026-12-02); lines
+  on them are expected to be rejected, and a block of the nerve core may honestly end with few or no segments.
+- Network candidates carry `width_um`; accepting a line over 30 um wide or low in contrast needs two thin views
+  of the worker's own. Report per block how many accepts were refused for this and what the worker did next
+  (looked and accepted, looked and rejected, or gave up).

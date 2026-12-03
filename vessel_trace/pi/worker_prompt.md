@@ -66,6 +66,11 @@ never reason at length about many marks at once. If a view shows too much, make 
    it runs in the middle of one band in both projections and both straightened cuts show a band from edge to edge.
    Reject it when the line is on a blob, on a chain of separate dots, inside a wide bright patch without a band of
    its own, in noise, when it steps along z, or jumps from one tube to another.
+   Inside the nerve the endomucin stain also shows wide bright columns and bands, 40 um and more across, in
+   a lattice about 100 um apart. These are septa, the walls of connective tissue around the nerve fibre
+   bundles, not vessels: do not trace them, and reject a line that only runs inside one (note: septum). A
+   vessel can run inside or along a septum; it counts only when your thin views show it as a narrow band
+   of its own, brighter than the septum, with a margin on both sides.
    The answer gives one short line per segment (length, radius, share in the vessel body) and warnings only when
    there are any. All pictures of a block use one brightness scale: a faint line looks faint, and a very bright
    vessel may be plain white.

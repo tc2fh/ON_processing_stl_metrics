@@ -795,3 +795,20 @@ height), table.py and cure_table.py (the before / after tables), and the picture
   mind.
 - The tracing package is committed on the branch `netflow-oxygen-solvers`.
 - The work on wide vessels stays parked ("Known limit: wide vessels" above).
+
+## Owner decisions of 2026-12-02
+
+- The wide bright columns and bands of the endomucin stain inside the nerve (40 um and more across, a lattice about
+  100 um apart, seen in the core and gap blocks of the fourth batch) are septa around the nerve fibre bundles, not
+  vessels. They are not traced; a vessel inside or along one counts when it shows as a band of its own. The worker
+  prompt and the verifier brief say so.
+- The owner labels a set of 40 lines of the fourth batch (vessel / vessel but the line is partly off / not a vessel
+  / cannot tell). The set mixes lines the agents confirmed, doubted and rejected, four dismissed candidates the
+  verifier took for real, two worker lines on the hand tree, one true and one false control; the page shows them
+  in random order without the agents' verdicts. The labels are the standard against which the worker's and the
+  verifier's errors inside the nerve are counted.
+- A fifth pilot batch waits for these labels.
+- Tree radii: the recomputed radii are adopted, with the boundary flows recomputed from them. With the final rule
+  of `scripts/recompute_tree_radii.py` (2026-12-03: each segment stores the mean radius along it; tips from
+  measured nodes) the inflow is 9,806 nl/min in place of 15,704. The mass of nodes above 150 um radius stays in
+  the tree and is flagged in the report.
