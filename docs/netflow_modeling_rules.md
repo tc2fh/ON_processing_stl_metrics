@@ -49,7 +49,7 @@ Files: `Harvard_Manual_Optic_decimated_1mfaces/netflow_largest_tree/`.
 | 3 | Radius cleaning | Running median over 5 consecutive nodes along each branch, then a floor of 6 um | our choice | none found (6 um is one voxel of the acquisition) |
 | 4 | Segment diameter | Sum of the two end-node cleaned radii (twice their mean) | our choice | none |
 | 5 | Tip diameter | For a terminal tip, twice the median raw radius over its whole terminal branch (excluding the branch point), and at least twice the radius floor of rule 3 | our choice | none found |
-| 6 | Inlet location | The terminal tip with the largest x (proximal side of the image) | test assumption | project owner |
+| 6 | Inlet location | The terminal tip with the largest x (proximal side of the image) | confirmed by the owner on 2026-12-03 | project owner |
 | 7 | Inlet magnitude | Mean velocity 3.4 cm/s, converted to flow with the inlet tip diameter | derived | [1], [2] |
 | 8 | Outlets | Every other terminal tip is an outlet | test assumption | project owner |
 | 9 | Outlet flow division | Inflow divided among outlets in proportion to tip diameter cubed (Murray's law) | cited | [6], [8], [9] |
