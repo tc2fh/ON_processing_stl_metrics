@@ -3,6 +3,7 @@ vessel_trace/score.py, checked against known geometry on small synthetic records
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import sqlite3
@@ -20,6 +21,7 @@ from vessel_trace.score import _within_reach, clip_pieces, score
 from vessel_trace.store import Store
 
 REPO = Path(__file__).resolve().parents[1]
+SHIPPED_CHAIN_MIN_UM = store_module.CHAIN_MIN_UM
 TREE = REPO / "Harvard_Manual_Optic_decimated_1mfaces" / "netflow_largest_tree"
 JOBS = {"orch": "orchestrator", "w1": "worker", "w2": "worker", "w3": "worker", "v1": "verifier", "v2": "verifier"}
 
@@ -42,6 +44,31 @@ def new_store(folder: Path, mask: np.ndarray, size_um: float = 50.0, overlap_um:
         s.register_job(job, role)
     s.make_blocks("orch", mask, (10.0, 10.0, 10.0), (3,), size_um, overlap_um)
     return s
+
+
+@pytest.fixture(autouse=True)
+def short_chains_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let every chain count (CHAIN_MIN_UM 1 um) in the tests of other rules, which use short segments; the tests of
+    the chain rule ask for `chain_rule` and get the real 200 um.
+
+    Args:
+        monkeypatch: pytest monkeypatch.
+    """
+    monkeypatch.setattr(store_module, "CHAIN_MIN_UM", 1.0)
+
+
+@pytest.fixture
+def chain_rule(monkeypatch: pytest.MonkeyPatch) -> float:
+    """The real chain rule (CHAIN_MIN_UM as shipped) for the tests that are about it.
+
+    Args:
+        monkeypatch: pytest monkeypatch.
+
+    Returns:
+        The minimum chain length in um.
+    """
+    monkeypatch.setattr(store_module, "CHAIN_MIN_UM", SHIPPED_CHAIN_MIN_UM)
+    return SHIPPED_CHAIN_MIN_UM
 
 
 @pytest.fixture
@@ -223,7 +250,7 @@ def test_jobs_have_fixed_roles_and_strict_ids(store: Store) -> None:
         store.add_candidates("w1", "b0_1_0", "sma", [{"point": [1, 60, 1]}])
     with pytest.raises(ValueError, match="export_swc is for: orchestrator"):
         store.export_swc("v1", store.folder / "x.swc")
-    with pytest.raises(ValueError, match="add_segment is for: orchestrator"):
+    with pytest.raises(ValueError, match="add_segments is for: orchestrator"):
         plant_args = (line((5, 30, 5), (45, 30, 5), 2), np.ones(2), {}, "true", ["evidence.png"], "vein", "low", "n")
         store.add_segment("w1", "b0_0_0", "sma", *plant_args)
 
@@ -310,7 +337,14 @@ def test_block_life_cycle_and_finish_checklist(store: Store) -> None:
         store.review_block("v1", "b0_0_0", "too early")
     store.add_review("v1", seg, "confirmed")
     summary = store.review_block("v1", "b0_0_0", "all confirmed")
-    assert summary["reviews"] == {"confirmed": 1, "rejected": 0, "uncertain": 0, "unreviewed": 0, "verified": 1}
+    assert summary["reviews"] == {
+        "confirmed": 1,
+        "rejected": 0,
+        "uncertain": 0,
+        "unreviewed": 0,
+        "verified": 1,
+        "exported": 1,
+    }
     assert status(store, "b0_0_0") == "reviewed"
     store.reopen_block("orch", "b0_0_0", "recheck")
     store.claim_block("w2", "b0_0_0")
@@ -478,8 +512,14 @@ def test_control_report_counts_the_verdict_held_at_the_first_reveal(store: Store
     store.add_review("v1", true, "rejected", "on second thought")
     store.record_reveal("v1", false)  # a later reveal does not move the moment
     v1 = store.control_report()["v1"]
-    assert (v1["true_confirmed"], v1["false_seen"], v1["false_rejected"]) == (1, 1, 0)
-    assert v1["misses"] == [{"id": false, "control": "false", "verdict": None}]
+    assert (v1["by_segment"]["true_confirmed"], v1["by_segment"]["false_seen"], v1["by_segment"]["false_rejected"]) == (
+        1,
+        1,
+        0,
+    )
+    assert v1["by_segment"]["misses"] == [{"id": false, "control": "false", "verdict": None}]
+    assert (v1["true_confirmed"], v1["false_uncertain"]) == (1, 1)  # a chain without a verdict is uncertain
+    assert v1["misses"] == [{"chain": false, "control": "false", "verdict": "uncertain"}]
     assert sorted(v1["changed_after_reveal"], key=lambda c: c["id"]) == sorted(
         [
             {"id": true, "control": "true", "before": "confirmed", "after": "rejected"},
@@ -661,6 +701,529 @@ def test_a_segment_remembers_the_candidate_it_was_adopted_from(store: Store) -> 
         store.add_segment("w1", "b0_0_0", "sma", pts, r, {}, candidate=cand)
     traced = store.add_segment("w1", "b0_0_0", "sma", pts, r, {})
     assert store.segments(ids=[traced])[0]["candidate"] is None
+
+
+# the chain rule
+
+
+def link(store: Store, ids: list[str], job: str = "w1") -> None:
+    """Join consecutive segments end to end (last end of one to the next segment; the partner end joins back).
+
+    Args:
+        store: store.
+        ids: segment ids in path order, each starting where the one before ends.
+        job: worker holding their blocks.
+    """
+    for a, b in itertools.pairwise(ids):
+        assert store.set_end(job, f"{a}:1", "joined", other=b)["also_joined"] == f"{b}:0"
+
+
+def by_number(ids: list[str]) -> list[str]:
+    """Ids in id-number order.
+
+    Args:
+        ids: segment ids.
+
+    Returns:
+        The ids sorted by their number.
+    """
+    return sorted(ids, key=lambda v: int(v[1:]))
+
+
+def test_chains_measure_and_count_from_200_um(store: Store, chain_rule: float) -> None:
+    """A chain of 80 + 80 + 40 um (exactly 200) counts; 199.9 um and a lone 100 um piece are fragments with what they
+    lack; the rows of segments() carry the chain."""
+    assert chain_rule == 200.0
+    a = accepted(store, "b0_0_0", line((0, 5, 5), (80, 5, 5), 2))
+    b = accepted(store, "b0_0_0", line((80, 5, 5), (160, 5, 5), 2))
+    c = accepted(store, "b0_0_0", line((160, 5, 5), (200, 5, 5), 2))
+    link(store, [a, b, c])
+    lone = accepted(store, "b0_0_0", line((0, 20, 5), (100, 20, 5), 2))
+    e = accepted(store, "b0_0_0", line((0, 35, 5), (100, 35, 5), 2))
+    f = accepted(store, "b0_0_0", line((100, 35, 5), (199.9, 35, 5), 2))
+    link(store, [e, f])
+    proposed = store.add_segment("w1", "b0_0_0", "sma", line((0, 45, 5), (90, 45, 5), 2), np.ones(2), {})
+    found = {c["chain"]: c for c in store.chains()}
+    members = by_number([a, b, c])
+    whole = found[members[0]]
+    assert whole["members"] == members and whole["blocks"] == ["b0_0_0"] and whole["length_um"] == 200.0
+    assert whole["length_by_block"] == {"b0_0_0": 200.0} and whole["counts"] and not whole["anchored"]
+    assert whole["short_by_um"] == 0.0
+    assert whole["open_ends"] == [
+        f"{m}:{side}" for m in members for side in (0, 1) if f"{m}:{side}" in (f"{a}:0", f"{c}:1")
+    ]
+    assert found[lone]["counts"] is False and found[lone]["short_by_um"] == 100.0
+    assert found[lone]["open_ends"] == [f"{lone}:0", f"{lone}:1"]
+    near = found[by_number([e, f])[0]]
+    assert near["counts"] is False and near["short_by_um"] == pytest.approx(0.1) and near["length_um"] == 199.9
+    assert [c["chain"] for c in store.chains()] == by_number([members[0], lone, by_number([e, f])[0]])
+    rows = {r["id"]: r for r in store.segments()}
+    assert (rows[b]["chain"], rows[b]["chain_length_um"], rows[b]["counts"], rows[b]["exported"]) == (
+        members[0],
+        200.0,
+        True,
+        False,
+    )
+    assert (rows[lone]["chain"], rows[lone]["counts"]) == (lone, False)
+    assert (rows[proposed]["chain"], rows[proposed]["chain_length_um"], rows[proposed]["counts"]) == (None, None, False)
+
+
+@pytest.mark.parametrize("reason", ["leaves_nerve", "leaves_volume", "image_edge", "fades", "too_thin"])
+def test_only_some_closed_ends_anchor_a_chain(store: Store, chain_rule: float, reason: str) -> None:
+    """A 30 um piece counts when one of its ends is closed as leaving the nerve, the volume or the image; fades,
+    too_thin, an open end and an end that leaves the block do not anchor."""
+    piece = accepted(store, "b0_0_0", line((10, 5, 5), (40, 5, 5), 2))
+    store.set_end("w1", f"{piece}:0", "closed", reason)
+    leaving = accepted(store, "b0_0_0", line((25, 45, 5), (55, 45, 5), 2))
+    assert store.set_end("w1", f"{leaving}:1", "leaves_block")["handed_to"] == "b1_0_0"
+    found = {c["chain"]: c for c in store.chains()}
+    assert found[piece]["anchored"] is found[piece]["counts"] is (reason in store_module.ANCHOR_REASONS)
+    assert found[leaving]["counts"] is False and found[leaving]["open_ends"] == [f"{leaving}:0", f"{leaving}:1"]
+
+
+def test_a_chain_across_two_blocks(store: Store, chain_rule: float) -> None:
+    """Members in two blocks: the length is their sum, length_by_block gives the parts, both blocks list the chain."""
+    a = accepted(store, "b0_0_0", line((5, 5, 5), (125, 5, 5), 2))
+    b = accepted(store, "b1_0_0", line((125, 5, 5), (225, 5, 5), 2))
+    link(store, [a, b])
+    (chain,) = store.chains(block="b0_0_0")
+    assert chain == store.chains(block="b1_0_0")[0] and store.chains(block="b0_1_0") == []
+    assert chain["length_um"] == 220.0 and chain["length_by_block"] == {"b0_0_0": 120.0, "b1_0_0": 100.0}
+    assert chain["blocks"] == ["b0_0_0", "b1_0_0"] and chain["counts"]
+
+
+def test_counts_follow_the_accepted_exported_the_verified(store: Store, chain_rule: float, tmp_path: Path) -> None:
+    """Three joined pieces of 100 um with an uncertain middle one: all three count (300 um among the accepted), none
+    is exported (the verified outer ones are 100 um each); confirming the middle one exports all three."""
+    a, b, c = (accepted(store, "b0_0_0", line((x, 5, 5), (x + 100, 5, 5), 2)) for x in (0, 100, 200))
+    link(store, [a, b, c])
+    store.add_review("v1", a, "confirmed")
+    store.add_review("v1", b, "uncertain", "faint in the middle")
+    store.add_review("v1", c, "confirmed")
+    rows = {r["id"]: r for r in store.segments()}
+    assert [rows[s]["counts"] for s in (a, b, c)] == [True, True, True]
+    assert [rows[s]["exported"] for s in (a, b, c)] == [False, False, False]
+    assert sorted(len(ch["members"]) for ch in store.chains(verified_only=True)) == [1, 1]
+    assert store.export_tables("orch", tmp_path / "n.csv", tmp_path / "s.csv") == {"nodes": 0, "segments": 0}
+    assert store.export_tables("orch", tmp_path / "n.csv", tmp_path / "s.csv", False)["segments"] == 3
+    store.add_review("v1", b, "confirmed")
+    assert all(r["exported"] for r in store.segments())
+    (chain,) = store.chains(verified_only=True)
+    assert chain["length_um"] == 300.0 and store.summary("b0_0_0")["reviews"]["exported"] == 3
+    assert store.export_tables("orch", tmp_path / "n.csv", tmp_path / "s.csv")["segments"] == 3
+
+
+def test_a_rejected_member_splits_the_chain_and_the_verdicts_stay(store: Store, chain_rule: float) -> None:
+    """Rejecting the middle piece leaves two fragments of 100 um; their confirmations stay on record, they are no
+    longer exported, and no new verdict is taken on them."""
+    a, b, c = (accepted(store, "b0_0_0", line((x, 5, 5), (x + 100, 5, 5), 2)) for x in (0, 100, 200))
+    link(store, [a, b, c])
+    for s in (a, b, c):
+        store.add_review("v1", s, "confirmed")
+    store.set_segment("w1", b, "rejected", note="a fold between two tubes")
+    assert sorted(ch["length_um"] for ch in store.chains()) == [100.0, 100.0]
+    row = store.segments(ids=[a])[0]
+    assert (row["review"], row["verified"], row["counts"], row["exported"]) == ("confirmed", True, False, False)
+    assert [r["current"] for r in store.reviews(a)] == [True]
+    with pytest.raises(ValueError, match=f"{a} is a fragment of a chain of 100 um; only chains of 200 um or anchored"):
+        store.add_review("v1", a, "confirmed")
+
+
+def test_chain_verdicts_and_the_review_of_a_block(store: Store, chain_rule: float) -> None:
+    """add_reviews stores one verdict on several segments, all or none; review_block asks verdicts only for the
+    segments of chains that count; summary counts chains and fragments with their lengths in the block."""
+    a = accepted(store, "b0_0_0", line((0, 5, 5), (120, 5, 5), 2))
+    b = accepted(store, "b0_0_0", line((120, 5, 5), (200, 5, 5), 2))
+    link(store, [a, b])
+    lone = accepted(store, "b0_0_0", line((0, 30, 5), (60, 30, 5), 2))
+    close_ends(store, lone)
+    store.set_end("w1", f"{a}:0", "closed", "fades")
+    store.set_end("w1", f"{b}:1", "closed", "fades")
+    store.finish_block("w1", "b0_0_0", "one vessel and a fragment")
+    summary = store.summary("b0_0_0")
+    assert summary["chains"] == {
+        "counting": 1,
+        "fragments": 1,
+        "counting_segments": 2,
+        "fragment_segments": 1,
+        "counting_length_um": 200.0,
+        "fragment_length_um": 60.0,
+    }
+    assert summary["reviews"]["unreviewed"] == 2
+    with pytest.raises(ValueError, match=f"{lone} is a fragment of a chain of 60 um"):
+        store.add_reviews("v1", [a, b, lone], "confirmed")
+    assert store.reviews(block="b0_0_0") == []  # all or none
+    with pytest.raises(ValueError, match="name each target once"):
+        store.add_reviews("v1", [a, a], "confirmed")
+    with pytest.raises(ValueError, match="uncertain verdict needs a reason"):
+        store.add_reviews("v1", [a, b], "uncertain")
+    first, second = by_number([a, b])
+    store.add_review("v1", second, "confirmed")
+    with pytest.raises(ValueError, match=f"1 accepted segments without a review: {first}$"):
+        store.review_block("v1", "b0_0_0", "early")  # the fragment is not asked for
+    out = store.add_reviews("v1", [first], "confirmed")
+    assert [r["target"] for r in out] == [first]
+    out = store.add_reviews("v1", [a, b], "confirmed")
+    assert [r["target"] for r in out] == [a, b] and {r["verdict"] for r in out} == {"confirmed"}
+    assert store.review_block("v1", "b0_0_0", "the fragment needs no verdict")["reviews"]["unreviewed"] == 0
+
+
+def member(a: tuple, b: tuple, **extra: object) -> dict:
+    """One member of a control chain: a straight line with the evidence file of the fixture.
+
+    Args:
+        a, b: end points.
+        extra: fields to add or replace.
+
+    Returns:
+        The member dict for `add_control_chain`.
+    """
+    base = {"channel": "sma", "points": line(a, b, 2), "radius_um": np.full(2, 4.0), "measures": {"contrast": 3.0}}
+    return (
+        base
+        | {"evidence": ["evidence.png"], "vessel_class": "artery", "confidence": "high", "note": "clear tube"}
+        | extra
+    )
+
+
+def traced_block(store: Store) -> str:
+    """Trace and finish b0_0_0 with one closed 40 um piece, ready for controls.
+
+    Args:
+        store: store.
+
+    Returns:
+        The worker's segment id.
+    """
+    seg = accepted(store, "b0_0_0", line((5, 5, 5), (45, 5, 5), 2))
+    close_ends(store, seg)
+    store.finish_block("w1", "b0_0_0", "x")
+    return seg
+
+
+def test_a_control_chain_is_planted_whole(store: Store, chain_rule: float) -> None:
+    """Two members of 100 um joined end to end make one chain of 200 um that counts; unjoined ends carry the given
+    reasons (an anchoring one too); only the orchestrator plants, only in a traced block."""
+    seg = traced_block(store)
+    members = [member((0, 30, 5), (100, 30, 5)), member((100, 30, 5), (200, 30, 5))]
+    joins = [(0, 1, 1), (1, 0, 0)]
+    with pytest.raises(ValueError, match="add_segments is for: orchestrator"):
+        store.add_control_chain("w1", "b0_0_0", "true", members, joins)
+    with pytest.raises(ValueError, match="block b0_1_0 is open; controls are planted in traced blocks only"):
+        store.add_control_chain("orch", "b0_1_0", "true", members, joins)
+    k1, k2 = store.add_control_chain(
+        "orch", "b0_0_0", "true", members, joins, [("image_edge", "fades"), ("fades", "too_thin")]
+    )
+    found = {c["chain"]: c for c in store.chains()}
+    chain = found[by_number([k1, k2])[0]]
+    assert chain["members"] == by_number([k1, k2]) and chain["length_um"] == 200.0 and chain["counts"]
+    assert chain["anchored"] and chain["open_ends"] == []
+    ends = {e["id"]: (e["state"], e["reason"], e["other"]) for e in store.ends("b0_0_0")}
+    assert ends[f"{k1}:0"] == ("closed", "image_edge", None) and ends[f"{k1}:1"] == ("joined", "", k2)
+    assert ends[f"{k2}:0"] == ("joined", "", k1) and ends[f"{k2}:1"] == ("closed", "too_thin", None)
+    rows = {r["id"]: r for r in store.segments()}
+    assert rows[k1]["job"] == rows[seg]["job"] and rows[k1]["counts"] and "control" not in rows[k1]
+    short = store.add_control_chain("orch", "b0_0_0", "false", [member((0, 45, 5), (150, 45, 5))])
+    assert {c["chain"]: c for c in store.chains()}[short[0]]["counts"] is False  # 150 um alone: a fragment
+
+
+def test_a_control_cut_at_the_face_leaves_its_block_quietly(store: Store) -> None:
+    """A control end with the reason leaves_block is handed to the block across the face as a worker's would be,
+    without reopening that block and without being open work anywhere; deep inside its cell it is refused."""
+    store.claim_block("w2", "b1_0_0")
+    store.finish_block("w2", "b1_0_0", "empty")
+    traced_block(store)
+    (cut,) = store.add_control_chain(
+        "orch", "b0_0_0", "false", [member((0, 30, 5), (48, 30, 5))], [], [("fades", "leaves_block")]
+    )
+    end = next(e for e in store.ends() if e["id"] == f"{cut}:1")
+    assert (end["state"], end["reason"], end["handed_to"], end["owner"]) == ("leaves_block", "", "b1_0_0", "b1_0_0")
+    assert status(store, "b1_0_0") == "traced" and store.summary("b1_0_0")["todo"]["open_ends"] == []
+    assert next(c for c in store.chains() if cut in c["members"])["open_ends"] == []
+    assert all(e["segment"] != cut for e in store.ends(reveal_controls=True))
+    with pytest.raises(ValueError, match="lies|heads along"):
+        store.add_control_chain(
+            "orch", "b0_0_0", "false", [member((0, 20, 5), (25, 20, 5))], [], [("fades", "leaves_block")]
+        )
+
+
+def test_a_control_chain_is_all_or_none(store: Store, chain_rule: float) -> None:
+    """A bad second member or a join beyond the limit leaves the store unchanged: segments, ends, controls, events."""
+    traced_block(store)
+
+    def snapshot() -> tuple:
+        """Counts of the tables a planting writes to."""
+        return tuple(
+            store._db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in ("segments", "ends", "controls", "events")
+        )
+
+    before = snapshot()
+    good = member((0, 30, 5), (100, 30, 5))
+    with pytest.raises(ValueError, match="evidence files not found: gone.png"):
+        store.add_control_chain(
+            "orch", "b0_0_0", "true", [good, member((100, 30, 5), (200, 30, 5), evidence=["gone.png"])]
+        )
+    far = member((100, 90, 5), (200, 90, 5))  # 60 um off the first member's line
+    with pytest.raises(ValueError, match="a join may be at most 25 um away"):
+        store.add_control_chain("orch", "b0_0_0", "true", [good, far], [(1, 0, 0)])
+    with pytest.raises(ValueError, match="each end of a member is joined at most once"):
+        store.add_control_chain(
+            "orch", "b0_0_0", "true", [good, member((100, 30, 5), (200, 30, 5))], [(0, 1, 1), (0, 1, 1)]
+        )
+    with pytest.raises(ValueError, match="never a member to itself"):
+        store.add_control_chain("orch", "b0_0_0", "true", [good], [(0, 1, 0)])
+    assert snapshot() == before
+
+
+def test_controls_chain_only_among_themselves(store: Store, chain_rule: float) -> None:
+    """A planted control chain of 200 um counts; a worker's 150 um piece joined to it gets no length from it and
+    lends none; reveal_controls leaves the control chains out; retiring retires every member."""
+    seg = traced_block(store)
+    k1, k2 = store.add_control_chain(
+        "orch", "b0_0_0", "true", [member((0, 30, 5), (100, 30, 5)), member((100, 30, 5), (200, 30, 5))], [(0, 1, 1)]
+    )
+    worker = accepted(store, "b1_0_0", line((350, 30, 5), (200, 30, 5), 2), job="w2")
+    missing = "s999999999"
+    answers = []
+    for other in (k2, missing):  # a worker naming a control gets the answer of an id that does not exist
+        with pytest.raises(ValueError) as refused:
+            store.set_end("w2", f"{worker}:1", "joined", other=other)
+        answers.append((type(refused.value), str(refused.value).replace(other, "ID")))
+    assert answers[0] == answers[1] == (ValueError, "no segment 'ID' in the store")
+    (cand,) = store.add_candidates("orch", "b1_1_0", "sma", [{"point": [1, 60, 1]}])
+    hold(store, "b1_1_0", "w2")
+    with pytest.raises(ValueError, match=f"no segment '{k2}' in the store"):
+        store.dispose_candidate("w2", cand, "accepted", segment=k2)
+    with pytest.raises(ValueError, match=f"no segment '{k2}' in the store"):
+        store.set_segment("w2", k2, "rejected", note="x")
+    with pytest.raises(ValueError, match=f"no end '{k2}:1'"):
+        store.set_end("w2", f"{k2}:1", "open")
+    store._db.execute("UPDATE ends SET state = 'joined', other = ? WHERE id = ?", (k2, f"{worker}:1"))  # an old link
+    found = {c["chain"]: c for c in store.chains()}
+    controls = found[by_number([k1, k2])[0]]
+    assert controls["members"] == by_number([k1, k2]) and controls["length_um"] == 200.0 and controls["counts"]
+    assert found[worker]["members"] == [worker] and found[worker]["counts"] is False
+    assert {c["chain"] for c in store.chains(reveal_controls=True)} == {seg, worker}
+    rows = {r["id"]: r for r in store.segments()}
+    assert rows[k1]["counts"] and rows[k1]["chain_length_um"] == 200.0 and not rows[worker]["counts"]
+    assert sorted(store.retire_controls("orch", "b0_0_0")["retired"]) == sorted([k1, k2])
+    assert {k1, k2} & {r["id"] for r in store.segments()} == set()
+
+
+def test_control_report_judges_control_chains(store: Store, chain_rule: float) -> None:
+    """A control chain is one chain in the report: confirmed when every member is, rejected when one is and none
+    confirmed, mixed when some are confirmed and some rejected, else uncertain; also after retiring."""
+    for job in ("v3", "v4"):
+        store.register_job(job, "verifier")
+    traced_block(store)
+    k1, k2 = store.add_control_chain(
+        "orch", "b0_0_0", "false", [member((0, 30, 5), (100, 30, 5)), member((100, 30, 5), (200, 30, 5))], [(0, 1, 1)]
+    )
+    for job, first, second in (
+        ("v1", "confirmed", "confirmed"),
+        ("v2", "confirmed", "rejected"),
+        ("v3", "rejected", "uncertain"),
+        ("v4", "uncertain", None),
+    ):
+        store.add_review(job, k1, first, "why")
+        if second:
+            store.add_review(job, k2, second, "why")
+    store.retire_controls("orch", "b0_0_0")
+    report = store.control_report("b0_0_0")
+    chain = by_number([k1, k2])
+    assert {j: report[j]["chains"] for j in ("v1", "v2", "v3", "v4")} == {
+        j: [{"chain": chain[0], "control": "false", "members": chain, "verdict": v}]
+        for j, v in (("v1", "confirmed"), ("v2", "mixed"), ("v3", "rejected"), ("v4", "uncertain"))
+    }
+
+
+def test_control_report_scores_chains_not_segments(store: Store, chain_rule: float) -> None:
+    """Confirming 1 of the 7 members of a true control chain is no hit (the chain is uncertain); a false chain with
+    one member confirmed and the rest rejected is mixed: neither caught nor passed. The per-segment numbers stay
+    under by_segment."""
+    traced_block(store)
+    true_ids = store.add_control_chain(
+        "orch",
+        "b0_0_0",
+        "true",
+        [member((x, 30, 5), (x + 40, 30, 5)) for x in range(0, 280, 40)],
+        [(i, 1, i + 1) for i in range(6)],
+    )
+    false_ids = store.add_control_chain(
+        "orch",
+        "b0_0_0",
+        "false",
+        [member((x, 45, 5), (x + 70, 45, 5)) for x in range(0, 210, 70)],
+        [(i, 1, i + 1) for i in range(2)],
+    )
+    store.add_review("v1", true_ids[0], "confirmed")
+    store.add_review("v1", false_ids[0], "confirmed")
+    for seg in false_ids[1:]:
+        store.add_review("v1", seg, "rejected", "no tube")
+    v1 = store.control_report("b0_0_0")["v1"]
+    assert (v1["true_chains"], v1["true_confirmed"], v1["true_uncertain"], v1["hit_rate"]) == (1, 0, 1, 0.0)
+    assert (v1["false_chains"], v1["false_rejected"], v1["false_confirmed"], v1["false_mixed"]) == (1, 0, 0, 1)
+    assert v1["false_alarm_rate"] == 0.0 and v1["chains_seen"] == 2
+    assert sorted((m["control"], m["verdict"]) for m in v1["misses"]) == [("false", "mixed"), ("true", "uncertain")]
+    seg = v1["by_segment"]
+    assert (seg["true_seen"], seg["true_confirmed"], seg["hit_rate"]) == (1, 1, 1.0)  # what the old headline said
+    assert (seg["false_seen"], seg["false_rejected"], seg["false_confirmed"]) == (3, 2, 1)
+
+
+def test_a_chain_that_starts_to_count_sends_its_reviewed_block_back(store: Store, chain_rule: float) -> None:
+    """(a) A 148 um fragment of a reviewed block X starts to count when the worker of Y joins a 100 um piece onto
+    it: X is traced again (answer and event), its review asks for the fragment only, and after both verdicts both
+    are exported."""
+    x, y = "b0_0_0", "b1_0_0"
+    f = accepted(store, x, line((-100, 25, 5), (48, 25, 5), 2))
+    store.set_end("w1", f"{f}:0", "closed", "fades")
+    assert store.set_end("w1", f"{f}:1", "leaves_block")["handed_to"] == y
+    store.finish_block("w1", x, "a fragment")
+    store.review_block("v1", x, "nothing to judge")
+    g = accepted(store, y, line((48, 25, 5), (148, 25, 5), 2), job="w2")
+    out = store.set_end("w2", f"{f}:1", "joined", other=g)
+    assert out["review_again_blocks"] == [x] and status(store, x) == "traced"
+    assert ("w2", "review_again") in events(store)
+    (back,) = store.sent_back()
+    assert (back["block"], back["job"]) == (x, "w2") and back["time"] and store.sent_back(y) == []
+    with pytest.raises(ValueError, match=f"1 accepted segments without a review: {f}$"):
+        store.review_block("v1", x, "again")
+    store.add_review("v1", f, "confirmed")
+    store.review_block("v1", x, "the vessel")
+    assert store.sent_back() == []  # reviewed again: no longer sent back
+    store.set_end("w2", f"{g}:1", "closed", "fades")
+    store.finish_block("w2", y, "its continuation")
+    store.add_review("v1", g, "confirmed")
+    rows = {r["id"]: r for r in store.segments()}
+    assert rows[f]["exported"] and rows[g]["exported"]
+
+
+def test_a_block_with_live_controls_goes_back_only_when_they_are_retired(store: Store, chain_rule: float) -> None:
+    """While X holds live controls its status stays, as with any work handed in; retiring them sends X back."""
+    x, y = "b0_0_0", "b1_0_0"
+    f = accepted(store, x, line((-100, 25, 5), (48, 25, 5), 2))
+    store.set_end("w1", f"{f}:0", "closed", "fades")
+    store.set_end("w1", f"{f}:1", "leaves_block")
+    store.finish_block("w1", x, "a fragment")
+    store.add_control_chain("orch", x, "false", [member((0, 40, 5), (50, 40, 5))])  # a 50 um control: no verdict due
+    store.review_block("v1", x, "nothing to judge")
+    g = accepted(store, y, line((48, 25, 5), (148, 25, 5), 2), job="w2")
+    assert store.set_end("w2", f"{f}:1", "joined", other=g)["review_again_blocks"] == []
+    assert status(store, x) == "reviewed"
+    assert store.retire_controls("orch", x)["review_again_blocks"] == [x] and status(store, x) == "traced"
+
+
+def test_an_anchor_from_the_neighbour_sends_the_block_back(store: Store, chain_rule: float) -> None:
+    """(b) The worker of Y closes the end of a 98 um fragment of reviewed X as leaving the nerve: X is traced again."""
+    f = accepted(store, "b0_0_0", line((-50, 25, 5), (48, 25, 5), 2))
+    store.set_end("w1", f"{f}:0", "closed", "fades")
+    store.set_end("w1", f"{f}:1", "leaves_block")
+    store.finish_block("w1", "b0_0_0", "a fragment")
+    store.review_block("v1", "b0_0_0", "nothing to judge")
+    hold(store, "b1_0_0", "w2")
+    out = store.set_end("w2", f"{f}:1", "closed", "leaves_nerve")
+    assert out["review_again_blocks"] == ["b0_0_0"] and status(store, "b0_0_0") == "traced"
+
+
+def test_a_chain_over_three_blocks_sends_both_reviewed_blocks_back(store: Store, chain_rule: float) -> None:
+    """(c) Pieces of 78 and 35.5 um in reviewed X and Y reach 215.5 um when the worker of Z joins on: both go back."""
+    x, y, z = "b0_0_0", "b1_0_0", "b1_1_0"
+    f = accepted(store, x, line((-30, 25, 5), (48, 25, 5), 2))
+    store.set_end("w1", f"{f}:0", "closed", "fades")
+    store.set_end("w1", f"{f}:1", "leaves_block")
+    store.finish_block("w1", x, "a piece")
+    g = accepted(store, y, line((48, 25, 5), (75, 48, 5), 2), job="w2")
+    store.set_end("w2", f"{f}:1", "joined", other=g)
+    assert store.set_end("w2", f"{g}:1", "leaves_block")["handed_to"] == z
+    store.finish_block("w2", y, "a piece")
+    for block in (x, y):
+        store.review_block("v1", block, "nothing to judge")
+    h = accepted(store, z, line((75, 48, 5), (75, 150, 5), 2), job="w3")
+    out = store.set_end("w3", f"{g}:1", "joined", other=h)
+    assert out["review_again_blocks"] == [x, y] and status(store, x) == status(store, y) == "traced"
+    assert store.chains(block=z)[0]["length_um"] == pytest.approx(78 + np.hypot(27, 23) + 102, abs=1e-3)
+
+
+def test_a_chain_broken_later_leaves_statuses_and_drops_exports(store: Store, chain_rule: float) -> None:
+    """(d) Rejecting the middle of a verified 300 um chain over two reviewed blocks leaves X reviewed and nothing
+    exported."""
+    x, y = "b0_0_0", "b1_0_0"
+    a = accepted(store, x, line((-52, 25, 5), (48, 25, 5), 2))
+    store.set_end("w1", f"{a}:0", "closed", "fades")
+    store.set_end("w1", f"{a}:1", "leaves_block")
+    store.finish_block("w1", x, "a")
+    b = accepted(store, y, line((48, 25, 5), (148, 25, 5), 2), job="w2")
+    c = accepted(store, y, line((148, 25, 5), (248, 25, 5), 2), job="w2")
+    store.set_end("w2", f"{a}:1", "joined", other=b)
+    link(store, [b, c], "w2")
+    store.set_end("w2", f"{c}:1", "closed", "fades")
+    store.finish_block("w2", y, "b and c")
+    store.add_reviews("v1", [a, b, c], "confirmed")
+    for block in (x, y):
+        store.review_block("v1", block, "one vessel")
+    assert all(r["exported"] for r in store.segments())
+    store.reopen_block("orch", y, "b is a fold")
+    store.claim_block("w2", y)
+    out = store.set_segment("w2", b, "rejected", note="a fold")
+    assert out["review_again_blocks"] == [] and status(store, x) == "reviewed"
+    assert not any(r["exported"] for r in store.segments())
+
+
+def test_exported_counts_never_hold_a_control_and_match_the_export(
+    store: Store, chain_rule: float, tmp_path: Path
+) -> None:
+    """summary's exported count leaves controls out, revealed or not, and equals the traces the export writes; the
+    all-accepted export leaves fragments out."""
+    a = accepted(store, "b0_0_0", line((0, 5, 5), (100, 5, 5), 2))
+    b = accepted(store, "b0_0_0", line((100, 5, 5), (200, 5, 5), 2))
+    link(store, [a, b])
+    lone = accepted(store, "b0_0_0", line((0, 20, 5), (50, 20, 5), 2))
+    for end in (f"{a}:0", f"{b}:1", f"{lone}:0", f"{lone}:1"):
+        store.set_end("w1", end, "closed", "fades")
+    store.finish_block("w1", "b0_0_0", "x")
+    k1, k2 = store.add_control_chain(
+        "orch", "b0_0_0", "true", [member((0, 30, 5), (100, 30, 5)), member((100, 30, 5), (200, 30, 5))], [(0, 1, 1)]
+    )
+    store.add_reviews("v1", [a, b, k1, k2], "confirmed")
+    assert {r["id"] for r in store.segments() if r["exported"]} == {a, b, k1, k2}  # rows look alike
+    store.export_tables("orch", tmp_path / "n.csv", tmp_path / "s.csv")
+    written = {r.split(",")[5] for r in (tmp_path / "s.csv").read_text().splitlines()[1:]}
+    assert written == {a[1:], b[1:]}
+    for reveal in (False, True):
+        assert store.summary("b0_0_0", reveal_controls=reveal)["reviews"]["exported"] == len(written) == 2
+    store.export_tables("orch", tmp_path / "n.csv", tmp_path / "s.csv", verified_only=False)
+    assert {r.split(",")[5] for r in (tmp_path / "s.csv").read_text().splitlines()[1:]} == {a[1:], b[1:]}  # no lone
+
+
+def test_chain_names_lengths_anchors_and_fragment_counts(store: Store, chain_rule: float) -> None:
+    """A chain is named by its smallest id NUMBER (s9 before s10); a stored length sums unequal steps; an anchoring
+    word as the note of an open, a leaving or a joined end does not anchor; summary counts fragment chains."""
+    traced_block(store)
+    s10, s9 = store.add_control_chain(
+        "orch",
+        "b0_0_0",
+        "true",
+        [member((0, 30, 5), (100, 30, 5), segment_id="s10"), member((100, 30, 5), (200, 30, 5), segment_id="s9")],
+        [(0, 1, 1)],
+    )
+    chain = next(c for c in store.chains() if s9 in c["members"])
+    assert (s10, s9) == ("s10", "s9") and chain["chain"] == "s9" and chain["members"] == ["s9", "s10"]
+    hold(store, "b0_1_0")
+    steps = np.array([[0.0, 60, 5], [3, 60, 5], [3, 64, 5], [3, 64, 21]])  # steps of 3, 4 and 16 um
+    odd = store.add_segment("w1", "b0_1_0", "sma", steps, np.ones(4), {})
+    assert store._db.execute("SELECT length_um FROM segments WHERE id = ?", (odd,)).fetchone()[0] == 23.0
+    store.set_segment("w1", odd, "accepted", "vein", "high", evidence=["evidence.png"])
+    assert next(c for c in store.chains() if odd in c["members"])["length_um"] == 23.0
+    worded = accepted(store, "b0_1_0", line((0, 80, 5), (30, 80, 5), 2))
+    host = accepted(store, "b0_1_0", line((30, 80, 5), (60, 80, 5), 2))
+    store.set_end("w1", f"{worded}:0", "open", "leaves_nerve")
+    store.set_end("w1", f"{worded}:1", "joined", "leaves_volume", other=host)
+    store.set_end("w1", f"{host}:1", "leaves_block", "image_edge")
+    pair = next(c for c in store.chains() if worded in c["members"])
+    assert pair["members"] == by_number([worded, host]) and not pair["anchored"] and not pair["counts"]
+    summary = store.summary("b0_1_0")["chains"]
+    assert summary["fragments"] == 2 and summary["fragment_segments"] == 3  # odd alone, and the pair
 
 
 def test_a_candidate_belongs_to_one_accepted_segment(store: Store) -> None:
@@ -1115,13 +1678,17 @@ def test_columns_added_later_reach_old_stores(store: Store) -> None:
     for table, column in (
         ("blocks", "reopen_note"),
         ("blocks", "reviewed_by"),
+        ("blocks", "sent_back_time"),
+        ("blocks", "sent_back_job"),
         ("reviews", "repair"),
         ("segments", "candidate"),
+        ("segments", "length_um"),
     ):
         store._db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     store.close()
     again = Store(store.folder)
     assert again.reviews(seg)[0]["repair"] == "" and again.segments(ids=[seg])[0]["repair"] is None
+    assert again.chains()[0]["length_um"] == 40.0  # the length is measured again on opening
     assert again.blocks()[0]["reopen_note"] is None and again.blocks()[0]["reviewed_by"] is None
     assert len(again.ends()) == 2
     again.close()
@@ -1242,8 +1809,9 @@ def test_retire_controls_and_report_verdicts_held_at_the_reveal(store: Store, tm
     false = plant(store, "b0_0_0", line((5, 45, 5), (45, 45, 5), 3), "false")
     (cand,) = store.add_candidates("orch", "b1_0_0", "sma", [{"point": [60, 45, 5]}])
     branch = accepted(store, "b1_0_0", line((60, 45, 5), (48, 45, 5), 2), job="w2")
-    store.dispose_candidate("w2", cand, "accepted", segment=false)  # a neighbour builds on a control
-    store.set_end("w2", f"{branch}:1", "joined", other=false)
+    # a neighbour built on a control (a worker can no longer name one; an older store may hold such links)
+    store._db.execute("UPDATE candidates SET disposition = 'accepted', segment = ? WHERE id = ?", (false, cand))
+    store._db.execute("UPDATE ends SET state = 'joined', other = ? WHERE id = ?", (false, f"{branch}:1"))
     store.set_end("w2", f"{branch}:0", "closed", "fades")
     store.finish_block("w2", "b1_0_0", "x")
     store.add_review("v1", true, "confirmed")
@@ -1255,20 +1823,43 @@ def test_retire_controls_and_report_verdicts_held_at_the_reveal(store: Store, tm
     assert store.segments(ids=[false])[0]["review"] == "rejected"  # elsewhere the latest verdict counts
     report = store.control_report("b0_0_0")
     assert report["v1"] == {
-        "controls_seen": 2,
-        "true_seen": 1,
+        "chains_seen": 2,
+        "true_chains": 1,
         "true_confirmed": 1,
-        "false_seen": 1,
-        "false_rejected": 0,
+        "true_rejected": 0,
+        "true_mixed": 0,
+        "true_uncertain": 0,
+        "false_chains": 1,
         "false_confirmed": 1,
+        "false_rejected": 0,
+        "false_mixed": 0,
+        "false_uncertain": 0,
         "hit_rate": 1.0,
         "false_alarm_rate": 1.0,
-        "misses": [{"id": false, "control": "false", "verdict": "confirmed"}],
+        "misses": [{"chain": false, "control": "false", "verdict": "confirmed"}],
         "changed_after_reveal": [{"id": false, "control": "false", "before": "confirmed", "after": "rejected"}],
+        "by_segment": {
+            "controls_seen": 2,
+            "true_seen": 1,
+            "true_confirmed": 1,
+            "false_seen": 1,
+            "false_rejected": 0,
+            "false_confirmed": 1,
+            "hit_rate": 1.0,
+            "false_alarm_rate": 1.0,
+            "misses": [{"id": false, "control": "false", "verdict": "confirmed"}],
+        },
+        "chains": sorted(
+            [
+                {"chain": true, "control": "true", "members": [true], "verdict": "confirmed"},
+                {"chain": false, "control": "false", "members": [false], "verdict": "confirmed"},
+            ],
+            key=lambda c: int(c["chain"][1:]),
+        ),
     }
     assert report["v2"]["hit_rate"] == 0.0 and report["v2"]["false_alarm_rate"] == 0.0
     assert report["v2"]["changed_after_reveal"] == []
-    assert report["v2"]["misses"] == [{"id": true, "control": "true", "verdict": "uncertain"}]
+    assert report["v2"]["misses"] == [{"chain": true, "control": "true", "verdict": "uncertain"}]
     assert store.control_report("b1_1_0") == {}
     out = store.retire_controls("orch", "b0_0_0")
     assert sorted(out["retired"]) == sorted([true, false]) and out["reopened_ends"] == [f"{branch}:1"]

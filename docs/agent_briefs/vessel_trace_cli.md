@@ -417,3 +417,111 @@ After the fourth batch (items 99 to 105):
   from the side (a horizontal normal). The refusal gives both commands, sized to the line and tiled along the depth
   when it climbs. The accept then keeps the worker's confidence: no forced "low" for this rule. `held_by` (shared with
   the release of a refused close) says which points a view holds.
+
+Chain rule (owner, 2026-12-04; spec "Owner decisions of 2026-12-03 and the chain rule"), items 108 to 114:
+- 108: `accept` and `end` answer with "chain" {"id", "members", "length_um", "counts", "short_by_um"} (Store.chains) and,
+  for a fragment, "next" (`grow`): the chain's length, how much is missing, and per open end its continuations (`adopt
+  cN` with the gap, `end sK:1 --state joined --other sM`), or "nothing offered; look ... then trace on or close it".
+  `reject` answers with "chains": what the rejected segment's chain fell into, and "next" for the fragments. `adopt`
+  changes no chain (its segments are proposed), so it carries none.
+- 109: `chains [--block B]` (worker, orchestrator): {"block", "counting", "counting_length_um", "fragments", "chains"},
+  fragments first (longest first), each with "anchored" and, for a fragment, "open_ends" {end: continuations} and a short
+  "next". Continuations (`continuations`): pending candidates of the end's stain with an end within CONTINUE_REACH_UM =
+  60 um, ahead (cosine at least 0.5 to the end's outward direction, of the offset beyond 10 um and of the candidate's own
+  direction from that end), not lying on an accepted segment (Session.on_accepted), nearest first, at most 3; and
+  accepted segments of other chains whose line lies within the store's join limit. An end that leaves the block says so.
+- 110: at accept of an adopted segment (`adopted_joins`), an open, uncut end and an open end of another accepted segment
+  (an adopted one uncut too) within CHAIN_JOIN_UM = 25 um, whose outward directions have cosine at most -0.5 and that lie
+  ahead of each other, are joined both ways (end to end). `check_gap` (in `end --state joined` and in every join the tool
+  makes): a join to a line more than 25 um away, within the store's limit, needs the stain to go on along the straight
+  connection, by the measure of `check_fades` (tube response at least FADES_SHARE = 0.5 of the line's own last 20 um, or
+  the vessel body on half of it); the refusal gives `trace END X,Y,Z --channel C`. Joins farther than the store's limit
+  get the store's own refusal. Beyond the cached arrays the gap is not measured.
+- 111: `finish` answers with "chains" (Store.summary); the worker's "in_short" names the counting chains and the
+  fragments.
+- 112: verifier. `review list` gives "chains": per chain that counts and has a member of the block without this
+  verifier's current verdict, {"chain" (its member with the smallest id number in the block), "length_um" (in this
+  block), "members" (rows as segments were listed)}; no "elsewhere_um" (a control chain never reaches another block, so
+  a length elsewhere would mark a worker's chain). Residual tell, accepted by the lead (2026-12-04): a listed chain
+  shorter than 200 um in the block counts through another block or an anchor, so it can only be a worker's chain
+  (a control is planted inside one block; only a copy of an anchored chain can be short). `chains --block B` gives the
+  orchestrator "counting_under_200_um_in_block", the size of that unprotected set. `review evidence --chain sN`: the evidence picture along the longest
+  path through the chain's members in the block (`chain_path`: two sweeps over the join graph, each member turned to run
+  on from the one before along the stored joins, the rest of a member beyond a branch point left out), picture
+  sN_chain_evidence.png, answer {"chain", "path", "side_branches", "cut_at_branch", "channel"}; the stain is the one of
+  most of the members' length. `review verdict --chain sN --verdict V --reason T [--evidence ...]`: Store.add_reviews on
+  every member in the block without a current verdict of this job; `--repair` only for one segment. `check_seen`: a
+  confirmed verdict (one segment or a chain) needs views of this verifier that hold each segment (HELD_SHARE 0.9 of its
+  points): from above (|n_z| > 0.9) and from the side (|n_z| < 0.2), each at most SEEN_WIDTH_UM = 330 um wide and
+  SEEN_THICK_UM = 60 um thick per tile, and among them views without traces that hold it too; the refusal names the
+  segments, what each lacks and the `view` commands (sized to the segment, 40 um thick, without traces) that make
+  them. Whether the views were OPENED is a rule of the verifier brief: the tools cannot know it. Fragments are not listed, not
+  drawn in a verifier's views (`view_traces`), and the verifier's `summary` gives only {"block", "counting",
+  "counting_segments", "counting_length_um"}.
+- 113: `control add`: controls are chains. --truth: a hand-traced piece of at least CHAIN_MIN_UM (halves tried down to
+  it) traced with the worker's tools; --shift sK: the longest path of sK's chain (one that counts, all in the block),
+  mirrored, turned 5 to 12 degrees, 1 to 3 points cut off each end and moved to the emptiest measurable place.
+  Rule (accepted by the lead, 2026-12-04): the false control copies the chain's longest path and is cut into pieces
+  anew, never member for member, so that no control member has the length and point count of the worker's member it
+  was copied from. Both kinds are cut into joined pieces whose lengths are drawn, with replacement and a seed made from
+  the line and the block (the project has no control seed of its own), from the lengths of the members of the block
+  worker's chains that count (sorted, so that the random ids do not change the draw): drawn until the line is used up,
+  the last piece taking the rest when it is at least 40 um, else added to the piece before. With fewer than
+  PIECE_SOURCE_MIN = 5 such members the lengths are 60 to 150 um (CONTROL_PIECE_UM); the answer says which in
+  "piece_lengths" ("block" or "default") and in words in "pieces_from". Every piece is resampled at TRACE_STEP_UM = 8 um like an adopted line (a shifted copy is resampled before
+  it is tested, so that the measured line is the planted one), measured with `control_line`, and the chain is planted
+  with ONE call, `Store.add_control_chain` (all members and their end-to-end joins, both ways, or nothing); the outer
+  ends are closed as fades (a copy of an anchored chain keeps the anchor reason). --blob is refused: "blob paths are no longer planted: a blob cannot reach the 200 um ...". The answer:
+  {"chain", "segments", "control", "source", "length_um", "pieces_from", "members": [{"segment", "class", "confidence",
+  "length_um", "measures", "warnings"}]}. Known residual tell (lead, 2026-12-04): a control chain never branches, so a
+  listed chain whose evidence names "side_branches" or "cut_at_branch" is a worker's. `control report` gives per block
+  "listed_worker_chains": {"worker_chains", "branching", "counting_under_200_um_in_block"} (branching: the evidence path leaves a member out or cuts one
+  at a branch point), the size of that unprotected set. On a refusal nothing is stored and the evidence pictures drawn for it are removed.
+- 114: tests. The older tests run in volumes of 100 um blocks: there a chain counts from 40 um (fixture short_chains
+  patches store.CHAIN_MIN_UM), so they test what they tested before; a confirmed verdict there makes its views first
+  (`verifier_views`). The chain rule's own tests use a 300 um volume (fixtures chained, chain_traced) at 200 um.
+
+Review 8 fixes (2026-12-04), items 115 to 123:
+- 115 (A, tell): between consecutive pieces of a control chain a stretch of the path is left out, its length drawn
+  (same seeded draw, sorted pool) from the end-to-end join gaps of the block worker's counting chains (control_pools:
+  end to the partner's end it joins, a T join left out), 0 to 20 um (CONTROL_GAP_UM) with fewer than 5 such joins;
+  never more than the store's join limit there, never more than FALSE_GAP_MAX_UM = 25 um for a false control. The
+  pieces are joined across it, both ways. The chain's length is the sum of its pieces: `counting_cut` draws again
+  (at most SHIFT_TRIES) until it reaches CHAIN_MIN_UM. The answer gives "gap_lengths": "block" | "default".
+- 116 (B): the control line is measured ONCE as a whole (`control_line` on the line resampled at 8 um; for --truth the
+  traced hand piece, resampled and measured the same way), then cut at exact arc positions (`cut_pieces`) and every
+  piece resampled at 8 um with the whole line's values at its points (`slice_line`: the filled radius interpolated,
+  the other values of the nearest point). A shifted copy is trimmed only as far as CHAIN_MIN_UM + TRIM_MARGIN_UM
+  (205 um) remain. A place that fails (no measurable point, in a vessel body, on a segment, cut too short) gives way
+  to the next quiet place, then to a new draw of turn, trim and places, at most SHIFT_TRIES = 8 tries; the answer says
+  "tries". The tests plant one shift and one truth control with the real control_line at the real 200 um.
+- 117 (C): MAX_CONTROLS = 6 counts control CHAINS per block ("the block has N control chains already"); a true control
+  takes at most TRUTH_STRETCH_UM = 400 um of an uncovered hand-traced piece, the stretch a seeded choice.
+- 118 (D): a shifted copy cut at the work box (or the nerve margin) like a worker's line is kept when CHAIN_MIN_UM
+  remain (or the source is anchored); its cut end is planted leaves_block (or closed leaves_nerve), through
+  Store.add_control_chain's end reason "leaves_block" (handed on without reopening the neighbour or giving it work).
+- 119 (E): the views rule, per segment: (a) the union of this verifier's views from above (normal within
+  SEEN_ABOVE_DEG = 15 degrees of z), each at most 330 um wide and high and 60 um thick per tile, holds 90 % of its
+  points; (b) the same for its views from the side (normal at least SEEN_SIDE_DEG = 70 degrees from z); (c) the union
+  of the views of (a) and (b) made with --no-traces holds 90 %. The refusal names per segment what it lacks
+  ("sK lacks a view from above and one without traces") and gives `view` commands from `seen_cover`: greedy chunks
+  along the member (for --chain the members in path order, so one view can serve the next) at most 220 um across in
+  x and y and 290 um in z, seen from above and from the side across the chunk's chord, centres on the verifier's
+  5 um lattice, depth covered by tiles of 40 um, each planned view tested with the same holding function (held_by on
+  the sidecar it will have, `planned_view`) before it is printed. Whether the views were OPENED stays a rule of the
+  verifier brief.
+- 120 (F): a worker's Session reads the store through WorkerStore: live controls, their ends and their chains are
+  absent from segments(), ends() and chains() (offers, `chains`, listings, views, the overlap of a trace or accept,
+  point references sK, the tool's joins); the store answers a worker's write that names a control as for a missing id.
+  For the orchestrator `chains --block B` counts control chains apart ("control_chains") and its `summary` lists
+  "sent_back_to_review" (Store.sent_back). No worker answer carries review_again_blocks.
+- 121 (G): a candidate whose adopted line this worker rejected (without --dismiss) is not offered again:
+  continuations give {"rejected": cN, "gap_um"} and `next` says "cN: you rejected its line: dismiss it or trace by
+  hand".
+- 122 (H): vt.ts: a fragment stays stored but is not counted; `reject` answers "chains" (a list) only when the chain
+  had more than one member.
+- 123 (I): tests for the gap check by the tube response alone, continuations (other stain, behind, beside, on an
+  accepted line, the chain's own members), the tool's joins (`continues`: opposed, facing, 25 um), pictures removed
+  after a refused plant, the trim at a branch (`chain_path` now starts from the free end nearer the origin, so one
+  chain has one direction), `review verdict --chain` only on `review list`'s members, and the five loosenings of the
+  views rule. Every mutant of review 8's list, brought to the new code, and ten more of the new rules are killed.

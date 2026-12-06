@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import re
@@ -211,6 +212,22 @@ def prepared(tmp_path_factory: pytest.TempPathFactory) -> Path:
     again = ok(folder, "orchestrator", "o1", "prepare", BLOCK, "--percentile", "97")
     assert again["already_prepared"] and again["channels"]["sma"]["candidates"] == out["channels"]["sma"]["candidates"]
     return folder
+
+
+@pytest.fixture(autouse=True)
+def short_chains(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The volumes of the older tests (blocks of 100 um) hold no chain of 200 um: there a chain counts from 40 um, so
+    that what they test (the worker's path, the blind review, the controls) does not depend on the chain rule; the
+    tests of the chain rule (fixtures chained, chain_traced) keep the store's 200 um.
+
+    Args:
+        request: The test's request.
+        monkeypatch: The test's monkeypatch.
+    """
+    from vessel_trace import store
+
+    if not {"chained", "chain_traced"} & set(request.fixturenames):
+        monkeypatch.setattr(store, "CHAIN_MIN_UM", 40.0)
 
 
 @pytest.fixture
@@ -496,19 +513,22 @@ def test_worker_path(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.usefixtures("crowded_shift")
 def test_blind_review_and_controls(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Controls are planted (true, shifted, blob); nothing a verifier can print before its verdicts tells a control
-    from the worker's segment: the same keys, listed by id number, no candidate on any segment (the true control
-    lies on dismissed tube B, the blob control on the dismissed blob), no worker decision, no open end; verdicts and
-    reveals only on what review list gives; reveal needs a verdict first; control report scores the verifier; after
-    retire the candidates on the controls come back."""
+    """Controls are planted (true, shifted; a blob path is refused); nothing a verifier can print before its verdicts
+    tells a control from the worker's segment: the same keys, listed by id number, no candidate on any segment (the
+    true control lies on dismissed tube B), no worker decision, no open end; verdicts and reveals only on what review
+    list gives; reveal needs a verdict first; control report scores the verifier; after retire the candidates on the
+    controls come back. (Chains count from 40 um here, short_chains: each control is a chain of one piece.)"""
     worked = work_block(project)
     seg, known = worked["segment"], worked["candidates"]
     truth = ok(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--truth")
-    assert truth["control"] == "true" and "hand-traced nodes" in truth["source"] and truth["warnings"] == []
+    assert truth["control"] == "true" and "hand-traced nodes" in truth["source"] and len(truth["segments"]) == 1
+    piece = truth["members"][0]
+    assert piece["warnings"] == []
     # tube B (the piece no segment covers), traced with the worker's tools: snapped ends a little inside the 90 um
-    assert 75.0 <= truth["measures"]["length_um"] <= 92.0 and truth["measures"]["radius_measured"] > 0.8
+    assert 75.0 <= piece["measures"]["length_um"] <= 92.0 and piece["measures"]["radius_measured"] > 0.8
     shift = ok(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--shift", seg)
-    assert shift["control"] == "false" and 0 < shift["measures"]["radius_measured"] < 0.5
+    assert shift["control"] == "false" and 0 < shift["members"][0]["measures"]["radius_measured"] < 0.5
+    truth["segment"], shift["segment"] = truth["segments"][0], shift["segments"][0]
     from vessel_trace.store import Store
 
     stored = Store(project)
@@ -518,41 +538,35 @@ def test_blind_review_and_controls(project: Path, monkeypatch: pytest.MonkeyPatc
     assert np.ptp(planted_b["radius_um"]) > 0  # measured by the tools, not the constant hand-traced 5 um
     assert np.abs(planted_b["points"][:, [0, 2]] - [70.0, 80.0]).max() < RADIUS  # on the hand-traced line
     copy, source = lines[shift["segment"]], lines[seg]
-    assert 2 <= len(source["points"]) - len(copy["points"]) <= 6  # 1 to 3 points cut off each end
+    cut_off = (
+        np.linalg.norm(np.diff(source["points"], axis=0), axis=1).sum()
+        - np.linalg.norm(np.diff(copy["points"], axis=0), axis=1).sum()
+    )
+    assert 2 * cli.TRACE_STEP_UM - 2 <= cut_off <= 6 * cli.TRACE_STEP_UM + 2  # 1 to 3 points cut off each end
     axes = [np.linalg.svd(t["points"] - t["points"].mean(axis=0))[2][0] for t in (copy, source)]
     assert 4.5 <= np.degrees(np.arccos(min(abs(axes[0] @ axes[1]), 1.0))) <= 12.5  # turned 5 to 12 degrees
-    # the blob is among the few candidates a verifier re-examines here; no control may be planted on such a one
-    with monkeypatch.context() as patch:  # as if the blob were selected for re-examination
-        patch.setattr(cli, "reexamined", lambda session, block: [known["blob"]])
-        message = refused(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--blob",
-                          known["blob"]["id"])  # fmt: skip
-    assert "outside the verifier's re-examination" in message
-    with monkeypatch.context() as patch:  # as if the blob were not selected for re-examination
-        patch.setattr(cli, "reexamined", lambda session, block: [])
-        blob = ok(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--blob", known["blob"]["id"])
-    assert blob["measures"]["along_z_share"] > 0.9 and blob["measures"]["length_um"] >= 40.0
-    planted_blob = Store(project)
-    blob_line = planted_blob.segments(ids=[blob["segment"]], reveal_controls=True)[0]
-    planted_blob.close()
-    assert blob["measures"]["length_um"] != 80.0 and "trace of" in blob["source"]  # traced, not a straight 80 um
-    assert np.linalg.norm(blob_line["points"] - np.asarray(known["blob"]["point"]), axis=1).min() > 0  # path points
-    assert "no dismissed along_z" in refused(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--blob",
-                                known["A"]["id"])  # fmt: skip
+    # paths through blobs are no longer planted: a blob cannot reach the length of a chain that counts
+    message = refused(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--blob", known["blob"]["id"])
+    assert "a blob cannot reach the 200 um a chain needs to count" in message
 
     listed = ok(project, "verifier", "v1", "review", "list", "--block", BLOCK)
-    controls = {truth["segment"], shift["segment"], blob["segment"]}
+    controls = {truth["segment"], shift["segment"]}
     with contextlib.closing(sqlite3.connect(project / "traces.sqlite")) as db:
         notes = [db.execute("select note from segments where id = ?", (c,)).fetchone()[0] for c in sorted(controls)]
-    assert notes == ["tube"] * 3  # the block worker's own note of the channel, not a template that marks a control
+    assert notes == ["tube"] * 2  # the block worker's own note of the channel, not a template that marks a control
+    assert all(set(c) == {"chain", "length_um", "members"} for c in listed["chains"])
+    listed["segments"] = [m for c in listed["chains"] for m in c["members"]]
     assert {s["id"] for s in listed["segments"]} == {seg} | controls
     assert all(set(s) == {"id", "channel", "block", "ends", "length_um", "n_points"} for s in listed["segments"])
     chosen = listed["dismissed_candidates"]
-    on_controls = {known["B"]["id"], known["blob"]["id"]}  # the true control runs along B, the blob control on it
+    on_controls = {known["B"]["id"]}  # the true control runs along B
     assert not on_controls & {c["id"] for c in chosen}
     assert all(set(c) == {"id", "point", "channel", "length_um", "score"} for c in chosen)
     number = lambda item: int(item["id"][1:])
     assert listed["segments"] == sorted(listed["segments"], key=number) and chosen == sorted(chosen, key=number)
-    assert ok(project, "verifier", "v1", "review", "list", "--block", BLOCK) == listed  # repeatable choice
+    assert ok(project, "verifier", "v1", "review", "list", "--block", BLOCK) == {
+        k: v for k, v in listed.items() if k != "segments"
+    }  # repeatable choice
     worker_view = ok(project, "worker", "w2", "candidates", "--block", BLOCK)["candidates"]
     assert not {"job", "disposed_by"} & set().union(*worker_view)
     seen = ok(project, "verifier", "v1", "candidates", "--block", BLOCK)["candidates"]
@@ -561,7 +575,7 @@ def test_blind_review_and_controls(project: Path, monkeypatch: pytest.MonkeyPatc
     assert seen == sorted(seen, key=number)
     for c in seen:  # no candidate on any segment, the worker's or a control: none marks either kind
         spots = np.array([c["point"]], float)
-        for t in [*lines.values(), blob_line]:
+        for t in lines.values():
             if t["id"] in {seg} | controls:
                 near = min(segment_distance(spots, a, b).min() for a, b in zip(t["points"][:-1], t["points"][1:]))
                 assert near > cli.ON_SEGMENT_UM
@@ -571,7 +585,7 @@ def test_blind_review_and_controls(project: Path, monkeypatch: pytest.MonkeyPatc
     branch = middle(lines[seg]) + [0.0, 0.0, -30.0]
     assert all(
         min(segment_distance(branch[None], a, b)[0] for a, b in zip(t["points"][:-1], t["points"][1:])) > 25.0
-        for t in [*lines.values(), blob_line]
+        for t in lines.values()
         if t["id"] in {seg} | controls
     )
     made_up = [
@@ -594,8 +608,9 @@ def test_blind_review_and_controls(project: Path, monkeypatch: pytest.MonkeyPatc
     assert not labels & (on_controls | {known["A"]["id"]}) and not any(":" in label for label in labels)  # no ends
     assert set(ok(project, "verifier", "v1", "summary", "--block", BLOCK)) == {
         "block",
-        "segments",
-        "accepted_length_um",
+        "counting",
+        "counting_segments",
+        "counting_length_um",
         "images",
     }
     for c in on_controls:  # neither judged nor revealed: a throwaway verdict would reveal the disposition
@@ -608,17 +623,18 @@ def test_blind_review_and_controls(project: Path, monkeypatch: pytest.MonkeyPatc
     evidence = ok(project, "verifier", "v1", "review", "evidence", seg)
     assert sorted(evidence) == ["images", "segment"]  # as for the controls below
     assert Path(evidence["images"][0]) == project / "views" / "v1" / f"{seg}_evidence.png"
+    verifier_views(project, "v1", seg)
     ok(project, "verifier", "v1", "review", "verdict", seg, "--verdict", "confirmed")
-    assert "judge all 4 segments of block" in refused(project, "verifier", "v1", "review", "reveal", seg)  # 3 left
+    assert "judge all 3 segments of block" in refused(project, "verifier", "v1", "review", "reveal", seg)  # 2 left
     assert "needs a reason" in refused(project, "verifier", "v1", "review", "verdict", shift["segment"], "--verdict",
                                        "rejected")  # fmt: skip
     for planted in controls:  # before a verdict every segment's evidence answer is the same: pictures only
         assert sorted(ok(project, "verifier", "v1", "review", "evidence", planted)) == ["images", "segment"]
+    verifier_views(project, "v1", truth["segment"])
     ok(project, "verifier", "v1", "review", "verdict", truth["segment"], "--verdict", "confirmed")
     shown_ends = ok(project, "verifier", "v1", "review", "evidence", truth["segment"])["ends"]  # like a worker's closed
     assert [e.split(" ", 1)[1].startswith("closed (") for e in shown_ends] == [True, True]
-    for false in (shift["segment"], blob["segment"]):
-        ok(project, "verifier", "v1", "review", "verdict", false, "--verdict", "rejected", "--reason", "no tube")
+    ok(project, "verifier", "v1", "review", "verdict", shift["segment"], "--verdict", "rejected", "--reason", "no tube")
     revealed = ok(project, "verifier", "v1", "review", "reveal", seg)  # every segment judged: reveals open
     assert revealed["class"] == "artery" and revealed["note"] == "tube" and len(revealed["evidence"]) == 1
     assert revealed["warnings"] == [] and revealed["measures"]["in_body_share"] == 1.0 and revealed["radius_um"]["max"]
@@ -626,14 +642,15 @@ def test_blind_review_and_controls(project: Path, monkeypatch: pytest.MonkeyPatc
     planted = ok(project, "verifier", "v1", "review", "reveal", truth["segment"])  # it looks like the worker's own
     assert (planted["class"], planted["confidence"]) == ("artery", "high") and planted["note"]
     assert Path(planted["evidence"][0]) == project / "views" / "w1" / f"{truth['segment']}_evidence.png"
-    shown = ok(project, "verifier", "v1", "review", "reveal", blob["segment"])
-    assert "within 25 degrees of z" in " ".join(shown["warnings"])  # the numbers only after the verdict
-    second = ok(project, "verifier", "v1", "review", "verdict", blob["segment"], "--verdict", "confirmed")
+    shown = ok(project, "verifier", "v1", "review", "reveal", shift["segment"])
+    assert shown["warnings"]  # the numbers only after the verdict
+    verifier_views(project, "v1", shift["segment"])
+    second = ok(project, "verifier", "v1", "review", "verdict", shift["segment"], "--verdict", "confirmed")
     assert second["verdict"] == "confirmed"  # a second verdict after the reveal; the control report keeps the first
     again = ok(project, "verifier", "v1", "review", "list", "--block", BLOCK)
-    assert again["segments"] == [] and again["dismissed_candidates"] == chosen
+    assert again["chains"] == [] and again["dismissed_candidates"] == chosen
     report = ok(project, "orchestrator", "o1", "control", "report", "--block", BLOCK)["report"]["v1"]
-    assert report["hit_rate"] == 1.0 and report["false_alarm_rate"] == 0.0 and report["controls_seen"] == 3
+    assert report["hit_rate"] == 1.0 and report["false_alarm_rate"] == 0.0 and report["chains_seen"] == 2
     assert "registered as worker" in refused(project, "verifier", "w1", "review", "verdict", seg, "--verdict",
                                              "confirmed")  # fmt: skip
     if chosen:
@@ -645,11 +662,11 @@ def test_blind_review_and_controls(project: Path, monkeypatch: pytest.MonkeyPatc
     assert "blocks reopen b0_0_0" in refused(project, "worker", "w2", "claim", BLOCK)
     assert "live controls" in refused(project, "orchestrator", "o1", "blocks", "reopen", BLOCK, "--note", "rework")
     voided = ok(project, "orchestrator", "o1", "review", "void", "v1", "--block", BLOCK, "--reason", "test")
-    assert voided["voided"] == 5 + len(again["dismissed_candidates"]) and voided["block_status"] == "traced"
+    assert voided["voided"] == 4 + len(again["dismissed_candidates"]) and voided["block_status"] == "traced"
     retired = ok(project, "orchestrator", "o1", "control", "retire", BLOCK)
     assert sorted(retired["retired"]) == sorted(controls)
     after = ok(project, "verifier", "v2", "review", "list", "--block", BLOCK)
-    assert {s["id"] for s in after["segments"]} == {seg}
+    assert {m["id"] for c in after["chains"] for m in c["members"]} == {seg}
     assert known["B"]["id"] in {c["id"] for c in after["dismissed_candidates"]}  # off every segment again; top score
     assert ok(project, "orchestrator", "o1", "blocks", "reopen", BLOCK, "--note", "rework")["block"]["status"] == "open"
     assert ok(project, "worker", "w2", "claim", BLOCK)["block"] == BLOCK
@@ -674,8 +691,8 @@ def test_controls_must_be_measurable(project: Path, monkeypatch: pytest.MonkeyPa
     assert "has a measurable radius" in message and "shift another segment" in message and len(calls) >= 2
     blob = worked["candidates"]["blob"]["id"]
     monkeypatch.setattr(cli, "reexamined", lambda session, block: [])
-    assert "cannot be traced" in refused(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--blob",
-                                         blob)  # fmt: skip
+    assert "a blob cannot reach" in refused(project, "orchestrator", "o1", "control", "add", "--block", BLOCK,
+                                            "--blob", blob)  # fmt: skip
 
     def first_refused(*args: object, **kwargs: object) -> dict:
         """measure_line refusing only the first (emptiest) copy."""
@@ -687,7 +704,7 @@ def test_controls_must_be_measurable(project: Path, monkeypatch: pytest.MonkeyPa
     calls.clear()
     monkeypatch.setattr(geometry, "measure_line", first_refused)
     out = ok(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--shift", worked["segment"])
-    assert len(calls) >= 2 and out["control"] == "false" and out["measures"]["radius_measured"] > 0  # next copy
+    assert len(calls) >= 2 and out["control"] == "false" and out["members"][0]["measures"]["radius_measured"] > 0
 
 
 def test_true_control_refusals(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -733,7 +750,7 @@ def test_true_control_refusals(project: Path, monkeypatch: pytest.MonkeyPatch) -
                         if measures["length_um"] > 60 else [])  # fmt: skip
     planted = ok(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--truth")
     assert "half" in planted["source"] and "of the pieces tried" in planted["source"]
-    assert 40.0 <= planted["measures"]["length_um"] <= 60.0
+    assert 40.0 <= planted["members"][0]["measures"]["length_um"] <= 60.0
 
 
 def test_shifted_control_must_be_off_every_vessel(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -792,8 +809,8 @@ def test_control_id_cannot_be_taken_by_a_worker(project: Path, monkeypatch: pyte
     worker[0].wait(timeout=300)
     traced = json.loads(output)
     assert "error" not in traced, (traced, "".join(errors))
-    assert traced["segment"] != planted["segment"]  # the worker waited and drew another id
-    control_picture = project / "views" / "w1" / f"{planted['segment']}_evidence.png"
+    assert traced["segment"] not in planted["segments"]  # the worker waited and drew another id
+    control_picture = project / "views" / "w1" / f"{planted['segments'][0]}_evidence.png"
     worker_picture = project / "views" / "w2" / f"{traced['segment']}_evidence.png"
     assert control_picture.is_file() and worker_picture.is_file()
     assert not list((project / "views" / "w1").glob(".*")) and (project / "segments.lock").read_text() == "free"
@@ -1082,7 +1099,8 @@ def test_rework_after_review_and_true_counts(project: Path, monkeypatch: pytest.
     done = ok(project, "worker", "w2", "finish", BLOCK, "--note", "reworked")
     every = len(ok(project, "orchestrator", "o1", "candidates", "--block", BLOCK)["candidates"])
     assert done["in_short"] == (
-        f"block {BLOCK}: 0 segments accepted (0 of them disputed by a review), 0 um in all; candidates: 0 accepted, "
+        f"block {BLOCK}: 0 segments accepted (0 of them disputed by a review), 0 um in all; chains: 0 count (0 um), "
+        "0 are fragments (0 um, `chains` shows how to grow them); candidates: 0 accepted, "
         f"{every} dismissed, 0 pending"
     )
 
@@ -1115,7 +1133,9 @@ def test_overlap_is_judged_again_at_accept(project: Path) -> None:
     assert joined_note["reason"] == "runs on into b1_0_0"
 
 
-def test_shifted_control_bends_the_other_way(project: Path, crowded_shift: None) -> None:
+def test_shifted_control_bends_the_other_way(
+    project: Path, crowded_shift: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A shifted control is no translated copy: a source bent to one side gives a control bent to the other side
     about its own axis, with about the source's length (turned and cut a little at the ends)."""
     from vessel_trace.store import Store
@@ -1135,9 +1155,10 @@ def test_shifted_control_bends_the_other_way(project: Path, crowded_shift: None)
     pending = [c["id"] for c in ok(project, "worker", "w1", "candidates", "--disposition", "pending")["candidates"]]
     ok(project, "worker", "w1", "dismiss", *pending, "--reason", "not a tube")
     ok(project, "worker", "w1", "finish", BLOCK, "--note", "one bent tube")
+    monkeypatch.setattr(cli, "control_line", painted_control_line)  # the empty ground of the copy made measurable
     planted = ok(project, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--shift", source)
     store = Store(project)
-    copy = store.segments(ids=[planted["segment"]], reveal_controls=True)[0]["points"]
+    copy = store.segments(ids=[planted["segments"][0]], reveal_controls=True)[0]["points"]
     store.close()
 
     def bulge(points: np.ndarray) -> np.ndarray:
@@ -1239,6 +1260,7 @@ def test_batch_two_texts(project: Path, monkeypatch: pytest.MonkeyPatch) -> None
     a = worked["candidates"]["A"]["id"]
     dry = ok(project, "verifier", "v1", "trace", end_at(project, a, 0), A_END, "--channel", "sma", "--dry-run")
     assert set(dry) == {"segment", "stored", "dry_run", "images"} and dry["dry_run"] == "dry1"
+    verifier_views(project, "v1", seg)
     ok(project, "verifier", "v1", "review", "verdict", seg, "--verdict", "confirmed", "--evidence", "dry1")
     blob = worked["candidates"]["blob"]["id"]
     ok(project, "verifier", "v1", "review", "verdict", blob, "--verdict", "rejected", "--reason", "a short tube")
@@ -1258,6 +1280,7 @@ def test_repair_after_a_confirmation(project: Path, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(cli, "reexamined", lambda session, block: [])
     assert "confirmed segment verdict only" in refused(project, "verifier", "v1", "review", "verdict", seg,
                                                        "--verdict", "rejected", "--reason", "x", "--repair", "y")  # fmt: skip
+    verifier_views(project, "v1", seg)
     ok(project, "verifier", "v1", "review", "verdict", seg, "--verdict", "confirmed", "--repair",
        "the trace stops 15 um short of the tube's end: trace on and join")  # fmt: skip
     ok(project, "verifier", "v1", "review", "finish", BLOCK, "--note", "one repair")
@@ -1628,6 +1651,7 @@ def test_low_contrast_network_pieces(tmp_path: Path, monkeypatch: pytest.MonkeyP
     before = [ok(folder, "verifier", "v1", "review", "evidence", seg) for seg in (warned, plain)]
     assert [sorted(b) for b in before] == [["images", "segment"]] * 2  # before the verdict: pictures only
     for seg in (warned, plain):
+        verifier_views(folder, "v1", seg)
         ok(folder, "verifier", "v1", "review", "verdict", seg, "--verdict", "confirmed")
     assert any(warning in w for w in ok(folder, "verifier", "v1", "review", "reveal", warned)["warnings"])
     assert not any("stand out" in w for w in ok(folder, "verifier", "v1", "review", "reveal", plain)["warnings"])
@@ -1888,7 +1912,7 @@ def test_verifier_rows_name_no_hidden_candidate(tmp_path: Path, monkeypatch: pyt
     assert b in listed and a not in listed
     named = {p for c in rows for side in c.get("meets", []) for p in side}
     assert named <= listed, named - listed
-    (line,) = ok(folder, "verifier", "v1", "review", "list", "--block", BLOCK)["segments"]
+    ((line,),) = [c["members"] for c in ok(folder, "verifier", "v1", "review", "list", "--block", BLOCK)["chains"]]
     assert 6.0 <= line["length_um"] / (line["n_points"] - 1) <= 10.0  # a traced line's 8 um step
 
 
@@ -2068,7 +2092,10 @@ def mixed(tmp_path_factory: pytest.TempPathFactory) -> dict:
         close(f, "w1", end)
     ok(f, "worker", "w1", "finish", BLOCK, "--note", "done")
     controls, refusals = {}, {}
+    from vessel_trace import store
+
     with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store, "CHAIN_MIN_UM", 40.0)  # as short_chains: a volume of short lines
         patch.setattr(cli, "FALSE_BODY_SHARE", 1.0)
         patch.setattr(cli, "FALSE_OVERLAP_SHARE", 1.0)
         patch.setattr(cli, "reexamined", lambda session, block: [])
@@ -2076,8 +2103,8 @@ def mixed(tmp_path_factory: pytest.TempPathFactory) -> dict:
                              ("shift_C", ["--shift", worker["C_hand"]]), ("shift_E", ["--shift", worker["E_faint"]]),
                              *([("blob", ["--blob", blob_ids[0]])] if blob_ids else [])):  # fmt: skip
             code, out = vt(f, "orchestrator", "o1", "control", "add", "--block", BLOCK, *option)
-            if code == 0:
-                controls[name] = out["segment"]
+            if code == 0:  # a chain of pieces: the first under the name, the others numbered on
+                controls |= {name if k == 0 else f"{name}_{k}": sid for k, sid in enumerate(out["segments"])}
             else:
                 refusals[name] = out["error"]
     session = cli.Session(cli.argparse.Namespace(project=str(f), job="o1", role="orchestrator", key="summary"))
@@ -2109,7 +2136,7 @@ def test_controls_go_through_the_workers_cut(mixed: dict) -> None:
         length = float(np.linalg.norm(np.diff(points, axis=0), axis=1).sum())
         outside = cli.nerve_distance(Project(mixed["folder"]), points) > cli.NERVE_MARGIN_UM
         assert beyond <= cli.WORK_SLACK_UM + 0.01 and length >= 40.0 and not outside.any(), (sid, beyond, length)
-    assert "give a segment id" in refused(mixed["folder"], "orchestrator", "o1", "control", "add", "--block", BLOCK,
+    assert "give a member of a chain" in refused(mixed["folder"], "orchestrator", "o1", "control", "add", "--block", BLOCK,
                                           "--shift", "")  # fmt: skip
 
 
@@ -2157,7 +2184,9 @@ def test_verifier_gets_ends_on_a_5_um_lattice(mixed: dict) -> None:
     centre, snap's "from", profile's "from" and "to"), lie on a 5 um lattice: an adopted line's ends sit on the 3 um
     cache grid, a control's do not; the exact ends stay reachable as point references sK:0 and sK:1."""
     folder = mixed["folder"]
-    listed = ok(folder, "verifier", "v2", "review", "list", "--block", BLOCK)["segments"]
+    listed = [
+        m for c in ok(folder, "verifier", "v2", "review", "list", "--block", BLOCK)["chains"] for m in c["members"]
+    ]
     assert listed and all(on_lattice(t["ends"]) for t in listed)
     some = listed[0]["id"]
     assert on_lattice(ok(folder, "verifier", "v2", "view", "--centre", f"{some}:0", "--width", "60")["centre"])
@@ -2174,6 +2203,7 @@ def test_reveal_names_no_other_segment(mixed: dict, tmp_path: Path) -> None:
     shutil.copytree(mixed["folder"], folder)  # verdicts here do not reach the other tests of the mixed project
 
     for sid in [*mixed["worker"].values(), *mixed["controls"].values()]:
+        verifier_views(folder, "v1", sid)
         ok(folder, "verifier", "v1", "review", "verdict", sid, "--verdict", "confirmed")
     for sid in [*mixed["worker"].values(), *mixed["controls"].values()]:
         for answer in (ok(folder, "verifier", "v1", "review", "reveal", sid),
@@ -2198,7 +2228,11 @@ def test_blind_review_of_every_origin(mixed: dict, tmp_path: Path, monkeypatch: 
     )
     low, high = mixed["work"]
     everyone = {**mixed["worker"], **mixed["controls"]}
-    listed = {t["id"]: t for t in ok(folder, "verifier", "v1", "review", "list", "--block", BLOCK)["segments"]}
+    listed = {
+        t["id"]: t
+        for c in ok(folder, "verifier", "v1", "review", "list", "--block", BLOCK)["chains"]
+        for t in c["members"]
+    }
     assert set(listed) == set(everyone.values())
     for name, sid in everyone.items():
         ends = np.asarray(listed[sid]["ends"], float)
@@ -2208,9 +2242,10 @@ def test_blind_review_of_every_origin(mixed: dict, tmp_path: Path, monkeypatch: 
         assert sorted(before) == ["images", "segment"], (name, before)
         assert on_lattice(ok(folder, "verifier", "v1", "view", "--centre", f"{sid}:0", "--width", "60")["centre"])
     assert widths == [cli.VERIFIER_CUT_UM / 2] * len(everyone)
-    assert "blob" in mixed["controls"], mixed["refusals"]  # every kind of control is here
+    assert "a blob cannot reach" in mixed["refusals"]["blob"]  # the blob path is no control any more
     revealed = {}
     for sid in everyone.values():
+        verifier_views(folder, "v1", sid)
         ok(folder, "verifier", "v1", "review", "verdict", sid, "--verdict", "confirmed")
     for name, sid in everyone.items():
         revealed[name] = ok(folder, "verifier", "v1", "review", "reveal", sid)
@@ -2290,8 +2325,10 @@ def test_reveal_waits_for_every_segment_verdict(mixed: dict, tmp_path: Path) -> 
     on every accepted segment `review list` gives it for the block, so no reveal can inform a first verdict."""
     folder = tmp_path / "copy"
     shutil.copytree(mixed["folder"], folder)
-    listed = [t["id"] for t in ok(folder, "verifier", "v1", "review", "list", "--block", BLOCK)["segments"]]
+    listed = [t["id"] for c in ok(folder, "verifier", "v1", "review", "list", "--block", BLOCK)["chains"]
+              for t in c["members"]]  # fmt: skip
     first, *rest = listed
+    verifier_views(folder, "v1", first)
     ok(folder, "verifier", "v1", "review", "verdict", first, "--verdict", "confirmed")
     message = refused(folder, "verifier", "v1", "review", "reveal", first)
     assert message == (f"judge all {len(listed)} segments of block {BLOCK} first: {len(rest)} are left; `review list "
@@ -2302,6 +2339,7 @@ def test_reveal_waits_for_every_segment_verdict(mixed: dict, tmp_path: Path) -> 
     # the control report counts the verdict held at the first reveal; a change after it is listed, never scored
     shifted = next(sid for name, sid in mixed["controls"].items() if name != "truth" and sid in rest)
     # rejected above: a false control rightly rejected
+    verifier_views(folder, "v1", shifted)
     ok(folder, "verifier", "v1", "review", "verdict", shifted, "--verdict", "confirmed")  # changed after the reveal
     report = ok(folder, "orchestrator", "o1", "control", "report", "--block", BLOCK)["report"]["v1"]
     false_first = first in [sid for name, sid in mixed["controls"].items() if name != "truth"]  # confirmed above
@@ -2391,6 +2429,7 @@ def test_verdict_evidence_by_id_or_file_name(project: Path, monkeypatch: pytest.
     ok(project, "verifier", "v1", "review", "evidence", seg)
     folder = project / "views" / "v1"
     given = f"v1.png,views/v1/v1.png,{folder / 'v1.png'},{seg}_evidence.png,{seg}_evidence"
+    verifier_views(project, "v1", seg)
     out = ok(project, "verifier", "v1", "review", "verdict", seg, "--verdict", "confirmed", "--evidence", given)
     from vessel_trace.store import Store
 
@@ -2435,6 +2474,7 @@ def test_verifier_sees_ends_after_its_verdict(project: Path, monkeypatch: pytest
     seg = worked["segment"]
     sample(monkeypatch)
     assert "ends" not in ok(project, "verifier", "v1", "review", "evidence", seg)  # not judged yet
+    verifier_views(project, "v1", seg)
     ok(project, "verifier", "v1", "review", "verdict", seg, "--verdict", "confirmed", "--repair", "join its end")
     ends = [f"{seg}:0 closed (image_edge)", f"{seg}:1 leaves the block to b1_0_0"]
     assert ok(project, "verifier", "v1", "review", "evidence", seg)["ends"] == ends
@@ -2553,6 +2593,7 @@ def test_a_confirmed_vessel_is_not_lost_unseen(project: Path, monkeypatch: pytes
     seg = work_block(project)["segment"]
     a = known_candidates(project)["A"]["id"]
     sample(monkeypatch)
+    verifier_views(project, "v1", seg)
     ok(project, "verifier", "v1", "review", "verdict", seg, "--verdict", "confirmed", "--repair", "trace it on")
     ok(project, "verifier", "v1", "review", "finish", BLOCK, "--note", "x")
     ok(project, "orchestrator", "o1", "blocks", "reopen", BLOCK, "--note", f"repair {seg}")
@@ -2633,6 +2674,7 @@ def test_exports_and_score(project: Path, tmp_path: Path) -> None:
     assert out["trees"] == 1 and out["nodes"] == len(np.loadtxt(swc, comments="#"))
     unverified = ok(project, "orchestrator", "o1", "score", "--block", BLOCK, "--verified")
     assert unverified["traced_length_um"] == 0 and unverified["recall"] == 0.0
+    verifier_views(project, "v1", seg)
     ok(project, "verifier", "v1", "review", "verdict", seg, "--verdict", "confirmed")
     verified = ok(project, "orchestrator", "o1", "score", "--block", BLOCK, "--verified")
     tables = ok(project, "orchestrator", "o1", "export", "--tables", str(tmp_path / "n.csv"), str(tmp_path / "s.csv"))
@@ -2962,3 +3004,751 @@ def test_commands_as_processes(project: Path) -> None:
         "error": "`accept` is for the worker role; this job runs as verifier",
         "images": [],
     }
+
+
+def verifier_views(folder: Path, job: str, segment: str) -> list[str]:
+    """Make a verifier's two views of a segment that a confirmed verdict needs (check_seen): from above and from the
+    side across the segment, 40 um thick, without traces.
+
+    Args:
+        folder: Project folder.
+        job: Verifier job.
+        segment: Segment id.
+
+    Returns:
+        The two view ids.
+    """
+    from vessel_trace.store import Store
+
+    with contextlib.closing(Store(folder)) as stored:
+        points = stored.segments(ids=[segment], reveal_controls=True)[0]["points"]
+    extent = np.ptp(points, axis=0)
+    across = np.array([-(points[-1] - points[0])[1], (points[-1] - points[0])[0], 0.0])
+    across = across / np.linalg.norm(across) if np.linalg.norm(across) > 1e-6 else np.array([1.0, 0.0, 0.0])
+    along = float(np.linalg.norm(extent[:2])) + 40.0
+    made = []
+    for normal, width, height in (("z", extent[0] + 40.0, extent[1] + 40.0),
+                                  (",".join(f"{v:.4f}" for v in across), along, extent[2] + 40.0)):  # fmt: skip
+        made.append(ok(folder, "verifier", job, "view", "--centre", segment, "--normal", normal, "--width",
+                       f"{min(width, 330.0):.0f}", "--height", f"{min(height, 330.0):.0f}", "--thickness", "40",
+                       "--no-traces")["view"])  # fmt: skip
+    return made
+
+
+CHAIN_TUBES = [  # (a, b, radius) of sma tubes in a 300 x 300 x 120 um image, blocks of 200 um, overlap 20 um
+    ((10, 20, 30), (210, 150, 30), 5),  # P: a diagonal of 238 um, three network pieces 8 um apart
+    ((180, 20, 80), (180, 160, 80), 5),  # Q: two pieces 8 um apart (a fragment and its continuation)
+    ((20, 190, 40), (58, 190, 40), 22),  # R: a wide tube in two parts (capsules: the bodies end at x 80 and 105)
+    ((127, 190, 40), (175, 190, 40), 22),
+    ((20, 190, 95), (160, 190, 95), 22),  # S: a wide tube, two pieces 26 um apart over a bright tube
+    ((5, 20, 110), (215, 200, 110), 5),  # T: in the hand-traced tree only (the true control chain)
+]
+
+
+def chain_pieces() -> dict[str, list[list[float]]]:
+    """The network pieces of the chain project by name (lines every 5 um or less).
+
+    Returns:
+        {name: line}.
+    """
+    a, b = np.array(CHAIN_TUBES[0][0], float), np.array(CHAIN_TUBES[0][1], float)
+    along = (b - a) / np.linalg.norm(b - a)
+    on_p = lambda start, stop: [list(a + t * along) for t in np.linspace(start, stop, int((stop - start) // 5) + 2)]
+    straight = lambda fixed, axis, start, stop: [
+        [*(fixed[:axis]), float(v), *(fixed[axis:])] for v in np.linspace(start, stop, int((stop - start) // 5) + 2)
+    ]
+    return {
+        "P1": on_p(2.0, 76.0), "P2": on_p(84.0, 158.0), "P3": on_p(166.0, 236.0),
+        "Q1": straight([180.0, 80.0], 1, 25.0, 100.0), "Q2": straight([180.0, 80.0], 1, 108.0, 155.0),
+        "R1": straight([190.0, 40.0], 0, 22.0, 78.0), "R2": straight([190.0, 40.0], 0, 104.0, 175.0),
+        "S1": straight([190.0, 95.0], 0, 22.0, 78.0), "S2": straight([190.0, 95.0], 0, 104.0, 158.0),
+    }  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def chained(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    """A prepared and claimed block whose sma network pieces lie along tubes P, Q, R and S (chain_pieces), and a
+    hand-traced tube T: the chain rule's project.
+
+    Args:
+        tmp_path_factory: pytest's factory of folders.
+
+    Returns:
+        {"folder", "ids": {piece name: candidate id}}.
+    """
+    import types
+
+    import vessel_trace
+
+    root = tmp_path_factory.mktemp("chained")
+    shape, voxel = (30, 150, 150), np.array([2.0, 2.0, 4.0])
+    z, y, x = np.indices(shape)
+    points = (np.stack([x, y, z], axis=-1).reshape(-1, 3) + 0.5) * voxel
+    value = np.zeros(len(points))
+    for a, b, r in CHAIN_TUBES:
+        value = np.maximum(value, 180.0 * (segment_distance(points, np.array(a, float), np.array(b, float)) <= r))
+    rng = np.random.default_rng(0)
+    image = root / "synthetic.ims"
+    with h5py.File(image, "w") as file:
+        info = file.create_group("DataSetInfo/Image")
+        for i in range(3):
+            info.attrs[f"ExtMin{i}"] = bytes_array("0.000")
+            info.attrs[f"ExtMax{i}"] = bytes_array(f"{shape[2 - i] * voxel[i]:.3f}")
+        for channel in range(3):
+            signal = value if channel == 0 else np.zeros(len(points))
+            volume = BACKGROUND + ndimage.gaussian_filter(signal.reshape(shape), BLUR_UM[::-1] / voxel[::-1])
+            volume = np.rint(volume + rng.normal(0, 3, shape)).astype(np.uint16)
+            group = file.create_group(f"DataSetInfo/Channel {channel}")
+            group.attrs["Color"] = bytes_array("1.000 1.000 1.000")
+            group.attrs["ColorRange"] = bytes_array("0 4000")
+            for level in range(2):
+                if level:
+                    volume = bin_level(volume, (True, True, True))
+                g = file.create_group(f"DataSet/ResolutionLevel {level}/TimePoint 0/Channel {channel}")
+                for axis, size in zip("ZYX", volume.shape, strict=True):
+                    g.attrs[f"ImageSize{axis}"] = bytes_array(str(size))
+                g.create_dataset("Data", data=volume, chunks=(8, 16, 16))
+    np.savez(root / "regions.npz", labels=np.full((30, 30, 12), 3, np.uint8), voxel_size=np.array([10.0] * 3))
+    a, b = np.array(CHAIN_TUBES[5][0], float), np.array(CHAIN_TUBES[5][1], float)
+    nodes = [a + t * (b - a) for t in np.linspace(0, 1, 11)]
+    (root / "tree.nodes.csv").write_text("node_id,x_um,y_um,z_um,radius_um\n" + "".join(
+        f"{i + 1},{p[0]},{p[1]},{p[2]},5\n" for i, p in enumerate(nodes)))  # fmt: skip
+    (root / "tree.segments.csv").write_text("segment_id,start_node,end_node\n" + "".join(
+        f"{i + 1},{i + 1},{i + 2}\n" for i in range(10)))  # fmt: skip
+    lines = chain_pieces()
+
+    def pieces(image: np.ndarray, origin: np.ndarray, spacing: np.ndarray, **options: float) -> list[dict]:
+        """The pieces of chain_pieces as network candidates."""
+        return [{"point": line[len(line) // 2], "ends": [line[0], line[-1]], "line": line, "network": True,
+                 "length_um": float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum()), "along_z": False,
+                 "axis": list((np.array(line[-1]) - line[0]) / np.linalg.norm(np.array(line[-1]) - line[0])),
+                 "meets": [[], []], "prominence": 12.0, "low_contrast": False, "width_um": 12.0}
+                for line in lines.values()]  # fmt: skip
+
+    fake = types.ModuleType("vessel_trace.network")
+    fake.network = pieces
+    f = root / "project"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "vessel_trace.network", fake)
+        patch.setattr(vessel_trace, "network", fake, raising=False)
+        ok(f, "orchestrator", "o1", "init", "--image", str(image), "--regions", str(root / "regions.npz"),
+           "--truth-nodes", str(root / "tree.nodes.csv"), "--truth-segments", str(root / "tree.segments.csv"),
+           "--block-size", "200", "--overlap", "20", "--network-channels", "sma")  # fmt: skip
+        for job, role in (("w1", "worker"), ("v1", "verifier")):
+            ok(f, "orchestrator", "o1", "job", "add", job, "--as", role)
+        ok(f, "orchestrator", "o1", "blocks", "make", "--labels", "3")
+        ok(f, "orchestrator", "o1", "prepare", BLOCK, "--percentile", "95", "--channels", "sma")
+    ok(f, "worker", "w1", "claim", BLOCK)
+    found = ok(f, "orchestrator", "o1", "candidates", "--block", BLOCK)["candidates"]
+    ids = {}
+    for name, line in lines.items():
+        match = [c["id"] for c in found if np.allclose(c["ends"][0], line[0], atol=0.06)]
+        assert len(match) == 1, (name, line[0], [(c["channel"], c["ends"]) for c in found])
+        ids[name] = match[0]
+    return {"folder": f, "ids": ids}
+
+
+def adopt_and_accept(folder: Path, candidate: str, note: str) -> dict:
+    """Adopt one candidate and accept its segment (low confidence: a wide tube trips the radius warning).
+
+    Args:
+        folder: Project folder.
+        candidate: Candidate id.
+        note: The note.
+
+    Returns:
+        The accept answer, with "segment".
+    """
+    sid = ok(folder, "worker", "w1", "adopt", candidate)["segments"][0]["segment"]
+    return ok(folder, "worker", "w1", "accept", sid, "--class", "artery", "--confidence", "low", "--note", note)
+
+
+def test_a_fragment_grows_into_a_chain(chained: dict, tmp_path: Path) -> None:
+    """Chain rule: an accepted piece answers with its chain and, as a fragment, a `next` that offers the piece ahead;
+    adopted pieces whose ends continue each other within 25 um are joined by the tool, end to end, both ways; the
+    chain counts from 200 um; `chains` lists the fragments first with their continuations."""
+    folder = Path(shutil.copytree(chained["folder"], tmp_path / "copy"))
+    ids = chained["ids"]
+    first = adopt_and_accept(folder, ids["P1"], "P1")
+    p1 = first["segment"]
+    assert first["chain"] == {"id": p1, "members": [p1], "length_um": first["chain"]["length_um"], "counts": False,
+                              "short_by_um": first["chain"]["short_by_um"]}  # fmt: skip
+    assert 60 < first["chain"]["length_um"] < 80 and first["chain"]["short_by_um"] > 120
+    assert first["next"].startswith(f"chain {p1} is ") and f"`adopt {ids['P2']}`" in first["next"]
+    second = adopt_and_accept(folder, ids["P2"], "P2")
+    p2 = second["segment"]
+    assert second["joined"] == [
+        {"end": f"{p2}:0", "other": p1, "distance_um": second["joined"][0]["distance_um"], "also_joined": f"{p1}:1"}
+    ]  # end to end: each end to the other segment
+    assert set(second["chain"]["members"]) == {p1, p2} and not second["chain"]["counts"]
+    third = adopt_and_accept(folder, ids["P3"], "P3")
+    assert third["chain"]["counts"] and len(third["chain"]["members"]) == 3 and "next" not in third
+    assert third["chain"]["length_um"] >= 200 and third["chain"]["short_by_um"] == 0
+    q1 = adopt_and_accept(folder, ids["Q1"], "Q1")["segment"]
+    listed = ok(folder, "worker", "w1", "chains")
+    assert (listed["counting"], listed["fragments"]) == (1, 1) and "counting_under_200_um_in_block" not in listed
+    assert ok(folder, "orchestrator", "o1", "chains", "--block", BLOCK)["counting_under_200_um_in_block"] == 0
+    fragment = listed["chains"][0]  # fragments first
+    assert fragment["id"] == q1 and not fragment["counts"]
+    assert fragment["open_ends"][f"{q1}:1"][0]["adopt"] == ids["Q2"]  # the piece ahead, 8 um on
+    assert all(o.get("adopt") != ids["Q2"] for o in fragment["open_ends"][f"{q1}:0"])  # not behind the other end
+    assert "chains:" in ok(folder, "worker", "w1", "summary")["in_short"]
+
+
+def test_a_join_across_a_gap_needs_the_stain(chained: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A join of ends farther apart than 25 um is refused where the stain does not go on between them (R: a dark gap),
+    saying to trace between them, and goes through where it does (S: a bright tube); a reject answers with the chains
+    that are left."""
+    folder = Path(shutil.copytree(chained["folder"], tmp_path / "copy"))
+    ids = chained["ids"]
+    answers = [adopt_and_accept(folder, ids[n], n) for n in ("R1", "R2")]
+    assert not any("joined" in a for a in answers)  # 26 um apart: the tool joins within 25 um only
+    r1, r2 = (a["segment"] for a in answers)
+    message = refused(folder, "worker", "w1", "end", f"{r1}:1", "--state", "joined", "--other", r2)
+    assert message.startswith(f"{r1}:1 lies ") and "needs the stain to go on between them" in message
+    assert f"`trace {r1}:1 " in message and "--channel sma`" in message
+    s1, s2 = (adopt_and_accept(folder, ids[n], n)["segment"] for n in ("S1", "S2"))
+    cache = cli.Session.cache  # no vessel body anywhere: the tube response alone carries the join over the bright gap
+    monkeypatch.setattr(cli.Session, "cache", lambda self, block, channel: (data := cache(self, block, channel))
+                        | {"depth": np.zeros_like(data["depth"])})  # fmt: skip
+    joined = ok(folder, "worker", "w1", "end", f"{s1}:1", "--state", "joined", "--other", s2)
+    assert joined["other"] == s2 and set(joined["chain"]["members"]) == {s1, s2} and "next" in joined
+    gone = ok(folder, "worker", "w1", "reject", s2, "--note", "test")
+    assert gone["chains"] == [{"id": s1, "members": [s1], "length_um": gone["chains"][0]["length_um"],
+                               "counts": False, "short_by_um": gone["chains"][0]["short_by_um"]}]  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def chain_traced(chained: dict, tmp_path_factory: pytest.TempPathFactory) -> dict:
+    """The chain project traced: chain P (counts), fragments Q1 and S1 + S2, every end settled, the block finished;
+    then a true control chain (on T) and the shifted copy of chain P planted.
+
+    Args:
+        chained: The prepared project.
+        tmp_path_factory: pytest's factory of folders.
+
+    Returns:
+        {"folder", "worker": {name: segment}, "controls": {"truth": [members], "shift": [members]}}.
+    """
+    folder = Path(shutil.copytree(chained["folder"], tmp_path_factory.mktemp("traced") / "project"))
+    ids, worker = chained["ids"], {}
+    for name in ("P1", "P2", "P3", "Q1", "S1", "S2"):
+        worker[name] = adopt_and_accept(folder, ids[name], name)["segment"]
+    ok(folder, "worker", "w1", "end", f"{worker['S1']}:1", "--state", "joined", "--other", worker["S2"])
+    pending = [c["id"] for c in ok(folder, "worker", "w1", "candidates", "--disposition", "pending", "--all")
+               ["candidates"]]  # fmt: skip
+    ok(folder, "worker", "w1", "dismiss", *pending, "--reason", "not a tube")
+    for end in ok(folder, "worker", "w1", "summary")["todo"]["open_ends"]:
+        close(folder, "w1", end)
+    finished = ok(folder, "worker", "w1", "finish", BLOCK, "--note", "done")
+    assert finished["chains"]["counting"] == 1 and finished["chains"]["fragments"] == 2
+    controls = {}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cli, "reexamined", lambda session, block: [])  # the real control_line at the real 200 um
+        for name, option in (("truth", ["--truth"]), ("shift", ["--shift", worker["P2"]])):
+            out = ok(folder, "orchestrator", "o1", "control", "add", "--block", BLOCK, *option)
+            controls[name] = out["segments"]
+            controls[f"{name}_pieces_from"] = out["pieces_from"]
+    return {"folder": folder, "worker": worker, "controls": controls}
+
+
+ORIGINAL_CONTROL_LINE = cli.control_line
+
+
+def painted_control_line(data: dict, points: np.ndarray) -> dict:
+    """cli.control_line on arrays with a faint tube painted along the line (radius 5 um), as if a real fainter tube
+    lay where a shifted copy lands: the synthetic volume is empty there, and no worker could trace empty ground.
+
+    Args:
+        data: Cached arrays.
+        points: (n, 3) line in um.
+
+    Returns:
+        As cli.control_line.
+    """
+    from scipy.spatial import cKDTree
+
+    shape = data["image"].shape
+    z, y, x = np.indices(shape)
+    grid = np.stack([x, y, z], axis=-1).reshape(-1, 3) * data["spacing"] + data["origin"]
+    distance = cKDTree(cli.dense(points)).query(grid)[0].reshape(shape)
+    near = distance <= 5.0
+    painted = data | {
+        "image": np.where(near, np.maximum(data["image"], 120.0), data["image"]),
+        "depth": np.where(near, np.maximum(data["depth"], 5.0 - distance), data["depth"]),
+    }
+    return ORIGINAL_CONTROL_LINE(painted, points)
+
+
+def test_control_chains(chain_traced: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Controls are chains: the true control is T cut into joined pieces of 60 to 150 um that count together; the
+    false control copies the whole chain P with its joins (as many members, about as long); the blob path is refused
+    with the reason; a fragment cannot be shifted."""
+    from vessel_trace.store import Store
+
+    folder, controls = chain_traced["folder"], chain_traced["controls"]
+    with contextlib.closing(Store(folder)) as stored:
+        chains = {c["chain"]: c for c in stored.chains(block=BLOCK, reveal_controls=False)}
+        lines = {t["id"]: t for t in stored.segments(block=BLOCK, reveal_controls=True)}
+    length = lambda sid: float(np.linalg.norm(np.diff(lines[sid]["points"], axis=0), axis=1).sum())
+    truth, shift = controls["truth"], controls["shift"]
+    assert len(truth) >= 2 and all(lines[sid]["control"] == "true" for sid in truth)
+    assert len(shift) >= 2 and all(lines[sid]["control"] == "false" for sid in shift)  # cut anew, as the truth
+    gaps = []
+    for members in (truth, shift):  # 60 to 150 um (on the line's points: within half a step), the last at least 40
+        assert all(55.0 <= length(sid) <= 155.0 for sid in members[:-1]) and length(members[-1]) >= 40.0
+        for a, b in itertools.pairwise(members):  # a stretch left out between pieces: 0 to 20 um here, never more
+            gap = float(np.linalg.norm(lines[a]["points"][-1] - lines[b]["points"][0]))
+            assert gap <= 20.0 + 1e-6, gap
+            gaps.append(gap)
+    assert max(gaps) > 1.0  # pieces do not meet end to end exactly (review 8: every control join had coincided)
+    for members in (truth, shift):
+        chain = next(c for c in chains.values() if set(c["members"]) == set(members))
+        assert chain["counts"], chain
+    worker = chain_traced["worker"]
+    monkeypatch.setattr(cli, "MAX_CONTROLS", 2)  # the limit counts control chains, not their segments
+    assert "the block has 2 control chains already (at most 2 per block)" in refused(
+        folder, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--truth"
+    )
+    monkeypatch.setattr(cli, "MAX_CONTROLS", 12)
+    assert "a blob cannot reach the 200 um" in refused(folder, "orchestrator", "o1", "control", "add", "--block",
+                                                        BLOCK, "--blob", "c1")  # fmt: skip
+    assert "no member of a worker's chain that counts" in refused(folder, "orchestrator", "o1", "control", "add",
+                                                                   "--block", BLOCK, "--shift", worker["Q1"])  # fmt: skip
+    # the block has 3 members of the worker's counting chains: too few to draw piece lengths from, 60 to 150 um
+    assert controls["truth_pieces_from"].startswith("piece lengths 60 to 150 um (block b0_0_0 holds only 3 members")
+    assert "gaps 0 to 20 um (only 2 end-to-end joins there)" in controls["truth_pieces_from"]
+    seen_chains = ok(folder, "orchestrator", "o1", "chains", "--block", BLOCK)  # controls counted apart
+    assert seen_chains["control_chains"] == 2 and not {m for c in seen_chains["chains"] for m in c["members"]} & (
+        set(truth) | set(shift)
+    )
+    seen_chains = ok(folder, "orchestrator", "o1", "chains", "--block", BLOCK)  # controls counted apart
+    assert seen_chains["control_chains"] == 2 and not {m for c in seen_chains["chains"] for m in c["members"]} & (
+        set(truth) | set(shift)
+    )
+    report = ok(folder, "orchestrator", "o1", "control", "report", "--block", BLOCK)
+    assert report["listed_worker_chains"] == {
+        BLOCK: {"worker_chains": 1, "branching": 0, "counting_under_200_um_in_block": 0}
+    }
+
+
+def test_control_pieces_take_the_workers_lengths(
+    chain_traced: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With enough members of the worker's counting chains in the block (here the limit lowered to 3), a control's
+    pieces take their lengths from them (drawn with replacement; the last piece the rest, or added to the piece before
+    when under 40 um), and every piece is resampled at a trace's step."""
+    from vessel_trace.store import Store
+
+    folder = Path(shutil.copytree(chain_traced["folder"], tmp_path / "copy"))
+    for name, value in (("PIECE_SOURCE_MIN", 3), ("MAX_CONTROLS", 12), ("FALSE_BODY_SHARE", 1.0),
+                        ("FALSE_OVERLAP_SHARE", 1.0), ("control_line", painted_control_line)):  # fmt: skip
+        monkeypatch.setattr(cli, name, value)
+    out = ok(folder, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--shift", chain_traced["worker"]["P1"])
+    assert out["piece_lengths"] == "block"
+    assert out["pieces_from"].startswith(
+        f"piece lengths from the 3 members of the worker's chains that count in {BLOCK}"
+    )
+    with contextlib.closing(Store(folder)) as stored:
+        lines = {t["id"]: t for t in stored.segments(reveal_controls=True)}
+    length = lambda sid: float(np.linalg.norm(np.diff(lines[sid]["points"], axis=0), axis=1).sum())
+    pool = [length(chain_traced["worker"][n]) for n in ("P1", "P2", "P3")]
+    *drawn, last = out["segments"]
+    half = 1.0  # exact lengths along the line, its points resampled
+    assert drawn and all(min(abs(length(sid) - p) for p in pool) < half for sid in drawn)
+    assert length(last) >= 40.0
+    for sid in out["segments"]:
+        steps = np.linalg.norm(np.diff(lines[sid]["points"], axis=0), axis=1)
+        assert np.ptp(steps) < 0.5 and abs(steps.mean() - cli.TRACE_STEP_UM) < 4.1
+
+
+def test_the_verifier_judges_chains(chain_traced: dict, tmp_path: Path) -> None:
+    """The verifier's list gives the chains that count, controls and the worker's alike (same keys, length in the
+    block), never a fragment; its views draw no fragment; `review evidence --chain` shows the longest path and names
+    the side branches; `review verdict --chain` judges every member that has no verdict of this job, and a confirmed
+    one needs views from above and from the side of each member (the refusal names the members without them)."""
+    folder = Path(shutil.copytree(chain_traced["folder"], tmp_path / "copy"))
+    worker, controls = chain_traced["worker"], chain_traced["controls"]
+    listed = ok(folder, "verifier", "v1", "review", "list", "--block", BLOCK)
+    members = {m["id"] for c in listed["chains"] for m in c["members"]}
+    assert members == {worker["P1"], worker["P2"], worker["P3"], *controls["truth"], *controls["shift"]}
+    assert len({tuple(sorted(c)) for c in listed["chains"]}) == 1  # the same keys for every chain
+    assert all(c["chain"] in {m["id"] for m in c["members"]} for c in listed["chains"])  # named by a listed member
+    drawn = ok(folder, "verifier", "v1", "view", "--block", BLOCK)["traces"]
+    assert worker["Q1"] not in drawn and worker["S1"] not in drawn and worker["P1"] in drawn
+    p_chain = next(c["chain"] for c in listed["chains"] if worker["P1"] in {m["id"] for m in c["members"]})
+    shown = ok(folder, "verifier", "v1", "review", "evidence", "--chain", worker["P3"])
+    assert sorted(shown) == ["chain", "channel", "cut_at_branch", "images", "path", "side_branches"]
+    assert shown["chain"] == p_chain and len(shown["path"]) == 3 and shown["side_branches"] == []
+    assert shown["path"][1] == worker["P2"]  # in order along the line
+    for chain in listed["chains"]:  # every chain answers with the same keys
+        assert sorted(ok(folder, "verifier", "v1", "review", "evidence", "--chain", chain["chain"])) == sorted(shown)
+    assert "is no member of a chain" in refused(folder, "verifier", "v1", "review", "evidence", "--chain", worker["Q1"])
+    message = refused(folder, "verifier", "v1", "review", "verdict", "--chain", p_chain, "--verdict", "confirmed",
+                      "--reason", "a tube")  # fmt: skip
+    assert message.startswith("a confirmed verdict needs views of your own that hold each segment")
+    assert all(worker[n] in message for n in ("P1", "P2", "P3"))
+    for command in re.findall(r"`(view [^`]+)`", message):  # the views the refusal names, sized to each member
+        ok(folder, "verifier", "v1", *command.split())
+    done = ok(folder, "verifier", "v1", "review", "verdict", "--chain", p_chain, "--verdict", "confirmed", "--reason",
+              "a tube")  # fmt: skip
+    assert set(done["targets"]) == {worker["P1"], worker["P2"], worker["P3"]}
+    again = refused(folder, "verifier", "v1", "review", "verdict", "--chain", p_chain, "--verdict", "rejected")
+    assert "holds a verdict of yours" in again
+    assert "--repair goes with one segment" in refused(folder, "verifier", "v1", "review", "verdict", "--chain",
+                                                       controls["truth"][0], "--verdict", "confirmed", "--repair", "x")  # fmt: skip
+    left = ok(folder, "verifier", "v1", "review", "list", "--block", BLOCK)["chains"]
+    assert p_chain not in {c["chain"] for c in left} and len(left) == 2
+    assert "give a segment" in refused(folder, "verifier", "v1", "review", "evidence")
+
+
+@pytest.mark.parametrize("members", [6, 2])
+def test_true_control_pieces_from_the_blocks_counting_members(
+    chained: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, members: int
+) -> None:
+    """A block with 6 members of the worker's counting chains (chains count from 40 um here) gives the true control's
+    pieces their lengths: every piece but the last has the length of one of them; with 2 members the control falls back
+    to 60 to 150 um and says so ("piece_lengths": "default")."""
+    from vessel_trace import store
+    from vessel_trace.store import Store
+
+    monkeypatch.setattr(store, "CHAIN_MIN_UM", 40.0)
+    folder = Path(shutil.copytree(chained["folder"], tmp_path / "copy"))
+    ids, accepted = chained["ids"], []
+    for name in ("P1", "P2", "P3", "Q1", "S1", "S2")[:members]:
+        accepted.append(adopt_and_accept(folder, ids[name], name)["segment"])
+    pending = [c["id"] for c in ok(folder, "worker", "w1", "candidates", "--disposition", "pending", "--all")
+               ["candidates"]]  # fmt: skip
+    ok(folder, "worker", "w1", "dismiss", *pending, "--reason", "not a tube")
+    for end in ok(folder, "worker", "w1", "summary")["todo"]["open_ends"]:
+        close(folder, "w1", end)
+    ok(folder, "worker", "w1", "finish", BLOCK, "--note", "done")
+    with contextlib.closing(Store(folder)) as stored:
+        lines = {t["id"]: t for t in stored.segments(reveal_controls=True)}
+        assert all(t["counts"] for t in stored.segments(ids=accepted))
+    length = lambda sid: float(np.linalg.norm(np.diff(lines[sid]["points"], axis=0), axis=1).sum())
+    pool = [length(sid) for sid in accepted]
+    out = ok(folder, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--truth")
+    with contextlib.closing(Store(folder)) as stored:
+        lines = {t["id"]: t for t in stored.segments(reveal_controls=True)}
+    *drawn, last = out["segments"]
+    if members == 6:
+        assert out["piece_lengths"] == "block" and drawn, out
+        half = 1.0  # exact lengths along the line, its points resampled
+        assert all(min(abs(length(sid) - p) for p in pool) < half for sid in drawn), ([length(s) for s in drawn], pool)
+        assert length(last) >= 40.0
+    else:
+        assert out["piece_lengths"] == "default" and "holds only 2 members" in out["pieces_from"]
+        assert all(55.0 <= length(sid) <= 155.0 for sid in drawn)
+    for sid in out["segments"]:  # resampled at a trace's step
+        steps = np.linalg.norm(np.diff(lines[sid]["points"], axis=0), axis=1)
+        assert np.ptp(steps) < 0.5 and abs(steps.mean() - cli.TRACE_STEP_UM) < 4.1
+
+
+def members_project(
+    chained: dict, tmp_path: Path, lines: dict[str, np.ndarray], joins: tuple = ()
+) -> tuple[Path, dict]:
+    """A copy of the chain project whose block holds the given lines as accepted segments of its worker (stored
+    directly: the views rule does not look at the image), ends joined as given, every other end closed, the block
+    finished, and a verifier v1.
+
+    Args:
+        chained: The prepared chain project.
+        tmp_path: The test's folder.
+        lines: {name: (n, 3) points}.
+        joins: (name, side, other name) per join.
+
+    Returns:
+        (project folder, {name: segment id}).
+    """
+    from vessel_trace.store import Store
+
+    folder = Path(shutil.copytree(chained["folder"], tmp_path / "members"))
+    (folder / "proof.png").write_bytes(b"png")
+    ids = {}
+    with contextlib.closing(Store(folder)) as stored:
+        for name, points in lines.items():
+            sid = stored.add_segment("w1", BLOCK, "sma", points, np.full(len(points), 5.0), {"length_um": 1.0})
+            stored.set_segment("w1", sid, "accepted", "artery", "high", name, ["proof.png"])
+            ids[name] = sid
+        for name, side, other in joins:
+            stored.set_end("w1", f"{ids[name]}:{side}", "joined", "", ids[other])
+        for e in stored.ends(BLOCK):
+            if e["state"] == "open":
+                stored.set_end("w1", e["id"], "closed", "fades")
+    pending = [c["id"] for c in ok(folder, "worker", "w1", "candidates", "--disposition", "pending", "--all")
+               ["candidates"]]  # fmt: skip
+    ok(folder, "worker", "w1", "dismiss", *pending, "--reason", "not a tube")
+    ok(folder, "worker", "w1", "finish", BLOCK, "--note", "done")
+    return folder, ids
+
+
+def follow_refusal(folder: Path, *verdict: str) -> int:
+    """Ask for a confirmed verdict, make exactly the views the refusal names, and ask again: it must pass.
+
+    Args:
+        folder: Project folder.
+        *verdict: The target (sK or --chain sK).
+
+    Returns:
+        The number of views made.
+    """
+    asked = ("review", "verdict", *verdict, "--verdict", "confirmed", "--reason", "a tube")
+    message = refused(folder, "verifier", "v1", *asked)
+    commands = re.findall(r"`(view [^`]+)`", message)
+    assert commands, message
+    for command in commands:
+        ok(folder, "verifier", "v1", *command.split())
+    assert "error" not in ok(folder, "verifier", "v1", *asked)
+    return len(commands)
+
+
+def test_following_the_views_refusal_always_passes(chained: dict, tmp_path: Path) -> None:
+    """Review 8: a U-shaped member, a steep one (120 um in z), one of 520 um and a chain of three: the refusal of a
+    confirmed verdict names views (a cover built with the rule's own holding function), and making exactly those
+    views lets the verdict pass."""
+    t = np.linspace(0.0, 1.0, 60)
+    lines = {
+        "U": np.concatenate([np.stack([20 + 160 * t, np.full(60, 30.0), np.full(60, 60.0)], axis=1),
+                             np.stack([np.full(30, 182.0), 40 + 100 * t[:30] * 2, np.full(30, 60.0)], axis=1),
+                             np.stack([180 - 160 * t, np.full(60, 150.0), np.full(60, 60.0)], axis=1)]),
+        "steep": np.stack([100 + 40 * np.cos(6 * t), 100 + 40 * np.sin(6 * t), 2 + 120 * t], axis=1),
+        "long": np.stack([20 + 180 * np.abs(np.sin(1.5 * np.pi * t)), 20 + 190 * t, 40 + 20 * np.sin(4 * t)], axis=1),
+        "a": np.stack([30 + 80 * t, np.full(60, 205.0), np.full(60, 100.0)], axis=1),
+        "b": np.stack([115 + 50 * t, 205 - 60 * t, np.full(60, 100.0)], axis=1),
+        "c": np.stack([170 + 30 * t, 140 - 100 * t, np.full(60, 100.0)], axis=1),
+    }  # fmt: skip
+    lengths = {k: float(np.linalg.norm(np.diff(v, axis=0), axis=1).sum()) for k, v in lines.items()}
+    assert lengths["long"] > 500 and np.ptp(lines["steep"][:, 2]) >= 120 and lengths["U"] > 300
+    joins = (("a", 1, "b"), ("b", 0, "a"), ("b", 1, "c"), ("c", 0, "b"))
+    folder, ids = members_project(chained, tmp_path, lines, joins)
+    made = [follow_refusal(folder, ids[name]) for name in ("U", "steep", "long")]
+    made.append(follow_refusal(folder, "--chain", ids["a"]))
+    assert all(made), made
+
+
+@pytest.mark.parametrize("loosening", ["tilted", "with traces", "too wide", "too thick", "part of it"])
+def test_views_that_do_not_count(chain_traced: dict, tmp_path: Path, loosening: str) -> None:
+    """Review 8: views that miss the rule do not count: a view tilted 30 degrees from z is not from above, views
+    made with the traces do not stand for one without, a view over 330 um wide or 60 um thick per tile does not
+    count, and a view that holds only part of the segment is not enough (90 % of its points)."""
+    folder = Path(shutil.copytree(chain_traced["folder"], tmp_path / "copy"))
+    sid = chain_traced["worker"]["P2"]
+    above = ["--normal", "z", "--width", "150", "--height", "150", "--thickness", "40"]
+    side = ["--normal", "-0.545,0.839,0", "--width", "150", "--height", "100", "--thickness", "40", "--no-traces"]
+    change = {
+        "tilted": ["--normal", "0.5,0,0.866", "--width", "150", "--height", "150", "--thickness", "40", "--no-traces"],
+        "with traces": above,
+        "too wide": ["--normal", "z", "--width", "400", "--height", "150", "--thickness", "40", "--no-traces"],
+        "too thick": ["--normal", "z", "--width", "150", "--height", "150", "--thickness", "80", "--no-traces"],
+        "part of it": ["--normal", "z", "--width", "30", "--height", "30", "--thickness", "40", "--no-traces"],
+    }[loosening]
+    if loosening == "with traces":
+        side = side[:-1]  # both made with the traces
+    ok(folder, "verifier", "v1", "view", "--centre", sid, *change)
+    ok(folder, "verifier", "v1", "view", "--centre", sid, *side)
+    message = refused(folder, "verifier", "v1", "review", "verdict", sid, "--verdict", "confirmed", "--reason", "x")
+    lacks = {"with traces": "without traces"}.get(loosening, "from above")
+    assert f"{sid} lacks a view {lacks}" in message or f"and one {lacks}" in message, message
+    ok(folder, "verifier", "v1", "view", "--centre", sid, *above, "--no-traces")  # the view that counts
+    ok(folder, "verifier", "v1", "review", "verdict", sid, "--verdict", "confirmed", "--reason", "x")
+
+
+def test_continuations_and_tool_joins_by_their_rules(
+    chained: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 8: continuations offer only pending candidates of the end's stain that lie ahead (by their offset and
+    their own direction) and off every accepted line, nearest first, and segments of other chains only; the tool
+    joins two ends only when they are opposed, face each other and lie within 25 um."""
+    folder = Path(shutil.copytree(chained["folder"], tmp_path / "copy"))
+    p1 = adopt_and_accept(folder, chained["ids"]["P1"], "P1")["segment"]
+    p2 = adopt_and_accept(folder, chained["ids"]["P2"], "P2")["segment"]  # joined to P1 by the tool, 8 um on
+    session = cli.Session(cli.argparse.Namespace(project=str(folder), job="w1", role="worker", key="chains"))
+    try:
+        line = session.store.segments(ids=[p2])[0]["points"]  # its open end 1 is grown
+        end, ahead = cli.outward(line, 1)
+        side = np.cross(ahead, [0.0, 0.0, 1.0])
+        side /= np.linalg.norm(side)
+        make = lambda cid, start, direction, channel="sma": {
+            "id": cid, "channel": channel, "point": (start + 20 * direction).tolist(), "disposition": "pending",
+            "line": [start.tolist(), (start + 20 * direction).tolist(), (start + 40 * direction).tolist()],
+        }  # fmt: skip
+        fake = [
+            make("c901", end + 12 * ahead, ahead),  # ahead, 12 um on: offered
+            make("c902", end + 20 * side, ahead),  # beside the end (offset 90 degrees off): not offered
+            make("c903", end + 8 * ahead, -ahead),  # running back: not offered
+            make("c904", end + 15 * ahead, ahead, "endomucin"),  # another stain: not offered
+            make("c905", end + 30 * ahead, ahead),  # ahead but lying on an accepted line (below): not offered
+        ]
+        plain = session.store.candidates
+        monkeypatch.setattr(session.store, "candidates", lambda block=None, disposition=None: fake
+                            if disposition == "pending" else plain(block, disposition))  # fmt: skip
+        on_line = session.on_accepted
+        monkeypatch.setattr(
+            session, "on_accepted", lambda point: np.allclose(point, fake[4]["point"]) or on_line(point)
+        )
+        chain = cli.chain_of(session, p1)
+        offers = cli.continuations(session, chain)[f"{p2}:1"]
+        assert [o.get("adopt") for o in offers] == ["c901"], offers
+        # the chain's own members are never offered: P1 lies 8 um from P2:0 (taken as open here)
+        assert all(
+            o.get("join") not in (p1, p2)
+            for o in cli.continuations(session, chain | {"open_ends": [f"{p2}:0"]})[f"{p2}:0"]
+        )
+    finally:
+        session.close()
+    x = np.array([1.0, 0.0, 0.0])
+    assert cli.continues(np.zeros(3), x, np.array([20.0, 0, 0]), -x)  # opposed, facing, 20 um
+    assert not cli.continues(np.zeros(3), x, np.array([30.0, 0, 0]), -x)  # 30 um: too far
+    assert not cli.continues(np.zeros(3), x, np.array([20.0, 0, 0]), np.array([0.0, 1.0, 0]))  # not opposed
+    assert not cli.continues(np.zeros(3), x, np.array([0.0, 20.0, 0]), -x)  # beside, not ahead
+    assert not cli.continues(np.zeros(3), x, np.array([5.0, 0, 0]), np.array([0.0, 1.0, 0]))  # 5 um, not opposed
+
+
+def test_a_refused_control_leaves_no_picture(
+    chain_traced: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 8: when the store refuses a control chain (one call, all or none), the evidence pictures drawn for its
+    members are removed as well."""
+    from vessel_trace import store
+
+    folder = Path(shutil.copytree(chain_traced["folder"], tmp_path / "copy"))
+    before = sorted(p.name for p in (folder / "views").rglob("*.png"))
+
+    def refuse(*args: object, **kwargs: object) -> list[str]:
+        """Store.add_control_chain refusing."""
+        raise ValueError("a join may be at most 25 um away")
+
+    monkeypatch.setattr(store.Store, "add_control_chain", refuse)
+    for name, value in (
+        ("FALSE_BODY_SHARE", 1.0),
+        ("FALSE_OVERLAP_SHARE", 1.0),
+        ("control_line", painted_control_line),
+    ):
+        monkeypatch.setattr(cli, name, value)  # a second copy beside the first one: let it reach the store
+    message = refused(folder, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--shift",
+                      chain_traced["worker"]["P1"])  # fmt: skip
+    assert "a join may be at most" in message
+    assert sorted(p.name for p in (folder / "views").rglob("*.png")) == before
+
+
+def test_chain_path_stops_a_member_at_a_branch(chained: dict, tmp_path: Path) -> None:
+    """Review 8: the evidence path through a T (b's end joined to the middle of a) runs along a only up to the join
+    and names a under cut_at_branch; the rest of a beyond the join is not drawn."""
+    t = np.linspace(0.0, 1.0, 40)
+    lines = {
+        "c": np.stack([np.full(40, 40.0), 60 * t, np.full(40, 60.0)], axis=1),  # up along y to a's start
+        "a": np.stack([40 + 160 * t, np.full(40, 60.0), np.full(40, 60.0)], axis=1),  # 160 um along x
+        "b": np.stack([np.full(40, 100.0), 60 + 150 * t, np.full(40, 60.0)], axis=1),  # from a's x 100 up along y
+    }
+    folder, ids = members_project(chained, tmp_path, lines, (("c", 1, "a"), ("a", 0, "c"), ("b", 0, "a")))
+    session = cli.Session(cli.argparse.Namespace(project=str(folder), job="o1", role="orchestrator", key="chains"))
+    try:
+        path, points, _, trimmed = cli.chain_path(session, cli.chain_of(session, ids["a"]), BLOCK)
+    finally:
+        session.close()
+    assert path == [ids["c"], ids["a"], ids["b"]] and trimmed == [ids["a"]]  # from c's free end, nearer the origin
+    on_a = points[np.abs(points[:, 1] - 60.0) < 1.0, 0]  # a drawn from x 40 to its point nearest the join at x 100
+    assert on_a.max() <= 106.0, on_a
+
+
+def test_a_chain_verdict_judges_the_blocks_members_only(chained: dict, tmp_path: Path) -> None:
+    """Review 8: `review verdict --chain` judges the chain's members in the block that `review list` gives; a member
+    in the neighbour block is left to that block's review."""
+    from vessel_trace.store import Store
+
+    t = np.linspace(0.0, 1.0, 40)
+    lines = {"a": np.stack([20 + 170 * t, np.full(40, 60.0), np.full(40, 60.0)], axis=1)}
+    folder, ids = members_project(chained, tmp_path, lines)
+    with contextlib.closing(Store(folder)) as stored:  # a second worker's segment in b1_0_0 joined to a
+        stored.register_job("w2", "worker")
+        stored.claim_block("w2", "b1_0_0")
+        beyond = stored.add_segment("w2", "b1_0_0", "sma", np.stack([195 + 80 * t, np.full(40, 60.0),
+                                    np.full(40, 60.0)], axis=1), np.full(40, 5.0), {"length_um": 1.0})  # fmt: skip
+        (folder / "proof2.png").write_bytes(b"png")
+        stored.set_segment("w2", beyond, "accepted", "artery", "high", "x", ["proof2.png"])
+        stored.set_end("w2", f"{beyond}:0", "joined", "", ids["a"])
+    assert {m["id"] for c in ok(folder, "verifier", "v1", "review", "list", "--block", BLOCK)["chains"]
+            for m in c["members"]} == {ids["a"]}  # fmt: skip
+    verifier_views(folder, "v1", ids["a"])
+    done = ok(folder, "verifier", "v1", "review", "verdict", "--chain", ids["a"], "--verdict", "confirmed", "--reason",
+              "x")  # fmt: skip
+    assert done["targets"] == [ids["a"]]
+
+
+def test_a_line_you_rejected_is_not_offered_again(chained: dict, tmp_path: Path) -> None:
+    """Review 8: a candidate whose adopted line this worker rejected (without --dismiss) is not offered as a
+    continuation; `next` says to dismiss it or trace by hand."""
+    folder = Path(shutil.copytree(chained["folder"], tmp_path / "copy"))
+    ids = chained["ids"]
+    q1 = adopt_and_accept(folder, ids["Q1"], "Q1")["segment"]
+    q2 = ok(folder, "worker", "w1", "adopt", ids["Q2"])["segments"][0]["segment"]
+    ok(folder, "worker", "w1", "reject", q2, "--note", "not convinced")
+    offers = next(c for c in ok(folder, "worker", "w1", "chains")["chains"] if c["id"] == q1)["open_ends"][f"{q1}:1"]
+    assert offers == [{"rejected": ids["Q2"], "gap_um": offers[0]["gap_um"]}]
+    closed = refused(folder, "worker", "w1", "end", f"{q1}:1", "--state", "closed", "--reason", "fades")  # goes on
+    assert "is not closed as fades" in closed
+    ok(folder, "worker", "w1", "view", "--centre", f"{q1}:1", "--width", "60")
+    answer = close(folder, "w1", f"{q1}:0")
+    assert f"{ids['Q2']}: you rejected its line: dismiss it or trace by hand" in answer["next"]
+
+
+def test_live_controls_are_absent_for_a_worker(chain_traced: dict, tmp_path: Path) -> None:
+    """Review 8: a live control (here the true control on T, whose end lies in the overlap strip of block b1_0_0) does
+    not exist for the worker of the neighbour block: not drawn in its views, not a point reference, not in `chains`,
+    not an overlap of its trace, and a join to it is refused exactly as one to a missing segment."""
+    from vessel_trace.store import Store
+
+    folder = Path(shutil.copytree(chain_traced["folder"], tmp_path / "copy"))
+    planted = set(chain_traced["controls"]["truth"]) | set(chain_traced["controls"]["shift"])
+    with contextlib.closing(Store(folder)) as stored:
+        lines = {t["id"]: t for t in stored.segments(reveal_controls=True) if t["id"] in planted}
+    near = max(chain_traced["controls"]["truth"], key=lambda sid: lines[sid]["points"][:, 0].max())
+    assert lines[near]["points"][:, 0].max() > 185.0  # in the overlap strip of b1_0_0 (its work box from x 180)
+    ok(folder, "orchestrator", "o1", "job", "add", "w2", "--as", "worker")
+    ok(folder, "orchestrator", "o1", "prepare", "b1_0_0", "--percentile", "95", "--channels", "sma")
+    ok(folder, "worker", "w2", "claim", "b1_0_0")
+    at = lambda x: f"{x:.0f},{20 + 180 * (x - 5) / 210:.0f},110"  # on T
+    shown = ok(folder, "worker", "w2", "view", "--centre", at(195), "--width", "80")
+    assert not set(shown["traces"]) & planted
+    assert refused(folder, "worker", "w2", "view", "--centre", near) == refused(
+        folder, "worker", "w2", "view", "--centre", "s999999"
+    ).replace("s999999", near)
+    assert not {m for c in ok(folder, "worker", "w2", "chains")["chains"] for m in c["members"]} & planted
+    traced = ok(folder, "worker", "w2", "trace", at(186), at(214), "--channel", "sma")
+    assert traced["measures"]["overlap_with"] not in planted and not any("lies on" in w for w in traced["warnings"])
+    ok(folder, "worker", "w2", "accept", traced["segment"], "--class", "artery", "--confidence", "low", "--note", "T")
+    join = ("end", f"{traced['segment']}:0", "--state", "joined", "--other")
+    assert refused(folder, "worker", "w2", *join, near) == refused(folder, "worker", "w2", *join, "s999999").replace(
+        "s999999", near
+    )
+
+
+def test_a_true_control_takes_a_stretch_of_a_long_piece(
+    chained: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 8: a true control takes at most TRUTH_STRETCH_UM of an uncovered hand-traced piece (here lowered to
+    150 um, chains counting from 40 um), the stretch a seeded choice, so a long piece does not fill the block."""
+    from vessel_trace import store
+
+    monkeypatch.setattr(store, "CHAIN_MIN_UM", 40.0)
+    monkeypatch.setattr(cli, "TRUTH_STRETCH_UM", 150.0)
+    folder, _ = members_project(chained, tmp_path, {"a": np.stack([np.linspace(20, 120, 30), np.full(30, 30.0),
+                                                                  np.full(30, 30.0)], axis=1)})  # fmt: skip
+    out = ok(folder, "orchestrator", "o1", "control", "add", "--block", BLOCK, "--truth")
+    assert "150 um of it from" in out["source"] and out["length_um"] <= 150.0, out["source"]
+
+
+def test_a_cut_is_drawn_again_until_the_pieces_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review 8: the stretches left out between pieces do not count; a draw whose pieces fall short of 200 um is
+    drawn again (counting_cut), so a line of 212 um still gives a chain that counts."""
+    line = {"points": np.stack([np.linspace(0.0, 212.0, 54), np.zeros(54), np.zeros(54)], axis=1),
+            "radius_um": np.full(54, 5.0)}  # fmt: skip
+    from vessel_trace import store
+
+    monkeypatch.setattr(store, "CHAIN_MIN_UM", 200.0)  # the real minimum
+    pools = ([100.0] * 5, [5.0, 5.0, 5.0, 5.0, 20.0])
+    short = lambda cuts: sum(b - a for a, b in cuts) < 200.0
+    seed = next(k for k in range(200) if short(cli.cut_pieces(line, np.random.default_rng(k), pools, 25.0)))
+    cuts = cli.counting_cut(line, np.random.default_rng(seed), pools, 25.0, False)
+    assert not short(cuts) and len(cuts) == 2

@@ -62,6 +62,7 @@ ALLOWED = {  # command -> roles that may run it
     ),
     **dict.fromkeys(("review evidence", "review verdict", "review reveal", "review finish"), ("verifier",)),
     **dict.fromkeys(("review list",), ("verifier", "orchestrator")),  # the orchestrator: --as JOB, read only
+    **dict.fromkeys(("chains",), ("worker", "orchestrator")),  # a verifier sees only chains that count (review list)
 }
 STAINS = {"sma": "SMA-488", "endomucin": "endomucin-568", "lyve1": "LYVE1-647"}
 PREPARE_SPACING_UM, PREPARE_MARGIN_UM = 3.0, 60.0
@@ -90,6 +91,26 @@ THIN_VIEW_UM = 25.0  # thickest slab of such a view (per tile)
 HELD_SHARE = 0.9  # share of a segment's points the worker's views must hold
 CONFIRMED_WITHDRAWN = "confirmed vessel withdrawn"  # the note of a reject of a segment a review confirmed
 MIN_LINE_UM = 40.0  # a line shorter than this trips the length warning; a control is never shorter
+# chain rule (spec, "The chain rule"): ends this close that continue each other are joined by the tool; a join across
+# more than this needs the stain to go on between the ends (the measure of check_fades on the straight connection)
+CHAIN_JOIN_UM = 25.0
+CONTINUE_COS = -0.5  # two ends continue each other when their outward directions have at most this cosine
+# continuations of an open end of a fragment: pending candidates of its stain with an end this close, ahead of it
+CONTINUE_REACH_UM, CONTINUE_AHEAD_COS, CONTINUE_NEAR_UM, CONTINUE_MAX = 60.0, 0.5, 10.0, 3
+DIRECTION_UM = 10.0  # the outward direction at an end runs from the first earlier point this far away (as the store's)
+SEEN_WIDTH_UM, SEEN_THICK_UM = 330.0, 60.0  # a verifier's views that count for a confirmed verdict: at most this
+SEEN_ABOVE_DEG, SEEN_SIDE_DEG = 15.0, 70.0  # from above: normal within this of z; from the side: at least this
+SEEN_CHUNK_UM, SEEN_PLAN_MAX_UM = 220.0, 290.0  # views planned for a verifier: chunks this far across in x, y / z
+SEEN_PLAN_SLAB_UM, SEEN_PLAN_MARGIN_UM = 40.0, 6.0  # their tiles' thickness and the room around a chunk
+CONTROL_PIECE_UM = (60.0, 150.0)  # control pieces when the block has too few members of counting chains to draw from
+PIECE_SOURCE_MIN = (
+    5  # members (joins) of the worker's counting chains a block needs to give control pieces (gaps) their lengths
+)
+CONTROL_GAP_UM = (0.0, 20.0)  # stretches left out between control pieces when the block has too few joins to draw from
+FALSE_GAP_MAX_UM = 25.0  # the longest stretch left out between the pieces of a false control
+TRUTH_STRETCH_UM = 400.0  # a true control takes at most this much of an uncovered hand-traced piece
+TRIM_MARGIN_UM = 5.0  # a shifted copy is trimmed only as far as CHAIN_MIN_UM + this remains (205 um)
+SHIFT_TRIES = 8  # places and draws a shifted copy tries before it is refused
 CLOSE_FACE_UM = 10.0  # image_edge and leaves_volume close an end only this close to the image's face (or no data ahead)
 NERVE_MARGIN_UM = 50.0  # candidates and lines are kept within this distance of a labelled voxel (sheath, gap, core)
 EVIDENCE_DEPTH_SMOOTH_UM = 20.0  # evidence projections: how smoothly the slab follows the line's depth
@@ -97,7 +118,7 @@ EVIDENCE_DEPTH_UM = 15.0  # evidence projections: only this far from the line's 
 EVIDENCE_CUT_UM = (120.0, 4.0, 300.0)
 VERIFIER_LATTICE_UM = 5.0  # segment ends and points echoed from them are shown to a verifier on this lattice
 VERIFIER_CUT_UM = 120.0  # the verifier's evidence: one cut width for every segment (no measured radius in it)  # evidence cuts: at least, times the median radius, at most (um)
-MAX_CONTROLS = 6  # live controls per block
+MAX_CONTROLS = 6  # live control chains per block
 FALSE_BODY_SHARE = 0.15  # a shifted (false) control has at most this share of its points inside a vessel body
 FALSE_OVERLAP_SHARE = 0.1  # ... and at most this share on another segment
 TRUTH_WAYPOINT_UM = 60.0  # waypoint spacing along a hand-traced piece for a true control
@@ -280,8 +301,8 @@ def build_parser() -> Parser:
     p.add_argument("--block", required=True)
     kind = p.add_mutually_exclusive_group(required=True)
     kind.add_argument("--truth", action="store_true")
-    kind.add_argument("--shift", metavar="SEGMENT")
-    kind.add_argument("--blob", metavar="CANDIDATE")
+    kind.add_argument("--shift", metavar="SEGMENT")  # a member of the chain that counts whose copy is planted
+    kind.add_argument("--blob", metavar="CANDIDATE")  # refused since the chain rule (kept to say why)
     leaf(control, "report", "control report").add_argument("--block")
     leaf(control, "retire", "control retire").add_argument("block")
     job = commands.add_parser("job", add_help=False).add_subparsers(dest="sub", required=True, parser_class=Parser)
@@ -374,15 +395,19 @@ def build_parser() -> Parser:
     p = leaf(commands, "summary", "summary")
     p.add_argument("--block")
     p.add_argument("--counts", action="store_true")  # numbers only: the id lists as their lengths
+    leaf(commands, "chains", "chains").add_argument("--block")
     review = commands.add_parser("review", add_help=False).add_subparsers(
         dest="sub", required=True, parser_class=Parser
     )
     p = leaf(review, "list", "review list")
     p.add_argument("--block", required=True)
     p.add_argument("--as", dest="as_job")  # the orchestrator reads a verifier's list and reasons (read only)
-    leaf(review, "evidence", "review evidence").add_argument("segment")
+    p = leaf(review, "evidence", "review evidence")
+    p.add_argument("segment", nargs="?")
+    p.add_argument("--chain")  # the whole chain of this member in one picture
     p = leaf(review, "verdict", "review verdict")
-    p.add_argument("target")
+    p.add_argument("target", nargs="?")
+    p.add_argument("--chain")  # one verdict for every member of the chain in the block that has none of yours
     p.add_argument("--verdict", required=True, choices=("confirmed", "rejected", "uncertain"))
     p.add_argument("--repair", default="")  # with confirmed: a defect of the line the worker is to repair
     p.add_argument("--reason", default="")
@@ -396,6 +421,80 @@ def build_parser() -> Parser:
     p.add_argument("block")
     p.add_argument("--note", required=True)
     return root
+
+
+class WorkerStore:
+    """The store as a worker sees it: live controls (and their ends and chains) are absent from `segments`, `ends` and
+    `chains`; everything else is the store's own (its writes already answer for a control as for a missing id). A call
+    with reveal_controls=True (the segment lock's clean-up) gets the store's own answer."""
+
+    def __init__(self, store: object) -> None:
+        """Wrap a store.
+
+        Args:
+            store: The Store.
+        """
+        self._store = store
+
+    def __getattr__(self, name: str) -> object:
+        """Every other attribute is the store's.
+
+        Args:
+            name: Attribute name.
+
+        Returns:
+            The store's attribute.
+        """
+        return getattr(self._store, name)
+
+    def controls(self) -> set[str]:
+        """Ids of the live controls.
+
+        Returns:
+            The ids.
+        """
+        return {t["id"] for t in self._store.segments(status="accepted", reveal_controls=True) if t["control"]}
+
+    def segments(self, *args: object, **kwargs: object) -> list[dict]:
+        """Store.segments without live controls (unless reveal_controls is asked for).
+
+        Args:
+            *args: As Store.segments.
+            **kwargs: As Store.segments.
+
+        Returns:
+            The rows.
+        """
+        if kwargs.get("reveal_controls"):
+            return self._store.segments(*args, **kwargs)
+        hidden = self.controls()
+        return [t for t in self._store.segments(*args, **kwargs) if t["id"] not in hidden]
+
+    def ends(self, *args: object, **kwargs: object) -> list[dict]:
+        """Store.ends without the ends of live controls.
+
+        Args:
+            *args: As Store.ends.
+            **kwargs: As Store.ends.
+
+        Returns:
+            The ends.
+        """
+        hidden = self.controls()
+        return [e for e in self._store.ends(*args, **kwargs) if e["segment"] not in hidden]
+
+    def chains(self, *args: object, **kwargs: object) -> list[dict]:
+        """Store.chains without the chains of live controls (a control chain is all controls).
+
+        Args:
+            *args: As Store.chains.
+            **kwargs: As Store.chains.
+
+        Returns:
+            The chains.
+        """
+        hidden = self.controls()
+        return [c for c in self._store.chains(*args, **kwargs) if not set(c["members"]) <= hidden]
 
 
 class Session:
@@ -443,14 +542,16 @@ class Session:
 
     @cached_property
     def store(self):
-        """The record store (store.Store), opened on first use.
+        """The record store (store.Store), opened on first use; for a worker seen through WorkerStore, so that no live
+        control reaches a worker by any path (offers, chains, listings, views, overlaps, point references).
 
         Returns:
-            The Store.
+            The Store (or a WorkerStore around it).
         """
         from vessel_trace.store import Store
 
-        return Store(self.folder)
+        store = Store(self.folder)
+        return WorkerStore(store) if self.role == "worker" else store
 
     def close(self) -> None:
         """Close the store and the image if they were opened.
@@ -782,7 +883,9 @@ class Session:
             )
             path = f"views/{self.job}/{name}.png"
             if not (
-                inside and re.fullmatch(r"v\d+|dry\d+_evidence|s\d+_evidence", name) and (self.folder / path).is_file()
+                inside
+                and re.fullmatch(r"v\d+|dry\d+_evidence|s\d+(_chain)?_evidence", name)
+                and (self.folder / path).is_file()
             ):
                 raise ValueError(
                     f"{value!r} is no picture of job {self.job}: give view ids such as v37 (dry2 for a dry run, s12_evidence "
@@ -836,11 +939,13 @@ class Session:
         if withdrawn := withdrawn_confirmed(self, block):  # shown when it happened
             summary["segments"]["confirmed by a review, then rejected by the worker"] = withdrawn
         length = sum(summary["accepted_length_um"].values())
-        counts = summary["candidates"]
+        counts, chains = summary["candidates"], summary["chains"]
         summary["in_short"] = (
             f"block {block}: {len(accepted)} segments accepted ({len(disputed)} of them disputed by a review), "
-            f"{length:.0f} um in all; candidates: {counts['accepted']} accepted, {counts['dismissed']} dismissed, "
-            f"{counts['pending']} pending"
+            f"{length:.0f} um in all; chains: {chains['counting']} count ({chains['counting_length_um']:.0f} um), "
+            f"{chains['fragments']} are fragments ({chains['fragment_length_um']:.0f} um, `chains` shows how to grow "
+            f"them); candidates: {counts['accepted']} accepted, {counts['dismissed']} dismissed, {counts['pending']} "
+            "pending"
         )
         return summary
 
@@ -859,24 +964,24 @@ class Session:
         """
         if self.role != "verifier":
             return candidates
-        lines = self.accepted_lines
-
-        def on_line(point: list[float]) -> bool:
-            """Whether a point lies within max(ON_SEGMENT_UM, the radius there) of an accepted line.
-
-            Args:
-                point: (x, y, z) in um.
-
-            Returns:
-                True when on a line.
-            """
-            tree, reach = lines
-            near = tree.query_ball_point(point, float(reach.max()))
-            gaps = np.linalg.norm(tree.data[near] - np.asarray(point, float), axis=1) if near else np.zeros(0)
-            return bool(np.any(gaps <= reach[near]))
-
-        kept = [c for c in candidates if lines is None or not on_line(c["point"])]
+        kept = [c for c in candidates if not self.on_accepted(c["point"])]
         return sorted(kept, key=lambda c: id_number(c["id"]))
+
+    def on_accepted(self, point: list[float]) -> bool:
+        """Whether a point lies within max(ON_SEGMENT_UM, the radius there) of an accepted line (accepted_lines).
+
+        Args:
+            point: (x, y, z) in um.
+
+        Returns:
+            True when on a line.
+        """
+        if self.accepted_lines is None:
+            return False
+        tree, reach = self.accepted_lines
+        near = tree.query_ball_point(point, float(reach.max()))
+        gaps = np.linalg.norm(tree.data[near] - np.asarray(point, float), axis=1) if near else np.zeros(0)
+        return bool(np.any(gaps <= reach[near]))
 
     @cached_property
     def accepted_lines(self):
@@ -898,8 +1003,8 @@ class Session:
         return (cKDTree(np.concatenate(samples)), np.concatenate(reach)) if samples else None
 
     def reviewable(self, block: str) -> tuple[list[dict], list[dict]]:
-        """What a verifier judges in a block: its accepted segments and the sample of dismissed candidates (reexamined,
-        screened), both in id-number order.
+        """What a verifier judges in a block: its accepted segments of chains that count (fragments are neither judged
+        nor shown) and the sample of dismissed candidates (reexamined, screened), both in id-number order.
 
         Args:
             block: Block id.
@@ -907,8 +1012,8 @@ class Session:
         Returns:
             (segments as Store.segments gives them, candidates as Store.candidates gives them).
         """
-        segments = sorted(self.store.segments(block=block, status="accepted"), key=lambda t: id_number(t["id"]))
-        return segments, self.screened(reexamined(self, block))
+        segments = [t for t in self.store.segments(block=block, status="accepted") if t["counts"]]
+        return sorted(segments, key=lambda t: id_number(t["id"])), self.screened(reexamined(self, block))
 
     def under_rework(self, segment: str | None) -> bool:
         """Whether an accepted segment is under rework: its current review rejected or uncertain, or a repair open.
@@ -1684,7 +1789,20 @@ def run(args: argparse.Namespace, s: Session) -> dict:
     if key == "control add":
         return control(args, s)
     if key == "control report":
-        return {"report": s.store.control_report(s.block(args.block)["id"] if args.block else None)}
+        from vessel_trace.store import CHAIN_MIN_UM
+
+        block = s.block(args.block)["id"] if args.block else None
+        listed = {}  # the known residual tell: control chains never branch, so a branching listed chain is a worker's
+        for b in [block] if block else [b["id"] for b in s.store.blocks() if b["status"] in ("traced", "reviewed")]:
+            worker = [c for c in s.store.chains(block=b, reveal_controls=True) if c["counts"]]
+            branching = 0
+            for c in worker:
+                path, _, _, trimmed = chain_path(s, c, b)
+                inside = [t for t in s.store.segments(ids=c["members"]) if t["block"] == b]
+                branching += len(path) < len(inside) or bool(trimmed)
+            short = sum(c["length_by_block"].get(b, 0.0) < CHAIN_MIN_UM for c in worker)  # the other residual tell
+            listed[b] = {"worker_chains": len(worker), "branching": branching, "counting_under_200_um_in_block": short}
+        return {"report": s.store.control_report(block), "listed_worker_chains": listed}
     if key == "control retire":
         return {"block": args.block} | s.store.retire_controls(s.job, args.block)
     if key == "review void":
@@ -1774,6 +1892,7 @@ def run(args: argparse.Namespace, s: Session) -> dict:
             "block": args.block,
             "status": "traced",
             "accepted_length_um": summary["accepted_length_um"],
+            "chains": s.store.summary(args.block)["chains"],  # fragments stay accepted, but only chains that count do
             "in_short": s.standing(args.block)["in_short"],
         } | (
             {"next": f"this session's work is done: block {args.block} is finished; end the session"}
@@ -1851,9 +1970,16 @@ def run(args: argparse.Namespace, s: Session) -> dict:
                         "you traced on the same place, then accept that one) or with `--withdraw-confirmed` and a "
                         "--note that says why the confirmed vessel is not one"
                     )
+            was = chain_of(s, args.segment)  # the chain it leaves: what is left of it may fall apart
             out = s.store.set_segment(s.job, args.segment, "rejected", note=note)
             if args.dismiss:  # nothing to trace by hand there: the candidate goes with its line
                 s.store.dispose_candidate(s.job, adopted, "dismissed", args.note)
+            left = {
+                c["chain"]: c for m in (was or {}).get("members", []) if m != args.segment and (c := chain_of(s, m))
+            }
+            nexts = [f"{adopted} is pending again: trace the tube by hand, or `dismiss {adopted} --reason ...`"] * bool(
+                adopted and not args.dismiss
+            ) + [grow(s, c) for c in left.values() if not c["counts"]]
             return (
                 {
                     "segment": args.segment,
@@ -1863,11 +1989,8 @@ def run(args: argparse.Namespace, s: Session) -> dict:
                     ],
                 }
                 | ({"dismissed": [adopted]} if args.dismiss else {})
-                | (
-                    {"next": f"{adopted} is pending again: trace the tube by hand, or `dismiss {adopted} --reason ...`"}
-                    if adopted and not args.dismiss
-                    else {}
-                )
+                | ({"chains": [brief(c) for c in left.values()]} if was and len(was["members"]) > 1 else {})
+                | ({"next": " ".join(nexts)} if nexts else {})
             )
         if found[0]["status"] == "accepted" and (found[0]["class"], found[0]["confidence"], found[0]["note"]) == (
             args.vessel_class,
@@ -1944,6 +2067,7 @@ def run(args: argparse.Namespace, s: Session) -> dict:
         for c in candidates:
             s.store.dispose_candidate(s.job, c, "accepted", segment=args.segment)
         joins = adopted_joins(s, args.segment, own_candidates.get(adopted)) if adopted else {}
+        chain = chain_of(s, args.segment)
         return (
             {
                 "segment": args.segment,
@@ -1952,7 +2076,8 @@ def run(args: argparse.Namespace, s: Session) -> dict:
                 "candidates_accepted": candidates,
             }
             | joins
-            | {"todo": s.todo(held["id"])}
+            | {"chain": brief(chain), "todo": s.todo(held["id"])}
+            | ({} if chain["counts"] else {"next": grow(s, chain)})
         )
     if key == "end":
         held = s.held()
@@ -1965,7 +2090,10 @@ def run(args: argparse.Namespace, s: Session) -> dict:
         before = next((e for e in s.store.ends() if e["id"] == args.end), None)
         if args.state == "closed" and before is not None:  # every closing reason answers for itself
             check_close(s, before, reason.strip().split(";")[0].strip())
+        if args.state == "joined" and before is not None:  # across more than CHAIN_JOIN_UM only where the stain goes on
+            check_gap(s, before, args.other)
         out = s.store.set_end(s.job, args.end, args.state, reason, args.other)
+        chain = chain_of(s, out["segment"])
         keys = ("id", "state", "reason", "other", "distance_um", "also_joined", "handed_to")
         same = before is not None and all(before.get(k) == out.get(k) for k in ("state", "reason", "other"))
         notes = (["not stored: a closed end keeps only its closing reason"] if dropped else []) + (
@@ -1984,8 +2112,46 @@ def run(args: argparse.Namespace, s: Session) -> dict:
         return (
             {k: out[k] for k in keys if out.get(k) not in (None, "")}
             | ({"note": "; ".join(notes)} if notes else {})
-            | {"todo": s.todo(held["id"])}
+            | {"chain": brief(chain), "todo": s.todo(held["id"])}
+            | ({} if chain["counts"] else {"next": grow(s, chain)})
         )
+    if key == "chains":
+        held = s.held(required=False)
+        block = s.block(args.block)["id"] if args.block else (held or {}).get("id")
+        if block is None:
+            raise ValueError("give --block B")
+        found = sorted(s.store.chains(block=block), key=lambda c: (c["counts"], -c["length_um"]))
+        controls = (  # the orchestrator counts control chains apart (a worker's store has none)
+            {t["id"] for t in s.store.segments(status="accepted", reveal_controls=True) if t["control"]}
+            if s.role == "orchestrator"
+            else set()
+        )
+        planted = [c for c in found if controls and set(c["members"]) <= controls]
+        found = [c for c in found if c not in planted]
+        rows = [
+            brief(c)
+            | {"anchored": c["anchored"]}
+            | ({} if c["counts"] else {"open_ends": continuations(s, c), "next": grow(s, c, short=True)})
+            for c in found
+        ]
+        counting = [c for c in found if c["counts"]]
+        from vessel_trace.store import CHAIN_MIN_UM
+
+        # the verifier is shown a chain's length in the block only: one that counts with less than CHAIN_MIN_UM there
+        # (through another block or an anchor) can only be a worker's, since a control never is (the accepted tell)
+        short = sum(c["length_by_block"].get(block, 0.0) < CHAIN_MIN_UM for c in counting)
+        return {
+            "block": block,
+            "counting": len(counting),
+            "counting_length_um": sum(c["length_um"] for c in counting),
+            "fragments": len(found) - len(counting),
+            **(
+                {"counting_under_200_um_in_block": short, "control_chains": len(planted)}
+                if s.role == "orchestrator"
+                else {}
+            ),
+            "chains": rows,  # fragments first, longest first: grow them; then the chains that count
+        }
     if key == "view":
         return view(args, s)
     if key == "look":
@@ -2081,9 +2247,14 @@ def run(args: argparse.Namespace, s: Session) -> dict:
             summary = {"task": f"rework: {task}"} | summary
         if s.role == "orchestrator" and block:
             summary["segments"]["confirmed by a review, then rejected by the worker"] = withdrawn_confirmed(s, block)
+        if s.role == "orchestrator":  # blocks a worker's write sent back to review (never told to the worker)
+            summary["sent_back_to_review"] = s.store.sent_back(block)
         if s.role == "verifier":  # blind: no verdicts, no worker decisions, no end states or id lists that could
             # single out a control (planted with both ends closed, never on an accepted candidate)
-            summary = {k: summary[k] for k in ("block", "segments", "accepted_length_um")}
+            # and no fragment: only the chains that count
+            summary = {"block": summary["block"]} | {
+                k: summary["chains"][k] for k in ("counting", "counting_segments", "counting_length_um")
+            }
         elif args.counts and "todo" in summary:  # numbers only: the id lists as their lengths
             summary["todo"] = {k: len(v) for k, v in summary["todo"].items()}
         return summary
@@ -2697,8 +2868,8 @@ def trace(args: argparse.Namespace, s: Session) -> dict:
 
 
 def view_traces(s: Session, centre: np.ndarray, reach: float) -> list[dict]:
-    """The segments a view draws: for a verifier the accepted ones, all drawn alike; for the others all but the
-    rejected ones, with their status.
+    """The segments a view draws: for a verifier the accepted ones of chains that count (no fragment), all drawn
+    alike; for the others all but the rejected ones, with their status.
 
     Args:
         s: The session.
@@ -2710,7 +2881,7 @@ def view_traces(s: Session, centre: np.ndarray, reach: float) -> list[dict]:
     """
     traces = []
     for t in s.store.segments(box=(centre - reach, centre + reach)):
-        if s.role == "verifier" and t["status"] == "accepted":
+        if s.role == "verifier" and t["status"] == "accepted" and t["counts"]:
             traces.append({"id": t["id"], "points": t["points"], "status": "accepted"})
         elif s.role != "verifier" and t["status"] != "rejected":
             traces.append({"id": t["id"], "points": t["points"], "status": t["status"]})
@@ -2898,6 +3069,7 @@ def adopted_joins(s: Session, segment: str, candidate: dict | None) -> dict:
             True when joined.
         """
         try:
+            check_gap(s, next(e for e in s.store.ends() if e["id"] == end), other)
             out = s.store.set_end(s.job, end, "joined", "", other)
         except ValueError as error:
             refused.append({"end": end, "other": other, "reason": str(error)})
@@ -2938,6 +3110,30 @@ def adopted_joins(s: Session, segment: str, candidate: dict | None) -> dict:
             end = f"{seg}:{side}"
             if candidate["id"] in names and state.get(end) == "open" and uncut(seg, c, side):
                 join(end, segment)
+    # ends that continue each other (chain rule): an open, uncut end of this segment and an open end of another
+    # accepted segment within CHAIN_JOIN_UM whose outward directions are opposed (cosine at most CONTINUE_COS) and
+    # that lie ahead of each other; both ends are joined, end to end
+    state = {e["id"]: e for e in s.store.ends()}
+    for side in (0, 1):
+        mine = f"{segment}:{side}"
+        if state[mine]["state"] != "open" or not uncut(segment, candidate, side):
+            continue
+        point, ahead = outward(lines[segment]["points"], side)
+        best = None
+        for e in state.values():
+            if e["state"] != "open" or e["segment"] == segment or e["segment"] not in lines:
+                continue
+            given = partners.get(lines[e["segment"]].get("candidate") or "")
+            if given is not None and not uncut(e["segment"], given, e["side"]):
+                continue  # an adopted end cut at the block face or the nerve margin goes on elsewhere
+            there, back = outward(lines[e["segment"]]["points"], e["side"])
+            gap = float(np.linalg.norm(there - point))
+            if continues(point, ahead, there, back) and (best is None or gap < best[0]):
+                best = (gap, e)
+        if best is not None and join(mine, best[1]["segment"]):
+            back_end = next(e for e in s.store.ends() if e["id"] == best[1]["id"])
+            if back_end["state"] == "open":  # the store joins it back only within 5 um of this end
+                join(best[1]["id"], segment)
     return ({"joined": joined} if joined else {}) | ({"join_refused": refused} if refused else {})
 
 
@@ -3311,42 +3507,211 @@ def view(args: argparse.Namespace, s: Session) -> dict:
     }
 
 
-def control(args: argparse.Namespace, s: Session) -> dict:
-    """`control add --block B (--truth | --shift SEGMENT | --blob CANDIDATE)`: plant one control segment in a traced
-    block, with an evidence PNG at the place of the block worker's own, a class and confidence drawn from the
-    worker's accepted segments of the block and a neutral note.
+def control_pools(s: Session, block: str) -> tuple[list[float], list[float]]:
+    """What a control chain takes its shape from: the lengths of the members of the block worker's chains that count,
+    and the gaps of their end-to-end joins (end to the partner's end it joins), both sorted (segment ids are random:
+    no draw may depend on their order).
 
-    --truth traces the longest uncovered piece of the hand-traced tree with the worker's own tools (waypoints every
-    TRUTH_WAYPOINT_UM, snapped, geometry.path) and stores the measured line; a piece whose trace trips a warning or
-    leaves the hand-traced line by more than its radius is refused and the next longest is tried. --shift keeps the
-    emptiest measurable copy with the radius measure_line gives it.
+    Args:
+        s: The session.
+        block: Block id.
+
+    Returns:
+        (member lengths in um, join gaps in um).
+    """
+    lines = {
+        t["id"]: t
+        for t in s.store.segments(block=block, status="accepted", reveal_controls=True)
+        if not t["control"] and t["counts"]
+    }
+    lengths = sorted(float(np.linalg.norm(np.diff(t["points"], axis=0), axis=1).sum()) for t in lines.values())
+    gaps = {}
+    for e in s.store.ends(block):
+        if e["state"] != "joined" or e["segment"] not in lines or e.get("other") not in lines:
+            continue
+        other, point = lines[e["other"]]["points"], np.asarray(e["point"], float)
+        at = np.asarray(e.get("join_point") or e["point"], float)
+        if min(np.linalg.norm(other[0] - at), np.linalg.norm(other[-1] - at)) <= 1.0:  # end to end, not a branch
+            gaps[tuple(sorted((e["segment"], e["other"])))] = float(np.linalg.norm(at - point))
+    return lengths, sorted(gaps.values())
+
+
+def slice_line(line: dict, first: float, last: float) -> dict:
+    """A piece of a measured line from arc length first to last, resampled at TRACE_STEP_UM like an adopted line, with
+    the whole line's per-point values at its points (the radius filled along the whole line, as a worker's line is
+    filled where a point has no reading of its own, interpolated; the other values of the nearest point) and the
+    summary values of the piece.
+
+    Args:
+        line: A measured line (control_line result), its points at a trace's step.
+        first: Arc length of the piece's first point, um.
+        last: Arc length of its last point, um (> first).
+
+    Returns:
+        The piece in the form of control_line (no "longest_gap_um": `measure` takes it from "in_body").
+    """
+    from vessel_trace import geometry
+
+    whole = np.asarray(line["points"], float)
+    arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(whole, axis=0), axis=1))])
+    at = np.linspace(first, last, max(2, round((last - first) / TRACE_STEP_UM) + 1))
+    points = np.stack([np.interp(at, arc, whole[:, a]) for a in range(3)], axis=1)
+    nearest = np.clip(np.searchsorted(arc, at), 1, len(arc) - 1)
+    nearest -= (at - arc[nearest - 1]) < (arc[nearest] - at)  # the nearer of the two points around each
+    part = {
+        k: np.asarray(line[k])[nearest]
+        for k in ("radius_point_um", "radius_half_um", "radius_spread_um", "radius_valid", "in_body", "contrast",
+                  "radius_resolved")
+        if k in line
+    } | {"radius_um": np.interp(at, arc, np.asarray(line["radius_um"], float))}  # fmt: skip
+    steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    weight = np.r_[steps, 0.0] / 2 + np.r_[0.0, steps] / 2  # the length each point stands for
+    contrast = np.asarray(part["contrast"], float)
+    weakest = int(np.nanargmin(contrast)) if np.isfinite(contrast).any() else 0
+    straight = float(np.linalg.norm(points[-1] - points[0]))
+    vertical = np.array([geometry._z_angle(p) <= 25.0 for p in np.diff(points, axis=0)])
+    return part | {
+        "points": points,
+        "radius_measured": float(np.mean(part["radius_valid"])) if "radius_valid" in part else 1.0,
+        "in_body_share": float(weight[np.asarray(part["in_body"], bool)].sum() / weight.sum()),
+        "length_um": float(steps.sum()),
+        "weakest": {"index": weakest, "contrast": float(contrast[weakest])},
+        "tortuosity": float(steps.sum()) / straight if straight > 0 else float("nan"),
+        "z_angle_deg": geometry._z_angle(points[-1] - points[0]),
+        "along_z_share": float(steps[vertical].sum() / steps.sum()),
+    }
+
+
+def cut_pieces(
+    line: dict, rng: np.random.Generator, pools: tuple[list[float], list[float]], gap_cap: float
+) -> list[tuple[float, float]]:
+    """Cut a measured control line into the pieces of a chain: piece lengths drawn with replacement from the block
+    worker's member lengths, and between two pieces a stretch left out whose length is drawn from its end-to-end join
+    gaps (control_pools; 60 to 150 um and 0 to 20 um when fewer than PIECE_SOURCE_MIN of either), at most the store's
+    join limit there and gap_cap; the last piece takes the rest when it is at least MIN_LINE_UM, else the rest goes
+    to the piece before (with no stretch left out).
+
+    Args:
+        line: A measured line.
+        rng: The seeded draw.
+        pools: (member lengths, join gaps) from control_pools.
+        gap_cap: Largest stretch left out between two pieces, um.
+
+    Returns:
+        [(first arc length, last arc length)] per piece, in order, um.
+    """
+    from vessel_trace.store import JOIN_CAP_UM, JOIN_MAX_UM, JOIN_RADII
+
+    lengths, gaps = pools
+    points, radius = np.asarray(line["points"], float), np.asarray(line["radius_um"], float)
+    arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+    total = float(arc[-1])
+    piece = lambda: (
+        float(rng.choice(lengths)) if len(lengths) >= PIECE_SOURCE_MIN else float(rng.uniform(*CONTROL_PIECE_UM))
+    )
+    gap = lambda: float(rng.choice(gaps)) if len(gaps) >= PIECE_SOURCE_MIN else float(rng.uniform(*CONTROL_GAP_UM))
+    out, start = [], 0.0
+    while True:
+        end = start + piece()
+        if end >= total:  # the last piece: the rest
+            out.append((start, total))
+            break
+        limit = min(gap_cap, JOIN_CAP_UM, max(JOIN_MAX_UM, JOIN_RADII * float(np.interp(end, arc, radius))))
+        following = end + min(gap(), limit)
+        out.append((start, end))
+        if total - following < MIN_LINE_UM:  # a short rest: to the piece before
+            out[-1] = (start, total)
+            break
+        start = following
+    return out
+
+
+def counting_cut(
+    line: dict, rng: np.random.Generator, pools: tuple[list[float], list[float]], gap_cap: float, anchored: bool
+) -> list[tuple[float, float]]:
+    """cut_pieces until the pieces of a chain that is not anchored add up to CHAIN_MIN_UM (the stretches left out
+    between them do not count), at most SHIFT_TRIES draws.
+
+    Args:
+        line: A measured line.
+        rng: The seeded draw (drawn on from draw to draw).
+        pools: (member lengths, join gaps) from control_pools.
+        gap_cap: Largest stretch left out between two pieces, um.
+        anchored: The chain is anchored (it counts at any length).
+
+    Returns:
+        [(first arc length, last arc length)] per piece, um.
+
+    Raises:
+        ValueError: If no draw reaches CHAIN_MIN_UM.
+    """
+    from vessel_trace.store import CHAIN_MIN_UM
+
+    total = float(np.linalg.norm(np.diff(line["points"], axis=0), axis=1).sum())
+    for _ in range(SHIFT_TRIES):
+        cuts = cut_pieces(line, rng, pools, gap_cap)
+        if anchored or sum(b - a for a, b in cuts) >= CHAIN_MIN_UM - 1e-6:
+            return cuts
+    raise ValueError(
+        f"the control line is {total:.0f} um long, and in {SHIFT_TRIES} draws its pieces never add up to "
+        f"{CHAIN_MIN_UM:.0f} um once the stretches between them are left out; plant another control"
+    )
+
+
+def control(args: argparse.Namespace, s: Session) -> dict:
+    """`control add --block B (--truth | --shift SEGMENT)`: plant one control chain in a traced block (spec, "The
+    chain rule": controls are chains too, at most MAX_CONTROLS chains per block), each member with an evidence PNG at
+    the place of the block worker's own, a class and confidence drawn from the worker's accepted segments of the block
+    and a note of the worker's.
+
+    --truth traces the longest uncovered piece of the hand-traced tree (at most TRUTH_STRETCH_UM of it, the stretch a
+    seeded choice) with the worker's own tools (waypoints every TRUTH_WAYPOINT_UM, snapped, geometry.path); a piece
+    whose trace trips a warning, leaves the hand-traced line by more than its radius or keeps less than CHAIN_MIN_UM
+    inside the block is refused and its halves (down to CHAIN_MIN_UM) and the next longest are tried. --shift copies
+    the longest path of the chain of SEGMENT (one that counts, all of it in the block), as `review evidence --chain`
+    draws it: its bends mirrored about its axis, turned 5 to 12 degrees, 1 to 3 points cut off each end (as far as
+    CHAIN_MIN_UM + TRIM_MARGIN_UM remain), resampled at a trace's step and moved 60 um or more to the emptiest place where it is
+    measurable, off every vessel body and segment; a copy cut at the work box or the nerve margin is kept when
+    CHAIN_MIN_UM remain (its cut end leaves the block, or the nerve, like a worker's line). A place that fails gives way
+    to the next quiet one, then to a new draw, at most SHIFT_TRIES in all. The measured line of either kind is cut into
+    joined pieces (cut_pieces), with stretches left out between them like the worker's join gaps (at most
+    FALSE_GAP_MAX_UM for a false control). --blob is refused: a blob path cannot reach CHAIN_MIN_UM.
 
     Args:
         args: Parsed arguments.
         s: The session.
 
     Returns:
-        {"segment", "control" ("true" or "false"), "source", "class", "confidence", "measures", "warnings"}.
+        {"chain" (its first member), "segments", "control" ("true" or "false"), "source", "length_um", "tries",
+        "piece_lengths" ("block" or "default"), "gap_lengths" ("block" or "default"), "pieces_from", "members":
+        [{"segment", "class", "confidence", "length_um", "measures", "warnings"}]}.
     """
+    from vessel_trace.store import ANCHOR_REASONS, CHAIN_MIN_UM
+
     block = s.block(args.block)
     work_low, work_high = block["work"]
-    for option, value in (("--shift", args.shift), ("--blob", args.blob)):
-        if value is not None and not value.strip():
-            raise ValueError(f"{option} is empty: give a segment id (--shift sK) or a candidate id (--blob cN)")
+    if args.blob is not None:
+        raise ValueError(
+            "blob paths are no longer planted: a blob cannot reach the 200 um a chain needs to count, so the chain "
+            "rule keeps it out by itself; plant `control add --block B --truth` or `--shift sK` instead"
+        )
+    if args.shift is not None and not args.shift.strip():
+        raise ValueError("--shift is empty: give a member of a chain that counts (--shift sK)")
     if block["status"] != "traced":
         raise ValueError(f"block {args.block} is {block['status']}; controls are planted in traced blocks only")
-    workers = [
-        t for t in s.store.segments(block=args.block, status="accepted", reveal_controls=True) if not t["control"]
-    ]
+    planted_here = s.store.segments(block=args.block, status="accepted", reveal_controls=True)
+    workers = [t for t in planted_here if not t["control"]]
     real = [(t["class"], t["confidence"]) for t in workers]
-    live = [t for t in s.store.segments(block=args.block, status="accepted", reveal_controls=True) if t["control"]]
+    live = {t["chain"] for t in planted_here if t["control"]}  # control chains of the block
     if len(live) >= MAX_CONTROLS:
-        raise ValueError(f"the block has {len(live)} controls already (at most {MAX_CONTROLS} per block)")
+        raise ValueError(f"the block has {len(live)} control chains already (at most {MAX_CONTROLS} per block)")
     if not real:
         raise ValueError(
             f"block {args.block} has no accepted segment of its worker: a control would be the only segment of the "
             "block; plant it in another block"
         )
+    pools = control_pools(s, args.block)
+    tries = 1
     if args.truth:
         import networkx as nx
         from scipy.spatial import cKDTree
@@ -3360,15 +3725,7 @@ def control(args: argparse.Namespace, s: Session) -> dict:
         )
         row = {int(n): i for i, n in enumerate(nodes[:, 0])}
         inside = np.all((nodes[:, 1:4] >= work_low) & (nodes[:, 1:4] <= work_high), axis=1)
-        covered = [
-            np.concatenate(
-                [
-                    np.linspace(a, b, max(2, int(np.linalg.norm(b - a)) + 1))
-                    for a, b in zip(t["points"][:-1], t["points"][1:], strict=True)
-                ]
-            )
-            for t in s.store.segments(status="accepted", box=block["work"])
-        ]
+        covered = [dense(t["points"]) for t in s.store.segments(status="accepted", box=block["work"])]
         tree = cKDTree(np.concatenate(covered)) if covered else None
         graph = nx.Graph()
         for a, b in edges:
@@ -3386,30 +3743,39 @@ def control(args: argparse.Namespace, s: Session) -> dict:
             far = max(nx.single_source_dijkstra_path_length(sub, next(iter(part))).items(), key=lambda kv: kv[1])[0]
             lengths, paths = nx.single_source_dijkstra(sub, far)
             end = max(lengths, key=lengths.get)
-            if lengths[end] >= 40.0:
+            if lengths[end] >= CHAIN_MIN_UM:
                 pieces.append((lengths[end], paths[end]))
         if not pieces:
-            raise ValueError(f"block {args.block} holds no uncovered piece of the hand-traced tree of 40 um or more")
+            raise ValueError(
+                f"block {args.block} holds no uncovered piece of the hand-traced tree of {CHAIN_MIN_UM:.0f} um or more "
+                "(a true control is a chain that counts); plant one in another block"
+            )
         channel, kind = s.project.channels[0]["name"], "true"
         data, refused_pieces, line = s.cache(args.block, channel), [], None
-        # longest first; a refused piece is tried again as its two halves (down to MIN_LINE_UM), so a piece that turns
-        # back or crosses a hole still gives its clean parts
-        queue = [
-            (
-                length,
-                nodes[best, 1:4],
-                nodes[best, 4],
-                f"hand-traced nodes {nodes[best[0], 0]:.0f} to {nodes[best[-1], 0]:.0f}",
-            )
-            for length, best in sorted(pieces, key=lambda piece: -piece[0])
-        ]
+        # longest first; a refused piece is tried again as its two halves (down to CHAIN_MIN_UM), so a piece that
+        # turns back or crosses a hole still gives its clean parts
+        queue = []
+        for length, best in sorted(pieces, key=lambda piece: -piece[0]):
+            polyline, radius = nodes[best, 1:4], nodes[best, 4]
+            label = f"hand-traced nodes {nodes[best[0], 0]:.0f} to {nodes[best[-1], 0]:.0f}"
+            if length > TRUTH_STRETCH_UM:  # a stretch of it, its place drawn with a seed made from the piece
+                arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(polyline, axis=0), axis=1))])
+                seed = hashlib.sha256(np.round(polyline, 3).tobytes() + args.block.encode()).hexdigest()
+                begin = float(np.random.default_rng(int(seed, 16) % 2**32).uniform(0.0, length - TRUTH_STRETCH_UM))
+                along = np.unique(
+                    np.r_[begin, arc[(arc > begin) & (arc < begin + TRUTH_STRETCH_UM)], begin + TRUTH_STRETCH_UM]
+                )
+                polyline = np.stack([np.interp(along, arc, polyline[:, a]) for a in range(3)], axis=1)
+                radius, length = np.interp(along, arc, radius), TRUTH_STRETCH_UM
+                label += f", {TRUTH_STRETCH_UM:.0f} um of it from {begin:.0f} um on"
+            queue.append((length, polyline, radius, label))
         tried, source = 0, None
         while queue:
             length, polyline, radius, label = queue.pop(0)
             tried += 1
             name = f"{label} ({length:.0f} um)"
             arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(polyline, axis=0), axis=1))])
-            if length >= 2 * MIN_LINE_UM:  # its halves, queued in case this piece is refused
+            if length >= 2 * CHAIN_MIN_UM:  # its halves, queued in case this piece is refused
                 cut = np.array([np.interp(arc[-1] / 2, arc, polyline[:, a]) for a in range(3)])
                 r_cut = float(np.interp(arc[-1] / 2, arc, radius))
                 first = arc < arc[-1] / 2
@@ -3427,10 +3793,10 @@ def control(args: argparse.Namespace, s: Session) -> dict:
                 refused_pieces.append(f"{name}: the tools cannot trace it ({error})")
                 queue += [(arc[-1] / 2, *half) for half in halves]
                 continue
-            dense = np.linspace(0, arc[-1], max(2, math.ceil(arc[-1]) + 1))  # the hand line every 1 um
-            hand = np.stack([np.interp(dense, arc, polyline[:, a]) for a in range(3)], axis=1)
+            hand = dense(polyline)
             distance, nearest = cKDTree(hand).query(line["points"])
-            allowed = np.interp(dense, arc, radius)[nearest]
+            spread = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(hand, axis=0), axis=1))])
+            allowed = np.interp(spread, arc, radius)[nearest]
             tripped = alerts(measure(s.project, line))
             outside = ~np.asarray(line["in_body"], bool)
             hole = bool(outside.any()) and float(
@@ -3449,80 +3815,102 @@ def control(args: argparse.Namespace, s: Session) -> dict:
                         else ""
                     )
                 )
-            elif np.any(distance > allowed):
+                continue
+            if np.any(distance > allowed):
                 worst = int(np.argmax(distance - allowed))
                 refused_pieces.append(
                     f"{name}: the trace leaves the hand-traced line (by {distance[worst]:.1f} um where its radius is "
                     f"{allowed[worst]:.1f} um)"
                 )
-            else:
-                try:  # what a worker's trace of it would keep: the cut at the work box and the nerve margin
-                    kept = cut_at_face(s, data, line)[0]
-                    if kept["length_um"] < MIN_LINE_UM:
-                        raise ValueError(f"only {kept['length_um']:.0f} um of it lie inside block {args.block}")
-                except ValueError as error:
-                    refused_pieces.append(f"{name}: {error}")
-                    queue += [(arc[-1] / 2, *half) for half in halves]
-                    continue
-                source = f"{name}, the {tried}. of the pieces tried"
-                break
-        if line is None or source is None:
+                continue
+            try:  # what a worker's trace of it would keep: the cut at the work box and the nerve margin
+                line = cut_at_face(s, data, line)[0]
+                if line["length_um"] < CHAIN_MIN_UM:
+                    raise ValueError(f"only {line['length_um']:.0f} um of it lie inside block {args.block}")
+            except ValueError as error:
+                refused_pieces.append(f"{name}: {error}")
+                queue += [(arc[-1] / 2, *half) for half in halves]
+                continue
+            source = f"{name}, the {tried}. of the pieces tried"
+            break
+        if source is None:
             raise ValueError(
                 f"no uncovered piece of the hand-traced tree makes a true control ({tried} pieces and halves tried): "
                 + "; ".join(refused_pieces[:6])
                 + (f"; and {len(refused_pieces) - 6} more" if len(refused_pieces) > 6 else "")
             )
-    elif args.shift:
+        # resampled at a trace's step and measured once as a whole, like the shifted copy: the pieces take its values
+        arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(line["points"], axis=0), axis=1))])
+        at = np.linspace(0.0, arc[-1], max(2, round(arc[-1] / TRACE_STEP_UM) + 1))
+        line = control_line(data, np.stack([np.interp(at, arc, line["points"][:, a]) for a in range(3)], axis=1))
+        seed = hashlib.sha256(np.round(line["points"], 3).tobytes() + args.block.encode() + b"pieces").hexdigest()
+        cuts = counting_cut(line, np.random.default_rng(int(seed, 16) % 2**32), pools, math.inf, False)
+        reasons = {(0, 0): "fades", (len(cuts) - 1, 1): "fades"}  # where the uncovered piece ends
+    else:
         found = s.store.segments(ids=[args.shift], reveal_controls=True)
-        if not found or found[0]["status"] != "accepted" or found[0]["control"]:
-            raise ValueError(f"{args.shift} is no accepted traced segment; shift a real accepted one")
-        seg = found[0]
-        channel, points = seg["channel"], seg["points"]
+        if not found or found[0]["status"] != "accepted" or found[0]["control"] or not found[0]["counts"]:
+            raise ValueError(f"{args.shift} is no member of a worker's chain that counts; shift a member of one")
+        chain = chain_of(s, args.shift)
+        if set(chain["blocks"]) != {args.block}:
+            raise ValueError(
+                f"the chain of {args.shift} reaches another block ({', '.join(sorted(chain['blocks']))}); shift a chain "
+                f"that lies in block {args.block} only"
+            )
+        path, along, _, _ = chain_path(s, chain, args.block)  # its longest path, as the verifier's evidence draws it
+        sources = {t["id"]: t for t in s.store.segments(ids=chain["members"])}
+        channel = sources[max(path, key=lambda m: len(sources[m]["points"]))]["channel"]
+        anchors = [e["reason"] for e in s.store.ends() if e["segment"] in sources and e["state"] == "closed"
+                   and e["reason"] in ANCHOR_REASONS]  # fmt: skip
+        anchor = anchors[0] if anchors else None  # an anchored chain stays anchored in its copy
         data = s.cache(args.block, channel)
-        axis = np.linalg.svd(points - points.mean(axis=0))[2][0]
+        axis = np.linalg.svd(along - along.mean(axis=0))[2][0]
         helper = np.eye(3)[int(np.argmin(np.abs(axis)))]
         e1 = helper - (helper @ axis) * axis
         e1 /= np.linalg.norm(e1)
         e2 = np.cross(axis, e1)
-        own = float(np.nanmean(sample_array(data["tube"], data["origin"], data["spacing"], points)))
-        distance = max(60.0, 3 * float(np.mean(seg["radius_um"])))
-        # no translated copy: its bends mirrored about its own axis, turned 5 to 12 degrees about its middle and 1 to 3
-        # points cut off each end, repeatably: seeded by the line itself (ids are drawn at random)
-        seed = hashlib.sha256(np.round(points, 3).tobytes() + args.block.encode()).hexdigest()
+        own = float(np.nanmean(sample_array(data["tube"], data["origin"], data["spacing"], along)))
+        distance = max(60.0, 3 * float(np.mean([np.mean(sources[m]["radius_um"]) for m in path])))
+        middle = along.mean(axis=0)
+        span = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(along, axis=0), axis=1))])
+        # no translated copy: its bends mirrored about its own axis, turned 5 to 12 degrees about its middle, 1 to 3
+        # points cut off each end (as far as CHAIN_MIN_UM + TRIM_MARGIN_UM remain); repeatably: seeded by the line itself (ids are random)
+        seed = hashlib.sha256(np.round(along, 3).tobytes() + args.block.encode()).hexdigest()
         rng = np.random.default_rng(int(seed, 16) % 2**32)
-        turn, around = np.radians(rng.uniform(5.0, 12.0)), rng.uniform(0.0, 2 * np.pi)
-        cut = rng.integers(1, 4, size=2)
-        while len(points) - cut.sum() < 2 and cut.max() > 0:
-            cut[int(np.argmax(cut))] -= 1
-        k = np.cos(around) * e1 + np.sin(around) * e2  # rotation axis, perpendicular to the segment's axis
-        middle = points.mean(axis=0)
-        rel = points[cut[0] : len(points) - cut[1]] - middle
-        rel = (
-            2 * np.outer(rel @ axis, axis) - rel
-        )  # sideways deviations from the axis reversed: the bends go the other way
-        turned = middle + (
-            rel * np.cos(turn) + np.cross(k, rel) * np.sin(turn) + np.outer(rel @ k, k) * (1 - np.cos(turn))
-        )
-        options = []
-        for angle in np.linspace(0, 2 * np.pi, 12, endpoint=False):
-            moved = turned + distance * (np.cos(angle) * e1 + np.sin(angle) * e2)
-            response = sample_array(data["tube"], data["origin"], data["spacing"], moved)
-            if np.all(np.isfinite(response)):
-                options.append((float(response.mean()), angle, moved))
-        if not options:
-            raise ValueError(
-                f"every {distance:.0f} um shifted copy of {args.shift} leaves the cached arrays of {args.block}"
-            )
-        quiet = sorted((o for o in options if o[0] <= own / 2), key=lambda o: o[0])
-        if not quiet:
-            raise ValueError(
-                f"every {distance:.0f} um shifted copy of {args.shift} has a mean filter response above half the "
-                f"segment's own ({own:.3g}); shift another segment"
-            )
-        line, on_vessel = None, 0
-        for mean, _, moved in quiet:  # the emptiest copy that a worker's trace could still have stored
-            with contextlib.suppress(ValueError):
-                tried = control_line(data, moved)
+        line, why, on_vessel, tries, places = None, [], 0, 0, []
+        while tries < SHIFT_TRIES and line is None:
+            if not places:  # a new draw of the copy: its turn, its trim, its quiet places
+                turn, around = np.radians(rng.uniform(5.0, 12.0)), rng.uniform(0.0, 2 * np.pi)
+                cut = rng.integers(1, 4, size=2)
+                keep = min(CHAIN_MIN_UM + TRIM_MARGIN_UM, span[-1])
+                while cut.sum() and span[len(along) - 1 - cut[1]] - span[cut[0]] < keep:
+                    cut[int(np.argmax(cut))] -= 1  # trimmed only as far as CHAIN_MIN_UM + TRIM_MARGIN_UM remain
+                k = np.cos(around) * e1 + np.sin(around) * e2  # rotation axis, perpendicular to the path's axis
+                rel = along[cut[0] : len(along) - cut[1]] - middle
+                rel = 2 * np.outer(rel @ axis, axis) - rel  # sideways deviations from the axis reversed
+                turned = (
+                    middle
+                    + rel * np.cos(turn)
+                    + np.cross(k, rel) * np.sin(turn)
+                    + np.outer(rel @ k, k) * (1 - np.cos(turn))
+                )
+                arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(turned, axis=0), axis=1))])
+                at = np.linspace(0.0, arc[-1], max(2, round(arc[-1] / TRACE_STEP_UM) + 1))  # a trace's step
+                turned = np.stack([np.interp(at, arc, turned[:, a]) for a in range(3)], axis=1)
+                options = []
+                for angle in np.linspace(0, 2 * np.pi, 12, endpoint=False):
+                    moved = turned + distance * (np.cos(angle) * e1 + np.sin(angle) * e2)
+                    response = sample_array(data["tube"], data["origin"], data["spacing"], moved)
+                    if np.all(np.isfinite(response)):
+                        options.append((float(response.mean()), angle, moved))
+                places = sorted((o for o in options if o[0] <= own / 2), key=lambda o: o[0])
+                if not places:
+                    tries += 1
+                    why.append(f"no quiet place {distance:.0f} um away inside the cached arrays")
+                    continue
+            mean, _, moved = places.pop(0)  # the emptiest place left
+            tries += 1
+            try:
+                tried = control_line(data, moved)  # measured once, as a whole
                 # low response against a very bright source proves nothing: the copy must also lie outside every
                 # vessel body and off every other segment, or it is a trace of a real, fainter tube
                 if (
@@ -3531,102 +3919,151 @@ def control(args: argparse.Namespace, s: Session) -> dict:
                 ):
                     on_vessel += 1
                     continue
-                line = tried
-                break
-        if line is None and on_vessel:
-            raise ValueError(
-                f"{on_vessel} of the {distance:.0f} um shifted copies of {args.shift} that could be measured lie in a "
-                "vessel body or on another segment, so they are not known to be false; shift another segment"
-            )
+                kept, face = cut_at_face(s, data, tried)  # cut at the work box like a worker's line
+                if kept["length_um"] < CHAIN_MIN_UM and anchor is None:
+                    raise ValueError(f"only {kept['length_um']:.0f} um of the copy lie inside block {args.block}")
+                line = kept
+            except ValueError as error:
+                why.append(str(error))
         if line is None:
             raise ValueError(
-                f"no {distance:.0f} um shifted copy of {args.shift} with low filter response has a measurable radius "
-                "(no worker could have traced one); shift another segment"
+                f"none of {tries} tries at a {distance:.0f} um shifted copy of the chain of {args.shift} can be planted: "
+                + "; ".join(
+                    [f"{on_vessel} lie in a vessel body or on another segment, so they are not known to be false"]
+                    * bool(on_vessel)
+                    + list(dict.fromkeys(why))
+                )
+                + "; shift another segment's chain"
             )
         kind = "false"
         source = (
-            f"{args.shift} moved {distance:.0f} um, turned {np.degrees(turn):.1f} degrees, {cut[0]} and {cut[1]} points "
-            f"cut off ({mean:.3g} against {own:.3g} mean filter response)"
+            f"chain of {args.shift} ({len(path)} members on its longest path) moved {distance:.0f} um, turned "
+            f"{np.degrees(turn):.1f} degrees, {cut[0]} and {cut[1]} points cut off ({mean:.3g} against {own:.3g} mean "
+            f"filter response), {tries} tries"
         )
-    else:
-        selected = {c["id"] for c in reexamined(s, args.block)}  # a verifier re-examines those: no control on them
-        usable = [
-            c["id"] for c in s.store.candidates(args.block, "dismissed") if c.get("along_z") and c["id"] not in selected
-        ]
-        found = [c for c in s.store.candidates(args.block) if c["id"] == args.blob]
-        if not found or args.blob not in usable:
-            raise ValueError(
-                f"{args.blob} is no dismissed along_z candidate of block {args.block} outside the verifier's "
-                f"re-examination; these qualify: {', '.join(usable[:12]) or 'none'}"
-                + (f" and {len(usable) - 12} more" if len(usable) > 12 else "")
-            )
-        channel, ends = found[0]["channel"], np.asarray(found[0]["ends"], float)
-        try:  # what a worker tracing the blob from end to end would get
-            line = traced_line(s.cache(args.block, channel), ends, [f"{args.blob}:0", f"{args.blob}:1"])[0]
-        except ValueError as error:
-            raise ValueError(
-                f"the blob {args.blob} cannot be traced ({error}); choose another along_z candidate"
-            ) from None
-        kind, source = "false", f"trace of {args.blob} from end to end"
-    # every control goes through what a worker's line goes through: the cut at the work box and the nerve margin
-    # (the same function as `trace` and `adopt`) and the least length of a line a worker stores without a warning;
-    # otherwise its ends or its length could tell it from the worker's segments
-    try:
-        line = cut_at_face(s, s.cache(args.block, channel), line)[0]
-    except ValueError as error:
-        raise ValueError(f"the control line cannot be planted: {error}") from None
-    if line["length_um"] < MIN_LINE_UM:
+        seed = hashlib.sha256(np.round(line["points"], 3).tobytes() + args.block.encode() + b"pieces").hexdigest()
+        cut_ends = {side: reason for side, _, reason in face}  # the copy's ends cut like a worker's line
+        anchored = bool(anchor) or "leaves_nerve" in cut_ends.values()
+        cuts = counting_cut(line, np.random.default_rng(int(seed, 16) % 2**32), pools, FALSE_GAP_MAX_UM, anchored)
+        reasons = {
+            (0, 0): cut_ends.get(0, anchor or "fades"),
+            (len(cuts) - 1, 1): cut_ends.get(1, "fades"),
+        }
+    members = [{"line": slice_line(line, a, b), "channel": channel} for a, b in cuts]
+    for member in members:  # the overlap and keys of a trace
+        member["measures"] = (
+            measure(s.project, member["line"])
+            | overlap(s, member["line"]["points"], member["line"]["radius_um"])
+            | {"faint": False}
+        )
+    length = sum(m["line"]["length_um"] for m in members)
+    if length < CHAIN_MIN_UM and not set(reasons.values()) & set(ANCHOR_REASONS):
         raise ValueError(
-            f"the control line is only {line['length_um']:.0f} um long inside block {args.block} (a worker stores "
-            f"less than {MIN_LINE_UM:.0f} um only with a warning); plant another control"
+            f"the control chain is only {length:.0f} um long inside block {args.block} once cut into pieces and not "
+            "anchored, so it would not count; plant another control"
         )
-    points = line["points"]
-    # the radius is the one the geometry measures (and fills) on the line; the overlap and the keys are a trace's
-    measures = measure(s.project, line) | overlap(s, line["points"], line["radius_um"]) | {"faint": False}
-    # it must look like the block worker's own segments: evidence where theirs lies, class and confidence drawn
-    # from their accepted segments, a neutral note. The id is reserved under the lock every segment is added under,
-    # so no worker's segment can take it (and overwrite or borrow the picture) in between.
+    joins = [((k, 1), k + 1) for k in range(len(members) - 1)]  # member k's end 1 joins member k + 1's end 0
+    joins += [((k + 1, 0), k) for k in range(len(members) - 1)]  # and back, end to end
+    enough = lambda pool: "block" if len(pool) >= PIECE_SOURCE_MIN else "default"
+    pieces_from = (
+        f"piece lengths from the {len(pools[0])} members of the worker's chains that count in {args.block}"
+        if enough(pools[0]) == "block"
+        else f"piece lengths 60 to 150 um (block {args.block} holds only {len(pools[0])} members of the worker's "
+        f"chains that count, fewer than {PIECE_SOURCE_MIN})"
+    ) + (
+        f"; gaps from its {len(pools[1])} end-to-end joins"
+        if enough(pools[1]) == "block"
+        else f"; gaps 0 to 20 um (only {len(pools[1])} end-to-end joins there)"
+    )
+    # it must look like the block worker's own: evidence where theirs lies, class and confidence drawn from their
+    # accepted segments, a note of theirs. The ids are reserved under the lock every segment is added under, so no
+    # worker's segment can take one (and overwrite or borrow its picture) in between.
     with segment_lock(s):
-        expected = s.store.draw_segment_id()  # random like every id, so that no id shows the order of creation
-        vessel_class, confidence = real[int(hashlib.sha256(expected.encode()).hexdigest(), 16) % len(real)]
-        proof = f"views/{block['job']}/{expected}_evidence.png"
-        final = s.folder / proof
-        if final.exists():
-            raise ValueError(f"{proof} exists already although {expected} is not stored; remove the stray file")
-        temporary = final.with_name(f".{expected}_control.png")
-        title = f"{expected} evidence | {channel} | length {line['length_um']:.0f} um"
-        # a note of its own in the manner of a worker's (where the line runs), not one sentence shared by all
-        # controls: a verifier reads the note after its verdict and would know every control by a stock one
-        along = int(np.argmax(np.ptp(points, axis=0)))
-        middle = points[len(points) // 2]
-        where = ", ".join(f"{'xyz'[a]}~{5 * round(middle[a] / 5):.0f}" for a in range(3) if a != along)
-        # a note the block's worker wrote on a line of the same channel (a template only when there is none): one that
-        # names no id and no coordinates, which would be wrong for the control
-        usable = sorted({t["note"].strip() for t in workers if t["channel"] == channel and t["note"].strip()
-                         and not re.search(r"\b[sc]\d+\b|\d{3,}", t["note"])})  # fmt: skip
-        note = (
-            usable[int(hashlib.sha256(f"{expected}:note".encode()).hexdigest(), 16) % len(usable)]
-            if usable
-            else f"{channel} band along {'xyz'[along]} at {where}, about {10 * round(line['length_um'] / 10):.0f} um "
-            "long, followed in the views and checked in the evidence"
-        )
+        ids = []
+        while len(ids) < len(members):  # random like every id, so that no id shows the order of creation
+            drawn = s.store.draw_segment_id()
+            if drawn not in ids:
+                ids.append(drawn)
+        planted, pictures = [], []
         try:
-            window = block_window(s, args.block, channel)  # as for every line of the block
-            evidence(s.project, channel, points, line["radius_um"], line["weakest"]["index"], temporary, title, window)
-            os.replace(temporary, final)
-            segment = s.store.add_segment(
-                s.job, args.block, channel, points, line["radius_um"], measures, control=kind, evidence=[proof],
-                vessel_class=vessel_class, confidence=confidence, note=note, segment_id=expected,
-            )  # fmt: skip
+            for expected, member in zip(ids, members, strict=True):
+                channel, line = member["channel"], member["line"]
+                vessel_class, confidence = real[int(hashlib.sha256(expected.encode()).hexdigest(), 16) % len(real)]
+                proof = f"views/{block['job']}/{expected}_evidence.png"
+                final = s.folder / proof
+                if final.exists():
+                    raise ValueError(f"{proof} exists already although {expected} is not stored; remove the stray file")
+                temporary = final.with_name(f".{expected}_control.png")
+                title = f"{expected} evidence | {channel} | length {line['length_um']:.0f} um"
+                # a note the block's worker wrote on a line of the same channel (a template only when there is none):
+                # one that names no id and no coordinates, which would be wrong for the control
+                usable = sorted({t["note"].strip() for t in workers if t["channel"] == channel and t["note"].strip()
+                                 and not re.search(r"\b[sc]\d+\b|\d{3,}", t["note"])})  # fmt: skip
+                along = int(np.argmax(np.ptp(line["points"], axis=0)))
+                where = ", ".join(
+                    f"{'xyz'[a]}~{5 * round(line['points'][len(line['points']) // 2][a] / 5):.0f}"
+                    for a in range(3)
+                    if a != along
+                )
+                note = (
+                    usable[int(hashlib.sha256(f"{expected}:note".encode()).hexdigest(), 16) % len(usable)]
+                    if usable
+                    else f"{channel} band along {'xyz'[along]} at {where}, about {10 * round(line['length_um'] / 10):.0f} "
+                    "um long, followed in the views and checked in the evidence"
+                )
+                pictures += [temporary, final]
+                evidence(s.project, channel, line["points"], line["radius_um"], line["weakest"]["index"], temporary,
+                         title, block_window(s, args.block, channel))  # fmt: skip
+                os.replace(temporary, final)
+                planted.append(
+                    {
+                        "segment_id": expected,
+                        "channel": channel,
+                        "points": line["points"],
+                        "radius_um": line["radius_um"],
+                        "measures": member["measures"],
+                        "evidence": [proof],
+                        "vessel_class": vessel_class,
+                        "confidence": confidence,
+                        "note": note,
+                    }
+                )
+            # one call, all or none: every member and every join, or nothing (Store.add_control_chain)
+            stored = s.store.add_control_chain(
+                s.job,
+                args.block,
+                kind,
+                planted,
+                [(a, side, b) for (a, side), b in joins],
+                [(reasons.get((k, 0), "fades"), reasons.get((k, 1), "fades")) for k in range(len(planted))],
+            )
         except BaseException:
-            temporary.unlink(missing_ok=True)
-            final.unlink(missing_ok=True)
+            for path in pictures:  # nothing was stored: no picture stays
+                path.unlink(missing_ok=True)
             raise
-    s.images.append(final)
+    s.images += [s.folder / p["evidence"][0] for p in planted]
     return {
-        "segment": segment, "control": kind, "source": source, "class": vessel_class, "confidence": confidence,
-        "measures": measures, "warnings": alerts(measures),
-    }  # fmt: skip
+        "chain": min(stored, key=id_number),
+        "segments": stored,
+        "control": kind,
+        "source": source,
+        "length_um": length,
+        "tries": tries,
+        "piece_lengths": enough(pools[0]),
+        "gap_lengths": enough(pools[1]),
+        "pieces_from": pieces_from,
+        "members": [
+            {
+                "segment": p["segment_id"],
+                "class": p["vessel_class"],
+                "confidence": p["confidence"],
+                "length_um": m["line"]["length_um"],
+                "measures": m["measures"],
+                "warnings": alerts(m["measures"]),
+            }
+            for p, m in zip(planted, members, strict=True)
+        ],
+    }
 
 
 def read_columns(path: str, names: tuple[str, ...]) -> np.ndarray:
@@ -3978,6 +4415,511 @@ def end_states(s: Session, segment: str) -> list[str]:
     return out
 
 
+def outward(points: np.ndarray, side: int) -> tuple[np.ndarray, np.ndarray]:
+    """An end of a line and the line's outward direction there (from the first earlier point DIRECTION_UM away, as
+    the store takes it).
+
+    Args:
+        points: (n, 3) line in um.
+        side: 0 or 1.
+
+    Returns:
+        (end point (3,), unit direction (3,) pointing out of the line; zeros for a line shorter than that).
+    """
+    pts = np.asarray(points, float)
+    pts = pts if side == 1 else pts[::-1]  # the end last
+    far = np.flatnonzero(np.linalg.norm(pts - pts[-1], axis=1) >= DIRECTION_UM)
+    ahead = pts[-1] - (pts[far[-1]] if len(far) else pts[0])
+    length = float(np.linalg.norm(ahead))
+    return pts[-1], ahead / length if length > 0 else np.zeros(3)
+
+
+def continues(point: np.ndarray, ahead: np.ndarray, there: np.ndarray, back: np.ndarray) -> bool:
+    """Whether two ends continue each other, so that the tool joins them (adopted_joins): at most CHAIN_JOIN_UM apart,
+    outward directions opposed (cosine at most CONTINUE_COS) and, beyond CONTINUE_NEAR_UM, each lying ahead of the
+    other (cosine at least CONTINUE_AHEAD_COS).
+
+    Args:
+        point: One end.
+        ahead: Its outward unit direction.
+        there: The other end.
+        back: Its outward unit direction.
+
+    Returns:
+        True when they continue each other.
+    """
+    gap = float(np.linalg.norm(there - point))
+    facing = gap <= CONTINUE_NEAR_UM or (
+        (there - point) @ ahead / gap >= CONTINUE_AHEAD_COS and (point - there) @ back / gap >= CONTINUE_AHEAD_COS
+    )
+    return gap <= CHAIN_JOIN_UM and float(ahead @ back) <= CONTINUE_COS and facing
+
+
+def chain_of(s: Session, segment: str) -> dict | None:
+    """The chain (Store.chains) an accepted segment belongs to.
+
+    Args:
+        s: The session.
+        segment: Segment id.
+
+    Returns:
+        The chain dict, or None when the segment is not accepted.
+    """
+    found = s.store.segments(ids=[segment])
+    if not found or found[0]["status"] != "accepted":
+        return None
+    return next(c for c in s.store.chains(block=found[0]["block"]) if segment in c["members"])
+
+
+def brief(chain: dict) -> dict:
+    """A chain as the worker's answers give it.
+
+    Args:
+        chain: Store.chains dict.
+
+    Returns:
+        {"id", "members", "length_um", "counts", "short_by_um"}.
+    """
+    return {"id": chain["chain"]} | {k: chain[k] for k in ("members", "length_um", "counts", "short_by_um")}
+
+
+def continuations(s: Session, chain: dict) -> dict:
+    """What may continue each open end of a chain: pending candidates of the end's stain with an end within
+    CONTINUE_REACH_UM that lie ahead (cosine at least CONTINUE_AHEAD_COS between the end's outward direction and the
+    offset when it exceeds CONTINUE_NEAR_UM, and the candidate's own direction away from that end), none lying on an
+    accepted segment (dismissed ones are not pending), nearest first, at most CONTINUE_MAX; and accepted segments of
+    other chains whose line lies within the store's join limit of the end.
+
+    Args:
+        s: The session.
+        chain: Store.chains dict.
+
+    Returns:
+        {end id: [{"adopt": cN, "gap_um"} | {"join": sK, "gap_um"}] or a sentence for an end that left the block}.
+    """
+    from vessel_trace.store import JOIN_CAP_UM, JOIN_MAX_UM, JOIN_RADII
+
+    ends = {e["id"]: e for e in s.store.ends()}
+    lines = {t["id"]: t for t in s.store.segments(status="accepted")}
+    # a candidate whose adopted line this job rejected is not offered again: it says so instead
+    turned_down = {
+        t["candidate"] for t in s.store.segments(status="rejected") if t.get("candidate") and t["job"] == s.job
+    }
+    out = {}
+    for end_id in chain["open_ends"]:
+        end = ends[end_id]
+        seg = lines[end["segment"]]
+        if end["state"] == "leaves_block":
+            out[end_id] = f"leaves the block to {end.get('handed_to')}: its worker continues it there"
+            continue
+        point, ahead = outward(seg["points"], end["side"])
+        found = []
+        for c in s.store.candidates(end["block"], "pending"):
+            if c["channel"] != seg["channel"] or s.on_accepted(c["point"]):
+                continue
+            line = np.asarray(c.get("line") or [c["ends"][0], c["point"], c["ends"][1]], float)
+            for side in (0, 1):
+                start, away = outward(line, side)
+                gap = float(np.linalg.norm(start - point))
+                if gap > CONTINUE_REACH_UM or -away @ ahead < CONTINUE_AHEAD_COS:
+                    continue
+                if gap > CONTINUE_NEAR_UM and (start - point) @ ahead / gap < CONTINUE_AHEAD_COS:
+                    continue
+                found.append({"rejected" if c["id"] in turned_down else "adopt": c["id"], "gap_um": round(gap, 1)})
+                break
+        found = sorted(found, key=lambda f: f["gap_um"])[:CONTINUE_MAX]
+        radius = float(seg["radius_um"][-end["side"]])
+        for t in lines.values():
+            if t["id"] in chain["members"]:
+                continue
+            gaps = np.linalg.norm(dense(t["points"]) - point, axis=1)
+            limit = min(JOIN_CAP_UM, max(JOIN_MAX_UM, JOIN_RADII * max(radius, float(np.max(t["radius_um"])))))
+            if gaps.min() <= limit:
+                found.append({"join": t["id"], "gap_um": round(float(gaps.min()), 1)})
+        out[end_id] = found
+    return out
+
+
+def grow(s: Session, chain: dict, short: bool = False) -> str:
+    """The `next` text for a chain that does not count: how long it is, how much is missing, and per open end what
+    continues it.
+
+    Args:
+        s: The session.
+        chain: Store.chains dict of a chain that does not count.
+        short: Leave out the per-end list (`chains` gives it as "open_ends").
+
+    Returns:
+        One paragraph.
+    """
+    head = (
+        f"chain {chain['chain']} is {chain['length_um']:.0f} um long, {chain['short_by_um']:.0f} um short of "
+        "counting (a vessel counts from 200 um, or when an end leaves the nerve or the image): it is a fragment"
+    )
+    if not chain["open_ends"]:
+        return head + "; all its ends are closed, so it stays a fragment"
+    if short:
+        return head + "; grow it from its open ends"
+    parts = []
+    for end, found in continuations(s, chain).items():
+        if isinstance(found, str):
+            parts.append(f"{end} {found}")
+        elif found:
+            parts.append(
+                f"{end}: "
+                + " or ".join(
+                    f"`adopt {f['adopt']}` ({f['gap_um']:.0f} um ahead)"
+                    if "adopt" in f
+                    else f"{f['rejected']}: you rejected its line: dismiss it or trace by hand"
+                    if "rejected" in f
+                    else f"`end {end} --state joined --other {f['join']}` ({f['gap_um']:.0f} um)"
+                    for f in found
+                )
+            )
+        else:
+            parts.append(
+                f"{end}: nothing offered; look (`view --centre {end} --width 150 --thickness 25`), then trace on from "
+                f"{end} or close it if the tube ends there"
+            )
+    return head + "; grow it from its open ends: " + "; ".join(parts)
+
+
+def dense(points: np.ndarray, step: float = 1.0) -> np.ndarray:
+    """A line resampled every `step` um (its own points kept).
+
+    Args:
+        points: (n, 3) line in um.
+        step: Largest spacing in um.
+
+    Returns:
+        (m, 3) points.
+    """
+    points = np.asarray(points, float)
+    return np.concatenate(
+        [np.linspace(a, b, max(2, math.ceil(np.linalg.norm(b - a) / step) + 1)) for a, b in itertools.pairwise(points)]
+    )
+
+
+def check_gap(s: Session, end: dict, other: str) -> None:
+    """Refuse a join of an end to a segment whose line lies more than CHAIN_JOIN_UM away unless the stain goes on
+    between them: on the straight connection from the end to the nearest point of the other line, the measure of
+    check_fades (tube response at least FADES_SHARE of the line's own over its last 20 um, or the vessel body on at
+    least half of it).
+
+    Args:
+        s: The session.
+        end: The end (Store.ends dict).
+        other: Segment id it is to join.
+
+    Raises:
+        ValueError: When the gap is wider and the stain does not go on, saying to trace between the ends.
+    """
+    seg = s.store.segments(ids=[end["segment"]])[0]
+    host = s.store.segments(ids=[other])
+    if not host:
+        return  # the store names the missing segment
+    line = dense(host[0]["points"])
+    point = np.asarray(end["point"], float)
+    gaps = np.linalg.norm(line - point, axis=1)
+    gap, near = float(gaps.min()), line[int(np.argmin(gaps))]
+    from vessel_trace.store import JOIN_CAP_UM, JOIN_MAX_UM, JOIN_RADII
+
+    nearest = int(np.argmin(np.linalg.norm(host[0]["points"] - near, axis=1)))  # the host's radius there, as the store
+    wider = max(float(seg["radius_um"][-end["side"]]), float(host[0]["radius_um"][nearest]))
+    if gap <= CHAIN_JOIN_UM or gap > min(JOIN_CAP_UM, max(JOIN_MAX_UM, JOIN_RADII * wider)):
+        return  # near enough, or so far that the store refuses it with its own limit
+    data = s.cache(seg["block"], seg["channel"])
+    pts = seg["points"] if end["side"] == 1 else seg["points"][::-1]
+    arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
+    between = point + np.linspace(0.0, 1.0, max(3, math.ceil(gap / 2.5) + 1))[1:-1, None] * (near - point)
+    sample = lambda name, at: sample_array(data[name], data["origin"], data["spacing"], at)
+    ahead, own = sample("tube", between), sample("tube", pts[arc >= arc[-1] - 20.0])
+    ahead, own = ahead[np.isfinite(ahead)], own[np.isfinite(own)]
+    if not ahead.size or not own.size:
+        return  # beyond the cached arrays (a join into a neighbour block): not measured here
+    ratio = float(np.median(ahead)) / max(float(np.median(own)), 1e-9)
+    body = float(np.nanmean(sample("depth", between) > 0))
+    if ratio >= FADES_SHARE or body >= 0.5:
+        return
+    raise ValueError(
+        f"{end['id']} lies {gap:.0f} um from {other}: a join across more than {CHAIN_JOIN_UM:.0f} um needs the stain "
+        f"to go on between them, and on the straight connection it does not (tube response {ratio:.0%} of the line's "
+        f"own, vessel body on {body:.0%}). Trace between them: `trace {end['id']} "
+        f"{','.join(f'{v:.0f}' for v in near)} --channel {seg['channel']}`, accept it and join its ends; or close "
+        f"{end['id']} if the tube ends there"
+    )
+
+
+def seen_kind(side: dict) -> str | None:
+    """Which kind of view a verifier's view counts as for a confirmed verdict (check_seen): "from above" (normal within
+    SEEN_ABOVE_DEG of z), "from the side" (normal at least SEEN_SIDE_DEG from z), or None (tilted between them, a
+    `look` picture, wider or higher than SEEN_WIDTH_UM, or thicker than SEEN_THICK_UM per tile).
+
+    Args:
+        side: The view's sidecar (views.render).
+
+    Returns:
+        The kind, or None.
+    """
+    spec = side.get("spec") or {}
+    if side.get("panels") or float(side.get("thickness_um") or 0.0) > SEEN_THICK_UM + 0.01:
+        return None
+    if max(float(spec.get("width_um") or 0.0), float(spec.get("height_um") or 0.0)) > SEEN_WIDTH_UM + 0.01:
+        return None
+    n_z = abs(float(np.asarray(side["normal"], float)[2])) / max(float(np.linalg.norm(side["normal"])), 1e-12)
+    if n_z >= math.cos(math.radians(SEEN_ABOVE_DEG)) - 1e-9:
+        return "from above"
+    return "from the side" if n_z <= math.cos(math.radians(SEEN_SIDE_DEG)) + 1e-9 else None
+
+
+def planned_view(centre: np.ndarray, normal: str | list[float], size: tuple[int, int], tiles: int) -> dict:
+    """The sidecar a `view --centre X,Y,Z --normal N --width W --height H --thickness SEEN_PLAN_SLAB_UM --tiles T
+    --no-traces` of a verifier will have (views.render's frame, pixels and slabs), so that check_seen's own holding
+    function can test a view before the verifier is told to make it.
+
+    Args:
+        centre: (3,) centre on the verifier's 5 um lattice.
+        normal: "z" or a horizontal normal [a, b, 0] as the command gives it.
+        size: (width, height) in um.
+        tiles: Number of depth tiles.
+
+    Returns:
+        A sidecar-like dict for held_by and seen_kind.
+    """
+    from vessel_trace import views
+
+    n, u, v = (np.asarray(a, float) for a in views.view_frame(normal, None))
+    cols = min(tiles, math.ceil(math.sqrt(tiles)))
+    rows = math.ceil(tiles / cols)
+    pixel = max(cols * size[0], rows * size[1]) / 768
+    nx, ny = max(1, round(size[0] / pixel)), max(1, round(size[1] / pixel))
+    origin = centre - u * pixel * (nx - 1) / 2 - v * pixel * (ny - 1) / 2
+    slab = SEEN_PLAN_SLAB_UM
+    return {
+        "centre": centre.tolist(), "normal": n.tolist(), "u_um": (u * pixel).tolist(), "v_um": (v * pixel).tolist(),
+        "thickness_um": slab, "spec": {"width_um": size[0], "height_um": size[1], "traces": False},
+        "tiles": [{"width": nx, "height": ny, "origin_um": origin.tolist(),
+                   "depth_um": [(k - (tiles - 1) / 2) * slab - slab / 2, (k - (tiles - 1) / 2) * slab + slab / 2]}
+                  for k in range(tiles)],
+    }  # fmt: skip
+
+
+def seen_cover(points: np.ndarray, kinds: list[str], seen: list[dict]) -> list[tuple[str, dict]]:
+    """Views that hold a walk of points (one member, or a chain's members one after the other): greedy chunks along
+    the walk at most SEEN_CHUNK_UM across in x and y and SEEN_PLAN_MAX_UM in z, each seen from above and from the side
+    across its own chord (a horizontal normal), as wide and high as the chunk plus SEEN_PLAN_MARGIN_UM and stepped in
+    depth by tiles of SEEN_PLAN_SLAB_UM; only points not held yet (by `seen`, the views planned so far) start a chunk.
+
+    Args:
+        points: (n, 3) walk, um.
+        kinds: The kinds wanted ("from above", "from the side").
+        seen: Planned sidecars so far (extended in place).
+
+    Returns:
+        [(command, sidecar)] of the new views.
+    """
+    out = []
+    for kind in kinds:
+        held = np.zeros(len(points), bool)
+        for side in seen:
+            if seen_kind(side) == kind:
+                held |= held_by(side, points)
+        while not held.all():
+            first = int(np.flatnonzero(~held)[0])
+            last = first
+            while last + 1 < len(points):  # the chunk grows along the walk while it fits one view
+                box = np.ptp(points[first : last + 2], axis=0)
+                if box[0] > SEEN_CHUNK_UM or box[1] > SEEN_CHUNK_UM or box[2] > SEEN_PLAN_MAX_UM:
+                    break
+                last += 1
+            chunk = points[first : last + 1]
+            if kind == "from above":
+                normal, label = "z", "z"
+            else:
+                chord = chunk[-1, :2] - chunk[0, :2]
+                if np.linalg.norm(chord) < 5.0:  # a chunk along z: across its spread in x and y, else across x
+                    spread = chunk[:, :2] - chunk[:, :2].mean(axis=0)
+                    chord = np.linalg.svd(spread)[2][0] if np.ptp(spread, axis=0).max() > 1.0 else np.array([0.0, 1.0])
+                across = np.array([-chord[1], chord[0]]) / np.linalg.norm(chord)
+                normal = [round(float(across[0]), 3), round(float(across[1]), 3), 0.0]
+                label = f"{normal[0]:.3f},{normal[1]:.3f},0"
+            from vessel_trace import views
+
+            n, u, v = (np.asarray(a, float) for a in views.view_frame(normal, None))
+            local = chunk @ np.stack([u, v, n], axis=1)
+            middle = (local.min(axis=0) + local.max(axis=0)) / 2
+            centre = np.round((middle @ np.stack([u, v, n])) / VERIFIER_LATTICE_UM) * VERIFIER_LATTICE_UM
+            rel = (chunk - centre) @ np.stack([u, v, n], axis=1)
+            size = tuple(
+                int(math.ceil((2 * np.abs(rel[:, a]).max() + 2 * SEEN_PLAN_MARGIN_UM) / 10.0) * 10) for a in (0, 1)
+            )
+            depth = 2 * np.abs(rel[:, 2]).max() + 2 * SEEN_PLAN_MARGIN_UM
+            tiles = max(1, math.ceil(depth / SEEN_PLAN_SLAB_UM))
+            side = planned_view(centre, normal, size, tiles)
+            hit = held_by(side, points)
+            if not hit[first : last + 1].all():  # the same holding function as the check: never print a view that fails
+                raise RuntimeError(f"a planned view does not hold its own chunk ({kind}, {size}, {tiles} tiles)")
+            held |= hit
+            seen.append(side)
+            command = (
+                f"view --centre {','.join(f'{c:.0f}' for c in centre)} --normal {label} --width {size[0]} --height "
+                f"{size[1]} --thickness {SEEN_PLAN_SLAB_UM:.0f}"
+                + (f" --tiles {tiles}" if tiles > 1 else "")
+                + " --no-traces"
+            )
+            out.append((command, side))
+    return out
+
+
+def check_seen(s: Session, segments: list[dict]) -> None:
+    """Refuse a confirmed verdict until this verifier's own views hold each segment: (a) the union of its views from
+    above (seen_kind) holds HELD_SHARE of the segment's points, (b) so does the union of its views from the side, and
+    (c) so does the union of the views of (a) and (b) made with --no-traces. Whether the verifier opened them is a rule
+    of the verifier brief: the tools cannot know it. The refusal names what each segment lacks and gives views that
+    make up for it (seen_cover), checked with the same holding function, so that making them as given always passes.
+
+    Args:
+        s: The session.
+        segments: Store.segments dicts to be confirmed (a chain's members in path order, for one cover along it).
+
+    Raises:
+        ValueError: Naming each segment, what it lacks, and the `view` commands to make.
+    """
+    looks = []
+    for path in (s.folder / "views" / s.job).glob("v*.json"):
+        side = json.loads(path.read_text(encoding="utf-8"))
+        if kind := seen_kind(side):
+            looks.append((kind, bool((side.get("spec") or {}).get("traces")), side))
+    lacking, walks = [], []
+    for t in segments:
+        points = dense(t["points"], 2.0)
+        held = {k: np.zeros(len(points), bool) for k in ("from above", "from the side", "without traces")}
+        for kind, traces, side in looks:
+            hit = held_by(side, points)
+            held[kind] |= hit
+            if not traces:
+                held["without traces"] |= hit
+        missing = [k for k, v in held.items() if v.mean() < HELD_SHARE]
+        if missing:
+            lacking.append(f"{t['id']} lacks a view {' and one '.join(missing)}")
+            # views of the kinds it lacks; a lack of views without traces alone is made up by views from above
+            walks.append((points, [k for k in ("from above", "from the side") if k in missing] or ["from above"]))
+    if not lacking:
+        return
+    planned, commands = [side for kind, traces, side in looks if not traces], []
+    for points, kinds in walks:  # members one after the other: a view made for one may hold the next
+        commands += [command for command, _ in seen_cover(points, kinds, planned)]
+    raise ValueError(
+        f"a confirmed verdict needs views of your own that hold each segment: from above (normal within "
+        f"{SEEN_ABOVE_DEG:.0f} degrees of z) and from the side (normal at least {SEEN_SIDE_DEG:.0f} degrees from z), "
+        f"each at most {SEEN_WIDTH_UM:.0f} um wide and high and {SEEN_THICK_UM:.0f} um thick per tile, together "
+        f"holding {HELD_SHARE:.0%} of each segment, and among them views made with --no-traces; "
+        + "; ".join(lacking)
+        + ". These views make up for it: "
+        + " ".join(f"`{c}`" for c in commands)
+        + ". Make them, open them, then give the verdict again; without them the verdict is uncertain"
+    )
+
+
+def chain_path(s: Session, chain: dict, block: str) -> tuple[list[str], np.ndarray, np.ndarray, list[str]]:
+    """The longest path through a chain's members in a block (by length, along their joins), each member turned to
+    run on from the one before; the others are side branches.
+
+    Args:
+        s: The session.
+        chain: Store.chains dict.
+        block: Block id.
+
+    Returns:
+        (member ids in path order, points (n, 3) of the members put end to end, radius (n,), the members on the path
+        whose part beyond a branch point is left out).
+    """
+    import networkx as nx
+
+    lines = {t["id"]: t for t in s.store.segments(ids=chain["members"]) if t["block"] == block}
+    graph = nx.Graph()
+    graph.add_nodes_from(lines)
+    for e in s.store.ends():
+        if e["segment"] in lines and e["state"] == "joined" and e.get("other") in lines:
+            graph.add_edge(e["segment"], e["other"])
+    length = {k: float(np.linalg.norm(np.diff(t["points"], axis=0), axis=1).sum()) for k, t in lines.items()}
+    for u, v in graph.edges:  # a member's length split over its joins: path length = sum of its members' lengths
+        graph.edges[u, v]["weight"] = (length[u] + length[v]) / 2
+    best = [min(lines, key=id_number)]
+    for part in nx.connected_components(graph):  # the block's members of one chain may meet outside the block
+        start = min(part, key=id_number)
+        if len(part) > 1:  # two sweeps: the longest path of a tree (a ring: a long one)
+            far = max(nx.single_source_dijkstra_path_length(graph, start).items(), key=lambda kv: (kv[1], kv[0]))[0]
+            reach, paths = nx.single_source_dijkstra(graph, far)
+            path = paths[max(reach, key=lambda k: (reach[k], k))]
+        else:
+            path = [start]
+        if sum(length[m] for m in path) > sum(length[m] for m in best):
+            best = path
+    if len(best) > 1:  # one direction for the same chain whatever its ids: from the free end nearer the origin
+        free = lambda m, n: max((lines[m]["points"][0], lines[m]["points"][-1]),
+                                key=lambda p: float(np.linalg.norm(lines[n]["points"] - p, axis=1).min()))  # fmt: skip
+        if np.linalg.norm(free(best[-1], best[-2])) < np.linalg.norm(free(best[0], best[1])):
+            best = best[::-1]
+    near = lambda line, point: int(np.argmin(np.linalg.norm(line - point, axis=1)))
+    joined = {  # (segment, other) -> (side, join point): where an end of segment joins other's line
+        (e["segment"], e["other"]): (e["side"], np.asarray(e.get("join_point") or e["point"], float))
+        for e in s.store.ends()
+        if e["state"] == "joined" and e["segment"] in lines and e.get("other") in lines
+    }
+
+    def longer_from(pts: np.ndarray, rad: np.ndarray, i: int) -> tuple[np.ndarray, np.ndarray]:
+        """A line from point i on along its longer part.
+
+        Args:
+            pts: (n, 3) line.
+            rad: (n,) radius.
+            i: Index to start at.
+
+        Returns:
+            (points, radius) from i on, turned when the part before i is longer.
+        """
+        arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
+        return (pts[i:], rad[i:]) if arc[-1] - arc[i] >= arc[i] else (pts[: i + 1][::-1], rad[: i + 1][::-1])
+
+    points, radius, trimmed = [], [], []
+    for k, member in enumerate(best):
+        pts, rad = lines[member]["points"], lines[member]["radius_um"]
+        following = best[k + 1] if k + 1 < len(best) else None
+        if not points:  # the first member runs towards the second: its end joined to it last, or the join on it
+            if (member, following) in joined:
+                if joined[member, following][0] == 0:
+                    pts, rad = pts[::-1], rad[::-1]
+            elif (following, member) in joined:
+                pts, rad = longer_from(pts[::-1], rad[::-1], len(pts) - 1 - near(pts, joined[following, member][1]))
+                pts, rad = pts[::-1], rad[::-1]  # ends at the join point
+                if len(pts) < len(lines[member]["points"]) - 1:
+                    trimmed.append(member)
+            elif following is not None:
+                ahead = lines[following]["points"]
+                if np.linalg.norm(ahead - pts[0], axis=1).min() < np.linalg.norm(ahead - pts[-1], axis=1).min():
+                    pts, rad = pts[::-1], rad[::-1]
+        else:
+            before = best[k - 1]
+            if (member, before) in joined:  # this one's end joins the last member: from that end on, and the last
+                side, at = joined[member, before]  # member cut at the join (a T: its rest is left out)
+                if side == 1:
+                    pts, rad = pts[::-1], rad[::-1]
+                j = near(points[-1], at)
+                if j < len(points[-1]) - 2:
+                    trimmed.append(before)
+                points[-1], radius[-1] = points[-1][: j + 1], radius[-1][: j + 1]
+            elif (before, member) in joined:  # the last member's end joins this one's middle: on along its longer part
+                pts, rad = longer_from(pts, rad, near(pts, joined[before, member][1]))
+                if len(pts) < len(lines[member]["points"]) - 1:
+                    trimmed.append(member)
+        points.append(pts)
+        radius.append(rad)
+    points, radius = np.concatenate(points), np.concatenate(radius)
+    keep = np.r_[True, np.linalg.norm(np.diff(points, axis=0), axis=1) > 0.5]  # a joint drawn once
+    return best, points[keep], radius[keep], trimmed
+
+
 def review(args: argparse.Namespace, s: Session) -> dict:
     """The verifier's `review list | evidence | verdict | reveal | finish` (blind review, spec).
 
@@ -4003,24 +4945,37 @@ def review(args: argparse.Namespace, s: Session) -> dict:
         reviews = [r for r in s.store.reviews(block=args.block, reveal_controls=True) if r["job"] == whose]
         mine = {r["target"] for r in reviews if r["current"]}
         accepted, sample = s.reviewable(args.block)
-        segments = [
-            {
-                "id": t["id"],
-                "channel": t["channel"],
-                "block": t["block"],
-                "ends": [as_shown(s, t["points"][0]), as_shown(s, t["points"][-1])],
-                "length_um": float(np.linalg.norm(np.diff(t["points"], axis=0), axis=1).sum()),
-                "n_points": len(t["points"]),
-            }
-            for t in accepted
-            if t["id"] not in mine
+        by_chain = {}
+        for t in accepted:
+            if t["id"] not in mine:
+                by_chain.setdefault(t["chain"], []).append(
+                    {
+                        "id": t["id"],
+                        "channel": t["channel"],
+                        "block": t["block"],
+                        "ends": [as_shown(s, t["points"][0]), as_shown(s, t["points"][-1])],
+                        "length_um": float(np.linalg.norm(np.diff(t["points"], axis=0), axis=1).sum()),
+                        "n_points": len(t["points"]),
+                    }
+                )
+        # the length in this block only: no "elsewhere" (a control chain never reaches another block, so a length
+        # elsewhere would mark a worker's chain)
+        inside, named = {}, {}  # named by its first member in this block (the store's name may lie in another)
+        for t in accepted:
+            inside[t["chain"]] = inside.get(t["chain"], 0.0) + float(
+                np.linalg.norm(np.diff(t["points"], axis=0), axis=1).sum()
+            )
+            named[t["chain"]] = min(named.get(t["chain"], t["id"]), t["id"], key=id_number)
+        chains = [
+            {"chain": named[chain], "length_um": inside[chain], "members": members}
+            for chain, members in sorted(by_chain.items(), key=lambda kv: id_number(named[kv[0]]))
         ]
         chosen = [
             {k: c.get(k) for k in ("id", "point", "channel", "length_um", "score")}
             for c in sample
             if c["id"] not in mine
         ]
-        listed = {"block": args.block, "segments": segments, "dismissed_candidates": chosen}
+        listed = {"block": args.block, "chains": chains, "dismissed_candidates": chosen}
         if args.as_job:  # read only: what that verifier said, for the rework note
             listed["reviews"] = [
                 {k: r[k] for k in ("target", "verdict", "reason", "repair", "current")}
@@ -4028,13 +4983,51 @@ def review(args: argparse.Namespace, s: Session) -> dict:
                 if not r["void"]
             ]
         return listed
+    if args.key in ("review evidence", "review verdict") and bool(args.chain) == bool(
+        args.segment if args.key == "review evidence" else args.target
+    ):
+        raise ValueError(f"give a segment (`{args.key} sN`) or a chain (`{args.key} --chain sN`), one of the two")
+    if args.key == "review evidence" and args.chain:
+        found = s.store.segments(ids=[args.chain])
+        if not found or found[0]["status"] != "accepted" or not found[0]["counts"]:
+            raise ValueError(f"{args.chain} is no member of a chain `review list --block B` gives you; name a member")
+        block = found[0]["block"]
+        chain = chain_of(s, args.chain)
+        path, points, radius, trimmed = chain_path(s, chain, block)
+        members = [t for t in s.store.segments(ids=chain["members"]) if t["block"] == block]
+        length = {t["channel"]: 0.0 for t in members}
+        for t in members:  # the stain of most of its length
+            length[t["channel"]] += float(np.linalg.norm(np.diff(t["points"], axis=0), axis=1).sum())
+        channel = max(length, key=lambda k: (length[k], k))
+        data = s.cache(block, channel)
+        from vessel_trace import geometry
+
+        try:  # the weakest point as for one segment: the same geometry for every line
+            weakest = geometry.measure_line(data["image"], data["depth"], data["origin"], data["spacing"], points)[
+                "weakest"
+            ]["index"]
+        except ValueError:
+            weakest = 0
+        name = min((t["id"] for t in members), key=id_number)
+        out = s.picture(f"{name}_chain_evidence.png")
+        evidence(s.project, channel, points, radius, weakest, out, f"chain {name} | {channel}",
+                 window=block_window(s, block, channel), across_um=VERIFIER_CUT_UM)  # fmt: skip
+        s.images.append(out)
+        return {
+            "chain": name,
+            "path": path,  # the members drawn, in order along the picture's line
+            "side_branches": sorted((t["id"] for t in members if t["id"] not in path), key=id_number),
+            # members whose part beyond a branch point is not drawn (`review evidence sK` shows the whole member)
+            "cut_at_branch": trimmed,
+            "channel": channel,
+        }
     if args.key == "review evidence":
         # a segment this verifier has judged stays reachable whatever became of it (rejected by the worker in rework,
         # or a control retired after the review): refusing it would answer differently for a retired control
         mine = any(r["job"] == s.job and not r["void"] for r in s.store.reviews(args.segment, reveal_controls=True))
         found = s.store.segments(ids=[args.segment], reveal_controls=True)
-        if not found or (found[0]["status"] != "accepted" and not mine):
-            raise ValueError(f"{args.segment} is no accepted segment; `review list --block B` lists them")
+        if not found or (not (found[0]["status"] == "accepted" and found[0]["counts"]) and not mine):
+            raise ValueError(f"{args.segment} is no segment `review list --block B` gives you; judge only those")
         line = found[0]
         out = s.picture(f"{args.segment}_evidence.png")
         weakest = (line["measures"].get("weakest") or {}).get("index", 0)
@@ -4056,6 +5049,36 @@ def review(args: argparse.Namespace, s: Session) -> dict:
         # before its verdict the verifier gets pictures and nothing the tools concluded about the segment (the ends
         # and the warnings come with its own verdict: review reveal)
         return {"segment": args.segment} | ({"ends": end_states(s, args.segment)} if judged else {})
+    if args.key == "review verdict" and args.chain:
+        found = s.store.segments(ids=[args.chain])
+        block = found[0]["block"] if found else None
+        allowed = set()
+        if block is not None and s.block(block)["status"] in ("traced", "reviewed"):
+            allowed = {t["id"] for t in s.reviewable(block)[0]}
+        if args.chain not in allowed:
+            raise ValueError(f"{args.chain} is no member of a chain `review list --block B` gives you; name a member")
+        if args.repair:
+            raise ValueError(
+                "--repair goes with one segment: give the chain's verdict without it, then `review verdict sK "
+                "--verdict confirmed --repair TEXT` for the member to repair"
+            )
+        members = set(chain_of(s, args.chain)["members"])
+        mine = {r["target"] for r in s.store.reviews(block=block, reveal_controls=True)
+                if r["job"] == s.job and r["current"]}  # fmt: skip
+        targets = [t for t in s.reviewable(block)[0] if t["id"] in members and t["id"] not in mine]
+        if not targets:
+            raise ValueError(
+                f"every member of the chain of {args.chain} in block {block} holds a verdict of yours; change one with "
+                "`review verdict sK ...`"
+            )
+        if args.verdict == "confirmed":  # the members along the chain's path, so that one view can serve the next
+            order = chain_path(s, chain_of(s, args.chain), block)[0]
+            check_seen(s, sorted(targets, key=lambda t: order.index(t["id"]) if t["id"] in order else len(order)))
+        out = s.store.add_reviews(
+            s.job, [t["id"] for t in targets], args.verdict, args.reason, s.evidence_paths(args.evidence)
+        )
+        return {"chain": args.chain, "targets": [r["target"] for r in out], "verdict": args.verdict,
+                "reason": args.reason}  # fmt: skip
     if args.key in ("review verdict", "review reveal"):  # only what `review list` gives this verifier for the block
         if args.target.startswith("s"):
             found = s.store.segments(ids=[args.target])
@@ -4076,6 +5099,8 @@ def review(args: argparse.Namespace, s: Session) -> dict:
                 "only those"
             )
     if args.key == "review verdict":
+        if args.verdict == "confirmed" and args.target.startswith("s"):
+            check_seen(s, found)
         out = s.store.add_review(
             s.job, args.target, args.verdict, args.reason, s.evidence_paths(args.evidence), repair=args.repair
         )

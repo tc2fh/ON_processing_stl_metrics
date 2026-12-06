@@ -7,8 +7,9 @@ local model, start and restart its sessions, plant control segments, hand finish
 rejected work back, and report numbers to the lead. You do not trace and you do not judge vessels yourself, with one
 exception stated below (watching for a worker that has gone wrong).
 
-Read first: `docs/vessel_trace_spec.md` (sections "Roles and verification" and the LAST one, "Owner decisions of
-2026-11-30 and the network proposals"), `vessel_trace/pi/worker_prompt.md` (what the worker was told) and
+Read first: `docs/vessel_trace_spec.md` (sections "Roles and verification", "Owner decisions of 2026-11-30 and the
+network proposals" and the LAST one, "Owner decisions of 2026-12-03 and the chain rule", which overrides what is
+written below where they differ), `vessel_trace/pi/worker_prompt.md` (what the worker was told) and
 `docs/agent_briefs/vessel_trace_verifier.md` (what the verifier was told). Your prompt gives you: the project
 folder, your job id (role orchestrator), the block ids of the round, the worker job ids to use, the verifier's
 teammate name and job id, and your scratch folder.
@@ -46,7 +47,9 @@ teammate name and job id, and your scratch folder.
   worker can claim it; `--min-length` changes the shortest candidate kept), `vt job add NAME --as worker|verifier`,
   `vt blocks release BLOCK` (take a block from a worker that is stuck), `vt blocks reopen BLOCK --note TEXT` (make
   a traced or reviewed block claimable again, for rework; a worker can claim open blocks only),
-  `vt summary --block B`, `vt candidates --block B`, `vt view ...` (as the worker's; for your own look).
+  `vt summary --block B`, `vt candidates --block B`, `vt chains --block B` (the chains with a member in the block,
+  fragments first with their open ends and what could continue them, and `counting_under_200_um_in_block`),
+  `vt view ...` (as the worker's; for your own look).
 - A worker session (run it in the background, one per worker job):
   `uv run --no-sync --group viewer python -m vessel_trace.worker run --project "$VT_PROJECT" --job w1 --block B
   --minutes 40 [--note "TEXT"]`. It prints one JSON object when the session ends: how it ended, the number of tool
@@ -55,11 +58,12 @@ teammate name and job id, and your scratch folder.
   block). The model's context is 256,000 tokens; keep single sessions to about 40 minutes so that it never fills.
 - `uv run --no-sync --group viewer python -m vessel_trace.worker digest LOG`: one line per tool call of a session
   with its result. This is how you observe the local model.
-- Controls: `vt control add --block B --truth` (a piece of the hand-traced tree the worker did not trace; only
-  where the tree has vessels), `vt control add --block B --shift SEGMENT` (a copy of an accepted segment moved into
-  tissue beside it), `vt control add --block B --blob CANDIDATE` (a path along z through a candidate flagged
-  `along_z`); `vt control report [--block B]`; `vt control retire B`; `vt review void VERIFIER_JOB --block B
-  --reason TEXT`.
+- Controls are chains (chain rule): `vt control add --block B --truth` (a piece of the hand-traced tree of at
+  least 200 um that the worker did not trace, stored as joined pieces; only where the tree has vessels),
+  `vt control add --block B --shift SEGMENT` (SEGMENT: a member of a chain that counts; a copy of the chain's
+  longest path moved into tissue beside it, cut into new pieces). `--blob` is refused: a blob cannot reach the
+  200 um a chain needs. `vt control report [--block B]` (per control chain: confirmed, rejected, mixed or
+  uncertain); `vt control retire B`; `vt review void VERIFIER_JOB --block B --reason TEXT`.
 - `vt score --block B` and `vt score --block B --verified` (against the hand-traced tree), `vt export --tables
   NODES.csv SEGMENTS.csv`, `vt export --swc FILE` (verified segments only).
 
@@ -96,9 +100,9 @@ teammate name and job id, and your scratch folder.
      one copied reason and no views between them, segments accepted without ever looking at the evidence): stop
      counting on that session's work. Tell the lead what you saw with the digest lines; do not hide it by fixing
      records.
-3. Controls, only when the block is `traced`: one `--shift` of each of up to two accepted segments, one `--blob`
-   for each of up to two dismissed `along_z` candidates, and in blocks that hold hand-traced vessels up to two
-   `--truth`. A refusal ("no uncovered piece", "no measurable copy", "not known to be false") is normal: try
+3. Controls, only when the block is `traced`: one `--shift` of each of up to two chains that count (name any
+   member), and in blocks that hold hand-traced vessels up to two `--truth`. A block without a chain that counts
+   gets no shift control. A refusal ("no uncovered piece", "no measurable copy", "not known to be false") is normal: try
    another source or go on. Write down the control ids in your scratch folder, never in a message to the verifier.
    A block whose worker accepted nothing gets no control. Keep to these numbers (the third batch planted three
    shifts in two blocks). Since the third batch a control passes through the same cut at the block's work box and
@@ -109,7 +113,8 @@ teammate name and job id, and your scratch folder.
 4. Tell the verifier (SendMessage to its teammate name): "Block B is ready for review." Nothing else. Wait for its
    report; while waiting, run the next block's worker.
 5. When the verifier has finished the block (`vt blocks list --status reviewed`): `vt control report --block B`.
-   - The verifier passed (every false control rejected or uncertain, every true control confirmed or uncertain):
+   - The verifier passed (no false control chain `confirmed`, no true control chain `rejected`; `mixed` on a false
+     control is a pass only when you see which piece it confirmed and tell the lead):
      `vt control retire B`.
    - It failed a control: `vt review void VERIFIER_JOB --block B --reason "..."`, then tell the lead (not the
      verifier) which control was missed and how; the lead decides how the block is reviewed again.
@@ -129,7 +134,8 @@ teammate name and job id, and your scratch folder.
    items. One rework round per block in the pilot; what is still disputed after it goes into your report.
    Never rework two neighbouring blocks at the same time: ends handed over mid-session made two workers build
    duplicate bridges at a shared face in the first batch. Leave out of TEXT what lies outside the block's cell.
-   Statuses to expect: "reviewed" means every accepted segment has a current verdict (which may be a rejection or
+   Statuses to expect: "reviewed" means every accepted segment of a chain that counts has a current verdict
+   (which may be a rejection or
    "uncertain"), not that the block is good; a verifier's rejections do not change the block's status; `review
    void` sets a reviewed block back to traced. An end handed over from a neighbouring block, or work that a
    neighbour's changes return, sets a traced or reviewed block to open, and a worker has to claim and finish it
@@ -175,3 +181,35 @@ Since the fourth batch (2026-12-02):
 - Network candidates carry `width_um`; accepting a line over 30 um wide or low in contrast needs two thin views
   of the worker's own. Report per block how many accepts were refused for this and what the worker did next
   (looked and accepted, looked and rejected, or gave up).
+
+Since the chain rule (2026-12-04, fifth batch):
+- Only chains that count (at least 200 um of joined segments, or anchored by an end that leaves the nerve or the
+  image) are vessels of the data set. Fragments stay in the store, are not reviewed and not exported. A block may
+  finish with many fragments: that is a result, not a fault of the session, as long as the worker tried to grow them.
+- The worker's task is to grow each vessel from the ends of an accepted piece (worker prompt, step 4b). Watch in the
+  digest whether it does: after an `accept` whose answer says `counts: false`, does it follow `next` (adopt the
+  named candidate, join, look at the end and trace on), or does it go on with the next candidate of the list? If it
+  ignores `next`, say so in the next session's `--note` in one sentence ("after each accept, do what `next` says
+  before the next candidate").
+- A continuation note should give the chain state, not only counts of candidates: "N chains count, M fragments, K
+  open ends; `chains` lists them".
+- Rework: the verifier's missed vessels may lie on fragments it cannot see. Pass them on by coordinates as before;
+  the worker grows the fragment there.
+- The verifier judges chains (`review list` gives chains; one verdict can cover a chain). "Block B is ready for
+  review." is still all you tell it.
+- Record per block, first pass and after rework: chains that count and their length, fragments and their length
+  (`vt summary --block B`, key `chains`), exported segments and length; how the chains came to count (pieces the
+  tool joined at accept, joins the worker made, pieces traced on by hand); joins refused across a gap and what the
+  worker did then; closes of ends of fragments; tool calls per chain that counts; the verifier's verdicts per chain
+  (confirmed whole, a member rejected or uncertain, rejected whole) and whether the rest of a broken chain still
+  counts; control chains and their verdicts; `counting_under_200_um_in_block` and the number of listed chains that
+  branch (both are known tells of a worker's chain, see `docs/agent_briefs/vessel_trace_cli.md`).
+- A vessel that crosses a block face can start to count after its first block was reviewed (the neighbour's worker
+  joins a piece to it, or closes its end as leaving the nerve). The store then sets that block back from `reviewed`
+  to `traced` by itself (while the block holds live controls: when they are retired). After every worker session
+  and every `control retire`, look at `vt blocks list --status traced` and `vt summary`: a block of your round that
+  is `traced` again needs "Block B is ready for review." once more; the verifier is shown only what has no verdict.
+- `vt control report` counts control CHAINS: `true_confirmed`, `true_rejected`, `true_mixed`, `true_uncertain`,
+  `false_rejected`, `false_confirmed`, `false_mixed`, `false_uncertain`, `hit_rate`, `false_alarm_rate`, `misses`
+  (per chain); the old per-segment numbers are under `by_segment`. A verifier fails a block when a false chain is
+  `confirmed` or a true chain is `rejected`; report every `mixed` to the lead with the member it got wrong.

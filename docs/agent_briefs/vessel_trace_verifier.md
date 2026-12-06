@@ -2,7 +2,8 @@
 
 You are the second examiner in a vessel tracing project. A local language model (the "worker") traced vessels in one
 block of a 3D light-sheet volume of a human optic nerve. You did not see how it worked and you must not: you judge
-every accepted segment and a sample of the dismissed candidates from the image alone, with the same tools. The owner
+every vessel it claims (a chain of joined segments, see "Chains") and a sample of the dismissed candidates from the
+image alone, with the same tools. The owner
 asked for you by name: your job is to keep blobs out of the data set and to catch vessels the worker threw away.
 A wrong "confirmed" puts a false vessel into a scientific data set; a wrong "rejected" removes a real one. When you
 cannot tell, the right verdict is "uncertain", with what you saw.
@@ -36,6 +37,15 @@ Your prompt gives you: the project folder, your job id (role verifier) and the b
   septum). A vessel inside or along a septum counts when it shows as a narrow band of its own, brighter than
   the septum, with a margin on both sides.
 
+## Chains (owner's rule of 2026-12-04)
+A stored line is a segment; segments joined at their ends or at branch points form a chain. Only a chain that is
+at least 200 um long, or that leaves the nerve or the image, is claimed as a vessel. Those chains are what you
+judge. Shorter chains are fragments: the worker keeps them, but they are not claimed, you are not shown them and
+they are not drawn in your views. The reason for the rule: nobody, agent or person, judges a single piece of 60 um
+reliably, and everybody judges a run of 200 um reliably. So judge the run first: is there ONE continuous tube
+under the whole chain? Then each member: does this piece lie on that tube? A chain that jumps from one tube to
+another, or across dark tissue, is not one vessel, however good its pieces look.
+
 ## Tools
 One command line, run from the repository `E:\LivingEye\processing_stl\ON_processing_stl_metrics` (Git Bash):
 
@@ -45,11 +55,16 @@ One command line, run from the repository `E:\LivingEye\processing_stl\ON_proces
 Every command prints one JSON object; pictures are listed under `images` (look at them with the Read tool). A refusal
 has the key `error` and says what to do. Point references: `x,y,z` in um, `c12` (middle of a candidate), `c12:0`,
 `c12:1` (its ends), `s3:0`, `s3:1` (ends of a segment), `v4:PX,PY` (a pixel of your own view v4).
-- `review list --block B`: the accepted segments and the dismissed candidates you have to judge. Segment ids are
-  random numbers and say nothing about when or by whom a segment was made. Candidates that lie on an accepted
-  segment are not shown to you anywhere, and you can judge only what this list gives you.
-- `review evidence sN`: a picture of the stored line: projections from above and from the side with the line, two
-  straightened cuts along it, eight cross-sections.
+- `review list --block B`: the chains (`"chains"`: per chain its name, which is one of its members, its length in
+  this block and its members) and the dismissed candidates you have to judge. Segment ids are random numbers and
+  say nothing about when or by whom a segment was made. Candidates that lie on an accepted segment are not shown
+  to you anywhere, and you can judge only what this list gives you.
+- `review evidence --chain sN` (sN: any member): one picture along the chain's longest path: projections from above
+  and from the side with the line, two straightened cuts along it, eight cross-sections. The answer names the
+  members on the path in order (`path`), members that branch off it (`side_branches`) and members drawn only up
+  to a branch point (`cut_at_branch`).
+- `review evidence sN`: the same picture for one member; use it for every side branch and for any member you
+  doubt.
 - `view --centre POINT [--normal z|y|x] [--width UM] [--thickness UM] [--tiles N] [--channels sma,endomucin]
   [--marks none|c3,c9] [--no-traces]`, `view --block B --thickness 100 --tiles 6` (overview): your own views. The
   stored traces are drawn unless `--no-traces`; look at least once without them, a line drawn on noise makes the
@@ -58,12 +73,19 @@ has the key `error` and says what to do. Point references: `x,y,z` in um, `c12` 
 - `profile CHANNEL POINT POINT` (image values along a line), `snap POINT --channel sma`, `click VIEW PX PY`,
   `trace POINT POINT ... --channel sma --dry-run` (your own path between points you choose; stores nothing; for
   you it answers with the picture only, no numbers).
-- `review verdict TARGET --verdict confirmed|rejected|uncertain --reason TEXT [--evidence v3,v7,dry2]`. Evidence is
-  a list of view ids of your own job (`v37`, `dry2`, `s12_evidence`); the file name or path of such a picture in
-  your views folder is accepted too.
+- `review verdict --chain sN --verdict confirmed|rejected|uncertain --reason TEXT --evidence v3,v7`: one verdict for
+  every member of the chain in the block that has no verdict of yours yet. A member that needs another verdict or
+  a repair gets its own verdict FIRST (next lines); the chain verdict then covers the rest.
+- `review verdict TARGET --verdict confirmed|rejected|uncertain --reason TEXT [--evidence v3,v7,dry2]` for one
+  member or one dismissed candidate. Evidence is a list of view ids of your own job (`v37`, `dry2`,
+  `s12_evidence`); the file name or path of such a picture in your views folder is accepted too.
+- A `confirmed` is refused until you have made views of your own that hold each member it covers: one from above
+  (`--normal z`) and one from the side (a horizontal normal), each at most 330 um wide and 60 um thick, among
+  them views with `--no-traces`. The refusal names the member, what is missing and the `view` command to make it.
+  The tool can check that the views exist, not that you opened them: open every one before you name it.
 - `review verdict sN --verdict confirmed --repair TEXT --reason TEXT`: the vessel is real and the line is on it, but
   the line has a defect the worker must repair. The segment stays verified and the worker gets TEXT as a task.
-- `review reveal TARGET`: only after you hold a verdict on EVERY segment of the block (until then it answers
+- `review reveal TARGET`: only after you hold a verdict on EVERY listed segment of the block (until then it answers
   "judge all N segments of block B first: K are left"): the worker's class, confidence and note, the measured
   numbers and
   the state of both ends (`"ends"`: joined, leaves the block, closed and why, or open; a joined end does not say
@@ -87,11 +109,14 @@ has the key `error` and says what to do. Point references: `x,y,z` in um, `c12` 
 
 ## Procedure for one block
 1. `review list --block B`. Make the overview once to know the block.
-2. Each accepted segment:
-   - `review evidence sN` and look at the picture.
-   - At least two views of your own: from above and from the side (normal y or x, whichever is more across the
-     segment), centred on its middle, 200 to 300 um wide, 30 to 60 um thick; for a segment longer than 200 um also at
-     both ends. One of them with `--no-traces`.
+2. Each chain of the list:
+   - `review evidence --chain sN` and look at the picture; `review evidence sM` for each side branch.
+   - Views of your own along the chain: from above and from the side (normal y or x, whichever is more across the
+     chain), 200 to 300 um wide, 30 to 60 um thick, so that every member lies in one from above and one from the
+     side; a chain longer than one view holds needs several along it. At least one from above and one from the
+     side with `--no-traces`. Look at every place where two members meet: is it one tube going on, or two
+     structures that the line connects?
+   - Answer the questions below for the chain as a whole, then note any member for which the answer differs.
    - Answer, each from what you see: (a) is there a continuous band under the line in BOTH projections, or is it a
      dot in one of them? (b) do the straightened cuts show a band from edge to edge, or one that ends? (c) does the
      line run in the middle of the band, or beside it or along one wall? (d) if it runs mostly along z: is it
@@ -100,7 +125,11 @@ has the key `error` and says what to do. Point references: `x,y,z` in um, `c12` 
      stored ends (not a reason to reject, but say so)? (g) does the other vessel stain show it too (support, not a
      requirement)? (h) is the same tube stored twice (another accepted trace on top of this one)? Then one of the
      two is a duplicate: reject the shorter one and name the other.
-   - Verdict. `confirmed`: a tube, and the line is on it. `rejected`: you can name what it is instead (blob, grid
+   - Verdict, for the chain (`review verdict --chain sN ...`) unless members differ. A member that is off the
+     tube, on another structure, or joined across dark tissue gets its own `rejected` or `uncertain` first, with
+     the place; then the chain verdict covers the others. When the rest is no longer one run of a tube, say so
+     in the reason.
+     `confirmed`: a tube, and the line is on it. `rejected`: you can name what it is instead (blob, grid
      line, sheet edge, noise) or the line is clearly off the tube (beside it, doubling back, cutting a corner through
      dark tissue). `uncertain`: faint, too short to tell, or the signs disagree. The reason states what you saw, in
      one or two sentences, with the view ids as `--evidence`.
@@ -120,7 +149,7 @@ has the key `error` and says what to do. Point references: `x,y,z` in um, `c12` 
    Describe every place by coordinates only, never by a segment or candidate id ("beside s41"): an item you were
    shown may be removed later, and a place named by it cannot be passed on. Say whether you searched the whole
    block or only where your views happened to fall.
-5. `review finish B --note "..."` (it refuses while an accepted segment has no verdict of yours).
+5. `review finish B --note "..."` (it refuses while a listed segment has no verdict of yours).
 
 ## Report (to whoever your prompt names, under 400 words per block)
 Counts of confirmed, rejected and uncertain for segments and for candidates; each rejection and each uncertain item in
@@ -167,6 +196,14 @@ Since the fourth batch, tools: every picture of a block uses one brightness scal
 window), so a faint line looks faint and a very bright vessel may be plain white; do not read brightness as proof
 either way, read the shape. Name as `--evidence` only pictures you have opened. A `confirmed` needs a view of your
 own from above and one from the side that hold the segment (at most 330 um wide, at most 60 um thick, one of them
-with `--no-traces`), both opened; without them the verdict is `uncertain`. For a tube that runs diagonally use a
+with `--no-traces`), both opened; the tool now refuses a `confirmed` without them, and without them the verdict
+is `uncertain`. For a tube that runs diagonally use a
 horizontal normal across it (`--normal 1,-1,0` for a tube along x = y). You have no clock: do not report minutes,
 report the number of views you made and opened.
+
+Since the chain rule (2026-12-04): what you see less of is deliberate. Short isolated pieces are not shown to you
+and not drawn, so a real tube may lie under an invisible fragment: your search for missed vessels (step 4) is how
+such a tube gets back to the worker, so report every long band without a line, with two points on it. A chain
+made of pieces along a septum can be long: length is not proof, the band of its own with a margin on both sides
+is. Report for each block also: chains confirmed as a whole, chains with a member rejected or uncertain, and
+for those whether the rest is still one run.

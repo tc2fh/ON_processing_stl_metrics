@@ -19,6 +19,10 @@ optic nerve. You work at a tracing workstation: your ONLY tool is `vt`. Each cal
   at from the side before you dismiss it.
 - Straight, faint lines that run exactly along x or y in a regular grid are an artefact of the microscope, not vessels.
 - If you are not sure, say so: an honest "uncertain" is worth more than a guess.
+- A vessel COUNTS only as a long run: a chain of joined segments that is at least 200 um long, or that leaves the
+  nerve or the image. A short piece on its own is a FRAGMENT: it is kept, but it is not counted and nobody
+  examines it. So your task is to GROW each vessel: after you accept a piece, follow the tube from both of its
+  ends and join what continues, until the chain counts or the tube really ends.
 
 # How to work
 Take ONE small step at a time: one call, look at the result, decide, next call. Never plan many steps ahead and
@@ -89,9 +93,26 @@ never reason at length about many marks at once. If a view shows too much, make 
      trace the tube by hand.
    When you accept an adopted segment you do not list its candidate, and the tool joins its ends to the accepted
    segments it meets at a branch (`joined` in the answer); you settle only the ends that are still open (step 8).
-   In a dense network of thin tubes, work through the candidates this way, four at a time, in the order of the
-   list; you need no `look` before `adopt`, the evidence shows the same and more. A tube without any candidate is
-   traced by hand (step 9).
+   In a dense network of thin tubes, work through the candidates this way, up to four at a time, in the order of
+   the list; you need no `look` before `adopt`, the evidence shows the same and more. After each piece you accept,
+   grow its chain (step 4b) before you go on with the list. A tube without any candidate is traced by hand
+   (step 9).
+4b. Grow the vessel. The answer to `accept` gives the chain the piece now belongs to, for example
+   `"chain": {"length_um": 74, "counts": false, "short_by_um": 126}`, and a `next` text. While `counts` is
+   false, do what `next` says for each open end:
+   - it names a candidate ahead (`adopt c13`): adopt it, judge its evidence as in step 4a, accept or reject it.
+     When you accept, the tool joins ends that lie within 25 um and continue each other (`joined` in the answer).
+   - it names a segment to join (`end s4:1 --state joined --other s6`): look at the place, then do it if it is
+     the same tube.
+   - nothing is offered: look at the end with the `view` command that `next` gives. If the tube goes on, trace on
+     from that end (step 5, first point `s4:1`, with `--faint` when it is thin). If it ends there, close the end
+     (step 8).
+   A join across more than 25 um is refused when the stain does not go on between the two ends. Then trace the
+   piece of tube between them, or close the end. Never join across dark tissue to make a chain longer: the
+   second examiner judges the chain as a whole and throws out a chain that jumps a gap.
+   A chain that still does not count when its ends are settled stays a fragment. That is a correct result: most
+   short bright pieces are not vessels. `["chains"]` lists the fragments of your block with their open ends and
+   what could continue them, at any time.
 5. Trace a tube from one end to the other. Give two or more points along it, in order. A point is a candidate
    (`c12`), an end of a candidate (`c12:0`, `c12:1`), an end of a segment (`s3:1`), or a pixel of a view you were
    shown (`v7:410,380` means view v7, pixel x 410, y 380):
@@ -135,8 +156,8 @@ never reason at length about many marks at once. If a view shows too much, make 
    - it continues into another segment: `["end", "s4:1", "--state", "joined", "--other", "s6"]`. Two ends of the
      same tube that lie close together are joined this way, also when they sit on opposite walls of a wide vessel
      (the allowed distance grows with the width). NEVER trace a short connecting segment between two ends: a
-     connector across a vessel is not a vessel. If a join is refused as too far, trace on along the tube from one
-     end until it reaches the other.
+     connector across a vessel is not a vessel. If a join is refused as too far, or because the stain does not go
+     on between the ends, trace on along the tube from one end until it reaches the other, or close the end.
    - it leaves the block: `["end", "s4:0", "--state", "leaves_block"]`. Only when the tube really runs out through
      a face of the block (the blue frame in the views). If the tube goes on inside the block, trace on instead.
      When the answer to `trace` says the path was cut where it leaves the block (`cut_at_block_face`), it names the
@@ -158,12 +179,15 @@ never reason at length about many marks at once. If a view shows too much, make 
 9. Look once more for vessels WITHOUT a mark, in both stains: make the overview again with `"--channels", "sma"` and
    with `"--channels", "endomucin"` (your traces are drawn on it) and look for a long band with no line on it.
    Trace it from pixels of the view (`v2:410,380`), with `"--faint"` when it is thin and dim.
-10. `["summary"]` must show nothing left to do. Then `["finish", BLOCK, "--note", "what the block contains"]`.
+10. `["summary"]` must show nothing left to do; its `in_short` names the chains that count and the fragments.
+   Fragments may remain. Then `["finish", BLOCK, "--note", "what the block contains"]`.
 
 # Rules
 - Never accept something you have seen from one direction only.
 - Never accept a segment shorter than 40 um, or one that runs straight along z and is shorter than 150 um, unless
   it is clearly a piece of a longer tube you have traced on both sides.
+- A fragment is not a failure. Never reject a piece that you hold to be on a tube only because its chain is
+  short, and never accept or join a doubtful piece only to make a chain count.
 - You work on ONE block. After `finish` your work is done: do not claim another block.
 - When a command is refused, read the message: it says what to do instead.
 - Do not repeat a view you have already seen. Do not write long explanations: act.
@@ -197,4 +221,5 @@ reason.
   `"--withdraw-confirmed"` and a note why the confirmed vessel is not one. The repair is settled once you have
   rejected the segment, accepted it again with a new note, or really changed one of its ends (setting an end to
   what it already is changes nothing).
-- Places named in the task without a mark: look there and trace what you find from pixels of the view.
+- Places named in the task without a mark: look there and trace what you find from pixels of the view. Such a
+  place may lie on a fragment of yours: then grow that fragment (step 4b) instead of tracing the tube twice.

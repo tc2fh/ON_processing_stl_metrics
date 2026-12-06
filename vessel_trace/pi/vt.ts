@@ -92,7 +92,7 @@ Worker commands:
   every one of the segments. A segment whose line is low_contrast or lies in a structure over 30 um wide is
   accepted only after two thin views of your own without traces (the refusal gives the commands). When you accept an
   adopted segment its candidate is done, and its ends are joined to the accepted segments it meets at a branch
-  point ("joined" lists them; "join_refused" says which were not and why).
+  point or continues end to end within 25 um ("joined" lists them; "join_refused" says which were not and why).
 - accept SEGMENT --class artery|vein|capillary|lymphatic|unknown --confidence high|medium|low --note TEXT
   [--candidates c1,c2] [--evidence v3,v7]: accept a traced segment; the listed candidates become part of it. A trace
   with warnings is accepted only with --confidence low and a note saying why the warning is wrong.
@@ -107,9 +107,19 @@ Worker commands:
   going on beyond the end: continue, adopt or join as the answer says, or make a view that holds the end
   (view --centre s3:1) and close it again. "image_edge" and "leaves_volume" need the end within 10 um of the
   image's face. "leaves_nerve" needs the end outside the labelled nerve, or a line cut at the nerve.
+  A join to a line more than 25 um away is refused unless the stain goes on between the ends: trace between them.
+- Chains: accepted segments joined end to end or at branch points form a chain. Only a chain of 200 um or more, or
+  one with an end closed as leaves_nerve, leaves_volume or image_edge, counts as a vessel; a shorter one is a
+  fragment: it stays stored but is not counted, reviewed or exported. accept and end answer with "chain" (id,
+  members, length_um, counts, short_by_um) and, for a fragment, "next": its open ends and what continues each (a
+  candidate to adopt, a segment to join). reject of a segment whose chain had more than one member answers with
+  "chains" (a list: what is left of that chain).
+  Grow every vessel from both ends until it counts or the tube really ends.
+- chains: every chain of your block, fragments first, with "open_ends": per open end the continuations offered.
 - summary: what is left in your block (pending candidates, proposed segments, open ends, rework a review asks for)
-  and "in_short": the true counts in one line; quote it instead of counting yourself.
-- finish BLOCK --note TEXT: finish the block when nothing is left; it answers with the same "in_short" line.`;
+  and "in_short": the true counts in one line, chains included; quote it instead of counting yourself.
+- finish BLOCK --note TEXT: finish the block when nothing is left; it answers with the chain counts and the same
+  "in_short" line.`;
 
 /** Result of one command line run. */
 interface Run {

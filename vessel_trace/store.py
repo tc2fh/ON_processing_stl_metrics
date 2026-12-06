@@ -4,7 +4,8 @@ log and the exports.
 One file `traces.sqlite` in the project folder holds every record. Several jobs may write at the same time: the
 database runs in WAL mode and every write is one short IMMEDIATE transaction that also appends one row to `events`
 (time, job, action, JSON arguments, JSON result summary). Refused writes change nothing and are not logged. Nothing is
-deleted: records change status.
+deleted: records change status. Opening migrates older stores (new columns, stored lengths), so it writes: open copies
+of old projects, never the originals.
 
 Jobs: every writer is a registered job (`register_job`) with a fixed role. Workers trace: they claim blocks and make
 every decision on candidates, segments and ends, and only in blocks they hold claimed (a join may name a segment of
@@ -14,12 +15,15 @@ any block). Verifiers review (`add_review`, `review_block`). The orchestrator se
 Records (all points in um, (x, y, z), in the frame of the image):
 - blocks "b{ix}_{iy}_{iz}": cells [i, i + 1) * size_um of a lattice from the origin that hold at least one voxel
   centre of the chosen region labels, worked with overlap_um on every side. Status open -> claimed -> traced ->
-  reviewed (`review_block`: every accepted segment has a current verdict, which may be a rejection or "uncertain";
-  rework of rejected items goes through `reopen_block`). Only open blocks are claimed: rework of a traced or reviewed
-  block starts with the orchestrator's `reopen_block`. Release always gives open. A traced or reviewed block that gets
-  work from outside (an end handed to it or open again, a candidate back to pending) is set back to open, except while
-  it holds live controls: then its status stays, the handed-in work waits, and the block opens when the controls are
-  retired. `void_reviews` takes a reviewed block back to traced.
+  reviewed (`review_block`: every accepted segment of a chain that counts has a current verdict, which may be a
+  rejection or "uncertain"; fragments are not judged; rework of rejected items goes through `reopen_block`). A
+  reviewed block goes back to traced when a chain with a worker's segment in it starts to count later (a join or an
+  anchor from a neighbour block, a re-accept) and that segment has no current verdict. Only open blocks are claimed:
+  rework of a traced or reviewed block starts with the orchestrator's `reopen_block`. Release always gives open. A
+  traced or reviewed block that gets work from outside (an end handed to it or open again, a candidate back to
+  pending) is set back to open, except while it holds live controls: then its status stays, the handed-in work (and a
+  chain that starts to count) waits, and retiring the controls opens the block or sends it back to traced.
+  `void_reviews` takes a reviewed block back to traced.
 - candidates "c1", "c2", ...: tube candidates of an open block, disposition pending, accepted (part of a segment that
   is not rejected) or dismissed (with a reason). Rejecting a segment returns its candidates to pending.
 - segments "s1", "s2", ...: traced centre lines (points (n, 3), radius per point) with status proposed, accepted or
@@ -36,16 +40,23 @@ Records (all points in um, (x, y, z), in the frame of the image):
   confidence or note, disposal; for a segment with an open repair also a real change of one of its ends) and not
   voided. The latest current review gives `review`; a segment is verified when that is "confirmed" and no current
   review of the same decision is "rejected". A confirmed review may carry a repair, open until it goes stale.
+- chains: accepted segments connected through joined ends (both segments accepted, both controls or both not). A
+  chain is anchored when a member end is closed as leaves_nerve, leaves_volume or image_edge, and counts when it is
+  anchored or at least CHAIN_MIN_UM (200 um) long; the segments of the other chains are fragments: stored and shown to
+  the worker, never judged, never exported. Chains among the verified segments decide what is exported.
 - controls: segments of known truth ("true" or "false") planted by the orchestrator in traced blocks to test the
-  verifiers. They are stored like accepted segments of the block's worker, with evidence, class, confidence, note and
-  closed ends, so that nothing a worker or verifier reads tells them apart; the truth lives in its own table. They are
-  never exported, never scored, and `retire_controls` withdraws them after the review (hidden status "retired").
+  verifiers, a whole chain at a time (`add_control_chain`). They are stored like accepted segments of the block's
+  worker, with evidence, class, confidence, note and their own joins and closed ends, so that nothing a verifier reads
+  tells them apart; the truth lives in its own table. A worker's write that names a control gets the answer of an id
+  that does not exist. Controls chain only among themselves, are never exported, never scored, never in an exported
+  count, and `retire_controls` withdraws them after the review (hidden status "retired").
 A block is finished only when it has no pending candidate, no proposed segment and no open end (`summary`), and
-reviewed only when in addition every accepted segment of it has a current review.
+reviewed only when in addition every accepted segment of a chain that counts in it has a current review.
 
-Exports write accepted segments that are not controls (by default only verified ones) as a graph whose nodes are the
-trace points: a joined end shares the node of its join point on the other segment (inserted there, or the existing
-point when one lies within 1 um).
+Exports write the accepted segments of chains that count, never controls or fragments; with `verified_only` (the
+default) only the exported ones: verified segments whose chain among the verified segments counts. They form a graph
+whose nodes are the trace points: a joined end shares the node of its join point on the other segment (inserted
+there, or the existing point when one lies within 1 um).
 """
 
 from __future__ import annotations
@@ -76,6 +87,8 @@ CONFIDENCES = ("high", "medium", "low")
 END_STATES = ("open", "joined", "leaves_block", "closed")
 CLOSE_REASONS = ("fades", "leaves_volume", "leaves_nerve", "image_edge", "too_thin")
 VERDICTS = ("confirmed", "rejected", "uncertain")
+CHAIN_MIN_UM = 200.0  # a chain of accepted segments counts as a vessel from this length on (or when anchored)
+ANCHOR_REASONS = ("leaves_nerve", "leaves_volume", "image_edge")  # a member end closed so anchors its chain
 CONTROLS = (None, "true", "false")
 JOIN_MAX_UM = 25.0  # farthest allowed distance from a joined end to the other segment's line, for thin vessels;
 JOIN_RADII = 1.5  # for wide ones up to this many times the larger radius of the two (end and join point),
@@ -94,8 +107,11 @@ LIVE_CONTROL_BLOCKS = (  # blocks that hold controls not yet retired
 ADDED_COLUMNS = (  # (table, column, type) added after the first stores were made
     ("blocks", "reopen_note", "TEXT"),
     ("blocks", "reviewed_by", "TEXT"),
+    ("blocks", "sent_back_time", "TEXT"),
+    ("blocks", "sent_back_job", "TEXT"),
     ("reviews", "repair", "TEXT DEFAULT ''"),
     ("segments", "candidate", "TEXT"),
+    ("segments", "length_um", "REAL"),
 )
 ID_RANGE = 999_999  # segment ids are drawn from 1 .. ID_RANGE, one fixed range whatever the store's size, so an id
 # drawn late (a control planted after the worker finished) looks like one drawn early
@@ -115,13 +131,14 @@ SCHEMA = """
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, role TEXT, time TEXT);
 CREATE TABLE IF NOT EXISTS blocks (id TEXT PRIMARY KEY, ix INTEGER, iy INTEGER, iz INTEGER, low TEXT, high TEXT,
-    overlap_um REAL, status TEXT, job TEXT, note TEXT, reopen_note TEXT, reviewed_by TEXT);
+    overlap_um REAL, status TEXT, job TEXT, note TEXT, reopen_note TEXT, reviewed_by TEXT, sent_back_time TEXT,
+    sent_back_job TEXT);
 CREATE TABLE IF NOT EXISTS candidates (n INTEGER PRIMARY KEY, id TEXT UNIQUE, block TEXT, channel TEXT, data TEXT,
     disposition TEXT, reason TEXT, segment TEXT, job TEXT, disposed_by TEXT, review_mark INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS candidates_block ON candidates (block);
 CREATE TABLE IF NOT EXISTS segments (n INTEGER PRIMARY KEY, id TEXT UNIQUE, block TEXT, channel TEXT, points TEXT,
     radius TEXT, measures TEXT, status TEXT, class TEXT, confidence TEXT, note TEXT, evidence TEXT, job TEXT,
-    accepted_by TEXT, review_mark INTEGER DEFAULT 0, candidate TEXT);
+    accepted_by TEXT, review_mark INTEGER DEFAULT 0, candidate TEXT, length_um REAL);
 CREATE TABLE IF NOT EXISTS ends (id TEXT PRIMARY KEY, segment TEXT, side INTEGER, point TEXT, block TEXT,
     handed_to TEXT, state TEXT, reason TEXT, other TEXT, join_point TEXT, join_at TEXT, job TEXT);
 CREATE TABLE IF NOT EXISTS reviews (n INTEGER PRIMARY KEY, id TEXT UNIQUE, target TEXT, block TEXT, verdict TEXT,
@@ -177,6 +194,26 @@ def _check(value: object, allowed: Sequence, what: str) -> None:
         raise ValueError(f"{what} must be one of {', '.join(map(str, allowed))}, not {value!r}")
 
 
+def _line(points: object, radius_um: object) -> tuple[np.ndarray, np.ndarray]:
+    """Check a centre line and its radii as the store keeps them.
+
+    Args:
+        points: (n, 3) centre line, n >= 2, finite, consecutive points distinct.
+        radius_um: (n,) finite positive radius per point.
+
+    Returns:
+        (points, radius) as float arrays; ValueError naming what is wrong otherwise.
+    """
+    points, radius = np.asarray(points, dtype=float), np.asarray(radius_um, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3 or len(points) < 2 or not np.isfinite(points).all():
+        raise ValueError("points must be a finite (n, 3) array with n >= 2")
+    if not (np.linalg.norm(np.diff(points, axis=0), axis=1) > 0).all():
+        raise ValueError("consecutive points of a segment must be distinct")
+    if radius.shape != (len(points),) or not (np.isfinite(radius) & (radius > 0)).all():
+        raise ValueError("radius_um needs one finite positive value per point (fill gaps before storing)")
+    return points, radius
+
+
 def _nearest_on_line(points: np.ndarray, point: np.ndarray) -> tuple[int, float, np.ndarray, float]:
     """Nearest point of a polyline to a point.
 
@@ -193,6 +230,63 @@ def _nearest_on_line(points: np.ndarray, point: np.ndarray) -> tuple[int, float,
     dist = np.linalg.norm(near - point, axis=1)
     k = int(np.argmin(dist))
     return k, float(t[k]), near[k], float(dist[k])
+
+
+def _chains_of(segs: dict[str, tuple[str, float, bool]], ends: list[tuple], kept: Iterable[str]) -> dict[str, dict]:
+    """The chains among a set of segments: connected through joined ends whose two segments are both in the set and
+    are both controls or both not.
+
+    Args:
+        segs: {segment id: (block, centre-line length in um, is a control)} of every segment that may be in the set.
+        ends: (end id, segment, side, state, reason, other) of the ends of those segments.
+        kept: ids of the segments in the set.
+
+    Returns:
+        {segment id: its chain}, each chain a dict as `Store.chains` gives it plus "control" (a chain of controls).
+    """
+    kept = set(kept)
+    root = {s: s for s in kept}
+
+    def find(s: str) -> str:
+        """Root of a segment's group, halving the path on the way."""
+        while root[s] != s:
+            root[s] = root[root[s]]
+            s = root[s]
+        return s
+
+    for _, a, _, state, _, b in ends:
+        if state == "joined" and a in kept and b in kept and segs[a][2] == segs[b][2]:
+            root[find(a)] = find(b)
+    groups: dict[str, list[str]] = {}
+    for s in kept:
+        groups.setdefault(find(s), []).append(s)
+    ends_of: dict[str, list[tuple]] = {}
+    for e in ends:
+        ends_of.setdefault(e[1], []).append(e)
+    by_segment = {}
+    for members in groups.values():
+        members.sort(key=lambda s: int(s[1:]))
+        own = [e for s in members for e in sorted(ends_of.get(s, []), key=lambda e: e[2])]
+        by_block: dict[str, float] = {}
+        for s in members:
+            by_block[segs[s][0]] = by_block.get(segs[s][0], 0.0) + segs[s][1]
+        length = sum(by_block.values())
+        anchored = any(state == "closed" and reason in ANCHOR_REASONS for _, _, _, state, reason, _ in own)
+        counts = anchored or length >= CHAIN_MIN_UM - 1e-6  # exactly 200 um counts, whatever the float rounding
+        chain = {
+            "chain": members[0],
+            "members": members,
+            "blocks": sorted(by_block),
+            "length_um": round(length, 3),
+            "length_by_block": {b: round(v, 3) for b, v in sorted(by_block.items())},
+            "anchored": anchored,
+            "counts": counts,
+            "short_by_um": 0.0 if counts else round(CHAIN_MIN_UM - length, 3),
+            "open_ends": [] if segs[members[0]][2] else [e[0] for e in own if e[3] in ("open", "leaves_block")],
+            "control": segs[members[0]][2],
+        }
+        by_segment.update(dict.fromkeys(members, chain))
+    return by_segment
 
 
 class Store:
@@ -221,6 +315,15 @@ class Store:
                 for table, column, kind in ADDED_COLUMNS:  # stores made before these columns get them
                     if column not in [r[1] for r in self._db.execute(f"PRAGMA table_info({table})")]:
                         self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+                unmeasured = self._db.execute("SELECT id, points FROM segments WHERE length_um IS NULL").fetchall()
+                if unmeasured:  # segments stored before their length was: measured once (their points never change)
+                    self._db.executemany(
+                        "UPDATE segments SET length_um = ? WHERE id = ?",
+                        [
+                            (float(np.linalg.norm(np.diff(np.asarray(json.loads(pts)), axis=0), axis=1).sum()), g)
+                            for g, pts in unmeasured
+                        ],
+                    )
                 if self._db.execute(f"SELECT 1 FROM blocks WHERE {UNKNOWN_REVIEWER} LIMIT 1").fetchone():
                     self._db.execute(  # blocks reviewed before reviewed_by existed: the job of their latest review
                         f"UPDATE blocks SET reviewed_by = ({LATEST_REVIEWER}) WHERE {UNKNOWN_REVIEWER}"
@@ -288,18 +391,21 @@ class Store:
             for r in cursor.fetchall()
         ]
 
-    def _one(self, table: str, record: str) -> dict:
-        """Fetch one record by id; a retired control counts as absent.
+    def _one(self, table: str, record: str, hide_controls: bool = False) -> dict:
+        """Fetch one record by id; a retired control counts as absent, and with hide_controls any control does (a
+        worker's write that names a control gets the answer of an id that does not exist).
 
         Args:
             table: blocks, candidates or segments.
             record: its id.
+            hide_controls: treat a control segment as absent.
 
         Returns:
             The row as a dict; ValueError when there is none.
         """
         rows = self._rows(f"SELECT * FROM {table} WHERE id = ?", (record,))
-        if not rows or rows[0].get("status") == "retired":
+        hidden = hide_controls and self._db.execute("SELECT 1 FROM controls WHERE segment = ?", (record,)).fetchone()
+        if not rows or rows[0].get("status") == "retired" or hidden:
             raise ValueError(f"no {table[:-1]} {record!r} in the store")
         return rows[0]
 
@@ -339,7 +445,8 @@ class Store:
         """
         for block in dict.fromkeys(blocks):
             if self._db.execute(
-                "UPDATE blocks SET status = 'open' WHERE id = ? AND status IN ('traced', 'reviewed') "
+                "UPDATE blocks SET status = 'open', sent_back_time = NULL, sent_back_job = NULL "
+                "WHERE id = ? AND status IN ('traced', 'reviewed') "
                 f"AND id NOT IN ({LIVE_CONTROL_BLOCKS})",
                 (block,),
             ).rowcount:
@@ -367,6 +474,202 @@ class Store:
         """
         if self._review_state()[0].get(segment, (None, None, False, ""))[3]:
             self._db.execute("UPDATE segments SET review_mark = ? WHERE id = ?", (self._review_count(), segment))
+
+    def _chain_data(self, statuses: Sequence[str]) -> tuple[dict[str, tuple[str, float, bool]], list[tuple]]:
+        """What the chain rule needs of the segments with some statuses: block, length and control flag, and ends.
+
+        Args:
+            statuses: segment statuses to take.
+
+        Returns:
+            ({segment id: (block, centre-line length in um, is a control)}, [(end id, segment, side, state, reason,
+            other)] of their ends).
+        """
+        marks = ", ".join("?" * len(statuses))
+        segs = {
+            seg: (block, length, control is not None)
+            for seg, block, length, control in self._db.execute(
+                "SELECT segments.id, segments.block, segments.length_um, controls.control FROM segments "
+                f"LEFT JOIN controls ON controls.segment = segments.id WHERE segments.status IN ({marks})",
+                tuple(statuses),
+            )
+        }
+        ends = [
+            tuple(e)
+            for e in self._db.execute("SELECT id, segment, side, state, reason, other FROM ends")
+            if e[1] in segs
+        ]
+        return segs, ends
+
+    def _chain_maps(self, state: dict) -> tuple[dict[str, dict], dict[str, dict]]:
+        """The chains of the accepted segments: among all of them, and among the verified ones.
+
+        Args:
+            state: the first output of `_review_state` (it holds the verified flag).
+
+        Returns:
+            ({segment id: chain} among the accepted, {segment id: chain} among the verified).
+        """
+        segs, ends = self._chain_data(("accepted",))
+        verified = [g for g in segs if state.get(g, (None, None, False))[2]]
+        return _chains_of(segs, ends, segs), _chains_of(segs, ends, verified)
+
+    def chains(
+        self, block: str | None = None, verified_only: bool = False, reveal_controls: bool = False
+    ) -> list[dict]:
+        """The chains among the accepted segments (the chain rule: a chain counts when it is anchored or at least
+        CHAIN_MIN_UM long; the segments of the others are fragments).
+
+        Args:
+            block: only the chains with at least one member in this block when given.
+            verified_only: chains among the verified segments only (a join counts when both segments are verified).
+            reveal_controls: leave the chains of controls out (else they are listed like any chain).
+
+        Returns:
+            Chains in order of their id number, each {"chain" (the member id with the smallest number), "members"
+            (ids in id-number order), "blocks", "length_um", "length_by_block", "anchored" (a member end closed as
+            leaves_nerve, leaves_volume or image_edge), "counts", "short_by_um" (0 when it counts), "open_ends"
+            (member ends in the state open or leaves_block)}.
+        """
+        every, verified = self._chain_maps(self._review_state()[0])
+        found = {c["chain"]: c for c in (verified if verified_only else every).values()}
+        return [
+            {k: v for k, v in c.items() if k != "control"}
+            for _, c in sorted(found.items(), key=lambda item: int(item[0][1:]))
+            if (block is None or block in c["blocks"]) and not (reveal_controls and c["control"])
+        ]
+
+    def _join_point(
+        self, end: dict, other: str, hide_controls: bool = True
+    ) -> tuple[np.ndarray, int, float, np.ndarray, float]:
+        """Where an end joins another accepted segment: the nearest point of its line, refused beyond the join limit
+        (max(JOIN_MAX_UM, JOIN_RADII times the larger radius of the end and the join point), at most JOIN_CAP_UM).
+
+        Args:
+            end: the end's row (as in the ends table).
+            other: id of the segment it joins.
+            hide_controls: a control as the other segment counts as absent (a worker's join); False only when
+                controls are planted.
+
+        Returns:
+            (the other segment's points, piece index k, fraction t along it, the join point, distance in um).
+        """
+        host = self._one("segments", other, hide_controls)
+        if host["status"] != "accepted" or other == end["segment"]:
+            raise ValueError(
+                f"an end joins another accepted segment; {other} is {host['status']}"
+                f"{' and its own segment' if other == end['segment'] else ''}"
+            )
+        host_points, host_radius = np.asarray(host["points"], dtype=float), np.asarray(host["radius"])
+        k, t, near, dist = _nearest_on_line(host_points, np.asarray(end["point"], dtype=float))
+        own_radius = float(self._one("segments", end["segment"])["radius"][-end["side"]])
+        wider = max(own_radius, float(host_radius[k] + t * (host_radius[k + 1] - host_radius[k])))
+        limit = min(JOIN_CAP_UM, max(JOIN_MAX_UM, JOIN_RADII * wider))  # ends on opposite walls of a wide vessel
+        if dist > limit:
+            raise ValueError(
+                f"{end['id']} is {dist:.1f} um from the line of {other}; a join may be at most {round(limit, 1):g} um "
+                f"away here ({JOIN_RADII:g} times the larger radius {wider:.1f} um, within {JOIN_MAX_UM:g} to "
+                f"{JOIN_CAP_UM:g} um)"
+            )
+        return host_points, k, t, near, dist
+
+    def _review_again(self, job: str, result: dict) -> None:
+        """Send reviewed blocks back to traced when they now hold a worker's segment of a counting chain without a
+        current verdict (a chain that started to count after the block's review, by a join or an anchor from a
+        neighbour block, or a re-accept); a block with live controls keeps its status, as with any work handed in,
+        and is checked again when its controls are retired. Logs one event per block sent back.
+
+        Args:
+            job: id of the job whose write caused it.
+            result: event result summary; "review_again_blocks" gets the ids of the blocks sent back (sorted).
+        """
+        state = self._review_state()[0]
+        every = self._chain_maps(state)[0]
+        found = sorted(
+            {
+                block
+                for seg, block in self._db.execute(
+                    "SELECT segments.id, segments.block FROM segments JOIN blocks ON blocks.id = segments.block "
+                    "WHERE segments.status = 'accepted' AND blocks.status = 'reviewed' "
+                    "AND segments.id NOT IN (SELECT segment FROM controls) "
+                    f"AND blocks.id NOT IN ({LIVE_CONTROL_BLOCKS})"
+                )
+                if every[seg]["counts"] and seg not in state
+            }
+        )
+        for block in found:
+            now = datetime.now(UTC).isoformat(timespec="milliseconds")
+            self._db.execute(
+                "UPDATE blocks SET status = 'traced', sent_back_time = ?, sent_back_job = ? WHERE id = ?",
+                (now, job, block),
+            )
+            self._db.execute(
+                "INSERT INTO events (time, job, action, args, result) VALUES (?, ?, 'review_again', ?, '{}')",
+                (datetime.now(UTC).isoformat(timespec="milliseconds"), job, _dumps({"block": block})),
+            )
+        result["review_again_blocks"] = found
+
+    def _hand_on(self, end: str, side: int, pts: np.ndarray, owner: str) -> str:
+        """The block an end that leaves its block is handed to: the block whose cell holds the end point, or, for a
+        point inside the owner's own cell, the neighbour block across a face within overlap_um + 10 um that the
+        segment heads to (cos >= 0.5 to the face normal; the best such face with a block behind it).
+
+        Args:
+            end: end id, for the messages.
+            side: 0 (first point) or 1 (last point).
+            pts: (n, 3) the segment's points.
+            owner: the block whose work the end is now.
+
+        Returns:
+            The block id; ValueError with what to do instead otherwise.
+        """
+        point = pts[-side]
+        blocks = self.blocks()
+        holder = next(
+            (b for b in blocks if (np.asarray(b["low"]) <= point).all() and (point < np.asarray(b["high"])).all()),
+            None,
+        )
+        if holder is not None and holder["id"] == owner:  # inside its own cell: only out through a face ahead
+            earlier = pts[-2::-1] if side else pts[1:]  # the other points, from this end inwards
+            far = np.flatnonzero(np.linalg.norm(earlier - point, axis=1) >= DIRECTION_UM)
+            if not len(far):
+                raise ValueError(
+                    f"{end}: no point of its segment lies {DIRECTION_UM:g} um or more from the end, so it "
+                    "shows no direction; trace on, or close the end with a reason"
+                )
+            ahead = point - earlier[far[0]]
+            ahead = ahead / np.linalg.norm(ahead)  # outward direction of the segment at this end
+            low, high = np.asarray(holder["low"]), np.asarray(holder["high"])
+            gaps, normals = np.r_[point - low, high - point], np.r_[-np.eye(3), np.eye(3)]
+            agree = np.where(gaps <= holder["overlap_um"] + FACE_UM, normals @ ahead, -np.inf)
+            faces = [int(f) for f in np.argsort(-agree, kind="stable") if agree[f] >= FACE_AGREEMENT]
+            if not faces:
+                axis = int(np.argmax(np.abs(ahead)))
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    exits = np.where(
+                        ahead > 0, (high - point) / ahead, np.where(ahead < 0, (low - point) / ahead, np.inf)
+                    )
+                heading = f"{'-+'[int(ahead[axis] > 0)]}{'xyz'[axis]}"
+                raise ValueError(
+                    f"the end at {point.round(1).tolist()} heads along {heading}, where block {owner} "
+                    f"continues for {exits.min():.0f} um: trace on from {end}, or close the end with a reason"
+                )
+            by_index = {tuple(b["index"]): b for b in blocks}
+            cells = [list(holder["index"]) for _ in faces]
+            for cell, face in zip(cells, faces, strict=True):
+                cell[face % 3] += -1 if face < 3 else 1
+            holder = next((by_index[tuple(c)] for c in cells if tuple(c) in by_index), None)
+            if holder is None:  # at a corner the best face with a block behind it wins
+                raise ValueError(
+                    f"the cell {cells[0]} across the face of block {owner} that the end heads to is not a "
+                    "block; close the end with a reason instead"
+                )
+        if holder is None:
+            raise ValueError(
+                f"no block holds the end point {point.round(1).tolist()}; close the end "
+                "(leaves_nerve, leaves_volume or image_edge) instead"
+            )
+        return holder["id"]
 
     def _review_count(self) -> int:
         """Number of the latest review in the store (0 when none): a decision made now is newer than all of them."""
@@ -504,6 +807,24 @@ class Store:
         keys = ("id", "low", "high", "overlap_um", "status", "job", "note", "reopen_note", "reviewed_by")
         return [{k: r[k] for k in keys} | {"index": [r["ix"], r["iy"], r["iz"]]} for r in rows]
 
+    def sent_back(self, block: str | None = None) -> list[dict]:
+        """The blocks sent back to traced because a chain started to count after their review (`review_again_blocks`
+        of the write that did it) and still traced since: any other status change clears the mark.
+
+        Args:
+            block: only this block when given.
+
+        Returns:
+            [{"block", "time" (ISO, UTC), "job" (the job whose write sent it back)}] in lattice order.
+        """
+        where, params = ("AND id = ?", (block,)) if block else ("", ())
+        rows = self._db.execute(
+            "SELECT id, sent_back_time, sent_back_job FROM blocks WHERE status = 'traced' "
+            f"AND sent_back_time IS NOT NULL {where} ORDER BY ix, iy, iz",
+            params,
+        )
+        return [{"block": b, "time": t, "job": j} for b, t, j in rows]
+
     def claim_block(self, job: str, block: str | None = None) -> dict | None:
         """Claim the next open block (lattice order) or the named open one, atomically (worker). A traced or reviewed
         block is claimed again only after the orchestrator reopens it (`reopen_block`). (A block with live controls
@@ -532,7 +853,11 @@ class Store:
                         f"block {block} is {row['status']}; the orchestrator reopens it for rework with "
                         f"`blocks reopen {block}`"
                     )
-            self._db.execute("UPDATE blocks SET status = 'claimed', job = ? WHERE id = ?", (job, row["id"]))
+            self._db.execute(
+                "UPDATE blocks SET status = 'claimed', job = ?, sent_back_time = NULL, sent_back_job = NULL "
+                "WHERE id = ?",
+                (job, row["id"]),
+            )
             result["block"] = row["id"]
         return next(b for b in self.blocks() if b["id"] == row["id"])
 
@@ -559,7 +884,9 @@ class Store:
                     )
                 )
             self._db.execute(
-                "UPDATE blocks SET status = 'traced', note = ?, reopen_note = NULL WHERE id = ?", (note, block)
+                "UPDATE blocks SET status = 'traced', note = ?, reopen_note = NULL, sent_back_time = NULL, "
+                "sent_back_job = NULL WHERE id = ?",
+                (note, block),
             )
         return summary
 
@@ -585,7 +912,11 @@ class Store:
                 raise ValueError(f"block {block} is open already")
             if self._db.execute(f"SELECT 1 FROM ({LIVE_CONTROL_BLOCKS}) WHERE block = ?", (block,)).fetchone():
                 raise ValueError(f"block {block} holds live controls; retire the block's controls first")
-            self._db.execute("UPDATE blocks SET status = 'open', reopen_note = ? WHERE id = ?", (note, block))
+            self._db.execute(
+                "UPDATE blocks SET status = 'open', reopen_note = ?, sent_back_time = NULL, sent_back_job = NULL "
+                "WHERE id = ?",
+                (note, block),
+            )
             result["was"] = row["status"]
         return next(b for b in self.blocks() if b["id"] == block) | {"was": row["status"]}
 
@@ -609,7 +940,9 @@ class Store:
                 raise ValueError(
                     f"block {block} is claimed by job {row['job']}; only it or the orchestrator releases it"
                 )
-            self._db.execute("UPDATE blocks SET status = 'open' WHERE id = ?", (block,))
+            self._db.execute(
+                "UPDATE blocks SET status = 'open', sent_back_time = NULL, sent_back_job = NULL WHERE id = ?", (block,)
+            )
             result.update(status="open", claimed_by=row["job"])
         return next(b for b in self.blocks() if b["id"] == block)
 
@@ -722,7 +1055,7 @@ class Store:
             if disposition == "accepted":
                 if segment is None:
                     raise ValueError("accepting a candidate needs the id of the accepted segment it is part of")
-                if (status := self._one("segments", segment)["status"]) != "accepted":
+                if (status := self._one("segments", segment, hide_controls=True)["status"]) != "accepted":
                     raise ValueError(f"{id} is accepted only onto an accepted segment; {segment} is {status}")
                 other = next((h for h, st in holders.items() if st == "accepted" and h != segment), None)
                 if other:
@@ -789,75 +1122,190 @@ class Store:
             The new id, "s1", "s2", ...
         """
         _check(control, CONTROLS, "control")
-        points, radius = np.asarray(points, dtype=float), np.asarray(radius_um, dtype=float)
-        evidence = list(dict.fromkeys(str(p) for p in evidence))
-        if points.ndim != 2 or points.shape[1] != 3 or len(points) < 2 or not np.isfinite(points).all():
-            raise ValueError("points must be a finite (n, 3) array with n >= 2")
-        if not (np.linalg.norm(np.diff(points, axis=0), axis=1) > 0).all():
-            raise ValueError("consecutive points of a segment must be distinct")
-        if radius.shape != (len(points),) or not (np.isfinite(radius) & (radius > 0)).all():
-            raise ValueError("radius_um needs one finite positive value per point (fill gaps before storing)")
         if control is not None:
-            _check(vessel_class, CLASSES, "vessel_class")
-            _check(confidence, CONFIDENCES, "confidence")
-            _check(end_reason, CLOSE_REASONS, "end_reason")
-            if not evidence or not note.strip():
-                raise ValueError("a control needs evidence files and a note, like an accepted segment")
-            if segment_id is not None and not re.fullmatch(r"s[1-9][0-9]*", segment_id):
-                raise ValueError(f"segment_id {segment_id!r} must be 's' and a number, as from draw_segment_id")
             if candidate is not None:
                 raise ValueError("a control is not adopted from a candidate")
-        elif evidence or vessel_class or confidence or note or segment_id:
+            member = {"channel": channel, "points": points, "radius_um": radius_um, "measures": measures}
+            member |= {"evidence": evidence, "vessel_class": vessel_class, "confidence": confidence, "note": note}
+            member |= {"segment_id": segment_id} if segment_id is not None else {}
+            return self.add_control_chain(job, block, control, [member], [], [(end_reason, end_reason)])[0]
+        points, radius = _line(points, radius_um)
+        if evidence or vessel_class or confidence or note or segment_id:
             raise ValueError(
                 "evidence, class, confidence and note are given with set_segment, not add_segment; segment_id goes "
                 "with controls only"
             )
         args = {"block": block, "channel": channel, "points": len(points), "measures": measures}
-        with self._transaction(job, "add_segment", args, ("worker",) if control is None else ("orchestrator",)) as res:
-            n = self._db.execute("SELECT COALESCE(MAX(n), 0) + 1 FROM segments").fetchone()[0]
-            seg = segment_id or self.draw_segment_id()
-            if self._db.execute("SELECT 1 FROM segments WHERE id = ?", (seg,)).fetchone():
-                raise ValueError(f"segment id {seg} is taken; draw another")
-            if control is None:
-                self._claimed(block, job)
-                decided = ("proposed", None, None, None, "", "[]", job, 0)
-                if candidate is not None:
-                    source = self._one("candidates", candidate)
-                    if source["block"] != block or source["disposition"] != "pending":
-                        raise ValueError(
-                            f"{candidate} is a {source['disposition']} candidate of block {source['block']}; a segment "
-                            f"of {block} is adopted from a pending candidate of its own block"
-                        )
-                    earlier = self._db.execute(
-                        "SELECT id FROM segments WHERE candidate = ? AND status = 'proposed'", (candidate,)
-                    ).fetchone()
-                    if earlier:
-                        raise ValueError(
-                            f"{candidate} is adopted already as {earlier[0]}; accept or reject {earlier[0]}"
-                        )
-            else:
-                row = self._one("blocks", block)
-                if row["status"] != "traced":
-                    raise ValueError(f"block {block} is {row['status']}; controls are planted in traced blocks only")
-                self._check_files(evidence)
-                worker = row["job"]
-                evidence_json, mark = _dumps(evidence), self._review_count()
-                decided = ("accepted", vessel_class, confidence, worker, note, evidence_json, worker, mark)
-            self._db.execute(
-                "INSERT INTO segments (n, id, block, channel, points, radius, measures, status, class, confidence, "
-                "accepted_by, note, evidence, job, review_mark, candidate) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (n, seg, block, str(channel), _dumps(points), _dumps(radius), _dumps(measures), *decided, candidate),
+        with self._transaction(job, "add_segment", args, ("worker",)) as res:
+            self._claimed(block, job)
+            if candidate is not None:
+                source = self._one("candidates", candidate)
+                if source["block"] != block or source["disposition"] != "pending":
+                    raise ValueError(
+                        f"{candidate} is a {source['disposition']} candidate of block {source['block']}; a segment "
+                        f"of {block} is adopted from a pending candidate of its own block"
+                    )
+                earlier = self._db.execute(
+                    "SELECT id FROM segments WHERE candidate = ? AND status = 'proposed'", (candidate,)
+                ).fetchone()
+                if earlier:
+                    raise ValueError(f"{candidate} is adopted already as {earlier[0]}; accept or reject {earlier[0]}")
+            seg = self._insert_segment(
+                block, channel, points, radius, measures, ("proposed", None, None, None, "", "[]", job, 0), candidate
             )
-            if control is not None:
-                self._db.execute("INSERT INTO controls (segment, control, job) VALUES (?, ?, ?)", (seg, control, job))
-                self._db.executemany(
-                    "INSERT INTO ends (id, segment, side, point, block, state, reason, job) "
-                    "VALUES (?, ?, ?, ?, ?, 'closed', ?, ?)",
-                    [(f"{seg}:{s}", seg, s, _dumps(points[-s]), block, end_reason, worker) for s in (0, 1)],
-                )
             res["id"] = seg
         return seg
+
+    def _insert_segment(
+        self,
+        block: str,
+        channel: str,
+        points: np.ndarray,
+        radius: np.ndarray,
+        measures: dict,
+        decided: tuple,
+        candidate: str | None = None,
+        segment_id: str | None = None,
+    ) -> str:
+        """Insert one segment row under a new id (inside a transaction).
+
+        Args:
+            block: block id.
+            channel: channel name.
+            points: (n, 3) checked centre line.
+            radius: (n,) checked radii.
+            measures: JSON-like measurements.
+            decided: (status, class, confidence, accepted_by, note, evidence JSON, job, review_mark).
+            candidate: the candidate it was adopted from, if any.
+            segment_id: the id to use (refused when taken); else one is drawn.
+
+        Returns:
+            The segment id.
+        """
+        seg = segment_id or self.draw_segment_id()
+        if self._db.execute("SELECT 1 FROM segments WHERE id = ?", (seg,)).fetchone():
+            raise ValueError(f"segment id {seg} is taken; draw another")
+        n = self._db.execute("SELECT COALESCE(MAX(n), 0) + 1 FROM segments").fetchone()[0]
+        self._db.execute(
+            "INSERT INTO segments (n, id, block, channel, points, radius, measures, status, class, confidence, "
+            "accepted_by, note, evidence, job, review_mark, candidate, length_um) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (n, seg, block, str(channel), _dumps(points), _dumps(radius), _dumps(measures), *decided, candidate)
+            + (float(np.linalg.norm(np.diff(points, axis=0), axis=1).sum()),),
+        )
+        return seg
+
+    def add_control_chain(
+        self,
+        job: str,
+        block: str,
+        control: str,
+        members: Sequence[dict],
+        joins: Sequence[Sequence] = (),
+        end_reasons: Sequence[Sequence[str]] | None = None,
+    ) -> list[str]:
+        """Plant the control segments of one chain and the joins among them in ONE transaction (orchestrator, traced
+        block only): if any member or join is refused, nothing is stored. Each member is stored like a worker's
+        accepted segment, in the name of the block's worker (the job that last claimed it); its truth is kept apart
+        and never logged. Ends that are not joined are closed with their end reason (any closing reason, the anchoring
+        ones included: a false copy of an anchored chain carries the source's reasons).
+
+        Args:
+            job: id of the orchestrator.
+            block: the traced block.
+            control: "true" or "false", for every member.
+            members: per member a dict with "channel", "points" ((n, 3)), "radius_um" ((n,)), "measures", "evidence"
+                (files that must exist), "vessel_class", "confidence", "note" (all required), and optionally
+                "segment_id" (drawn before with `draw_segment_id`, so that its evidence can name it).
+            joins: (member index, side, other member index) per join: end `side` (0 first point, 1 last) of the first
+                member joins the other member's line at its nearest point, within the usual join limit; each end at
+                most once, never to its own member. For an end-to-end pair name both ends.
+            end_reasons: per member the closing reasons of its two ends, (side 0, side 1); None: "fades" for all.
+                The reason of a joined end is not used. "leaves_block" (a copy cut at the work box) hands the end to
+                the block across the face as `set_end` does, without reopening that block; a control's end is never
+                open work there (not in todo, not in a chain's open_ends).
+
+        Returns:
+            The members' segment ids, in the order given.
+        """
+        _check(control, ("true", "false"), "control")
+        if not members:
+            raise ValueError("a control chain needs at least one member")
+        reasons = [tuple(r) for r in end_reasons] if end_reasons is not None else [("fades", "fades")] * len(members)
+        if len(reasons) != len(members) or any(len(r) != 2 for r in reasons):
+            raise ValueError("end_reasons needs two closing reasons per member")
+        for pair in reasons:
+            for reason in pair:
+                _check(reason, (*CLOSE_REASONS, "leaves_block"), "end reason")
+        lines = []
+        for i, m in enumerate(members):
+            lines.append(_line(m["points"], m["radius_um"]))
+            _check(m.get("vessel_class"), CLASSES, f"member {i} vessel_class")
+            _check(m.get("confidence"), CONFIDENCES, f"member {i} confidence")
+            if not list(m.get("evidence", ())) or not str(m.get("note", "")).strip():
+                raise ValueError(f"member {i}: a control needs evidence files and a note, like an accepted segment")
+            if m.get("segment_id") is not None and not re.fullmatch(r"s[1-9][0-9]*", m["segment_id"]):
+                raise ValueError(f"segment_id {m['segment_id']!r} must be 's' and a number, as from draw_segment_id")
+        joins = [(int(a), int(side), int(b)) for a, side, b in joins]
+        if any(
+            not (0 <= a < len(members) and 0 <= b < len(members) and side in (0, 1) and a != b) for a, side, b in joins
+        ):
+            raise ValueError(
+                "a join is (member index, side 0 or 1, other member index) within the chain, never a member to itself"
+            )
+        if len({(a, side) for a, side, _ in joins}) != len(joins):
+            raise ValueError("each end of a member is joined at most once")
+        args = {"block": block, "members": len(members), "joins": len(joins)}
+        with self._transaction(job, "add_segments", args, ("orchestrator",)) as result:
+            row = self._one("blocks", block)
+            if row["status"] != "traced":
+                raise ValueError(f"block {block} is {row['status']}; controls are planted in traced blocks only")
+            worker, mark, ids = row["job"], self._review_count(), []
+            for m, (points, radius), pair in zip(members, lines, reasons, strict=True):
+                evidence = list(dict.fromkeys(str(p) for p in m["evidence"]))
+                self._check_files(evidence)
+                decided = (
+                    "accepted",
+                    m["vessel_class"],
+                    m["confidence"],
+                    worker,
+                    m["note"],
+                    _dumps(evidence),
+                    worker,
+                    mark,
+                )
+                seg = self._insert_segment(
+                    block, m["channel"], points, radius, m.get("measures") or {}, decided, None, m.get("segment_id")
+                )
+                self._db.execute("INSERT INTO controls (segment, control, job) VALUES (?, ?, ?)", (seg, control, job))
+                for side in (0, 1):  # a cut end leaves the block like a worker's; its neighbour is not reopened
+                    leaves = pair[side] == "leaves_block" and not any(a == len(ids) and e == side for a, e, _ in joins)
+                    self._db.execute(
+                        "INSERT INTO ends (id, segment, side, point, block, state, reason, job, handed_to) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            f"{seg}:{side}",
+                            seg,
+                            side,
+                            _dumps(points[-side]),
+                            block,
+                            "leaves_block" if leaves else "closed",
+                            "" if leaves else pair[side],
+                            worker,
+                            self._hand_on(f"{seg}:{side}", side, points, block) if leaves else None,
+                        ),
+                    )
+                ids.append(seg)
+            for a, side, b in joins:
+                end = self._rows("SELECT * FROM ends WHERE id = ?", (f"{ids[a]}:{side}",))[0]
+                _, k, t, near, _ = self._join_point(end, ids[b], hide_controls=False)
+                self._db.execute(
+                    "UPDATE ends SET state = 'joined', reason = '', other = ?, join_point = ?, join_at = ? "
+                    "WHERE id = ?",
+                    (ids[b], _dumps(near.tolist()), _dumps([k, t]), end["id"]),
+                )
+            result["ids"] = ids
+        return ids
 
     def set_segment(
         self,
@@ -902,7 +1350,7 @@ class Store:
         args = {"id": id, "status": status, "class": vessel_class, "confidence": confidence, "note": note}
         args |= {"evidence": evidence, "measures": measures}
         with self._transaction(job, "set_segment", args, ("worker",)) as result:
-            row = self._one("segments", id)
+            row = self._one("segments", id, hide_controls=True)
             self._claimed(row["block"], job)
             self._check_files(evidence)
             if measures is not None and not (status == "accepted" and row["status"] != "accepted"):
@@ -955,11 +1403,13 @@ class Store:
             result.update(reopened_ends=[], pending_candidates=[])
             if (row["status"] == "accepted" and status != "accepted") or status == "rejected":  # leaves accepted
                 self._withdraw([id], result)
+            self._review_again(job, result)
         return self.segments(ids=[id])[0] | result
 
     def _withdraw(self, segments: list[str], result: dict) -> None:
-        """Undo what rests on segments that stop being accepted: the ends joined to them open again and the candidates
-        accepted onto them return to pending, losing their reviews; the blocks concerned reopen.
+        """Undo what rests on segments that stop being accepted: the ends of other segments joined to them open again
+        (joins among the withdrawn segments themselves stay, so retired control chains keep their shape) and the
+        candidates accepted onto them return to pending, losing their reviews; the blocks concerned reopen.
 
         Args:
             segments: segment ids.
@@ -969,8 +1419,8 @@ class Store:
         found = self._db.execute(
             "SELECT ends.id, COALESCE(ends.handed_to, ends.block), segments.status FROM ends "
             f"JOIN segments ON segments.id = ends.segment WHERE ends.other IN ({marks}) AND ends.state = 'joined' "
-            "ORDER BY ends.id",
-            segments,
+            f"AND ends.segment NOT IN ({marks}) ORDER BY ends.id",
+            segments + segments,
         ).fetchall()
         self._db.executemany(
             "UPDATE ends SET state = 'open', reason = '', other = NULL, join_point = NULL, join_at = NULL WHERE id = ?",
@@ -1013,7 +1463,9 @@ class Store:
             there is none), verified (latest current review confirmed and no current rejection), repair (the repair
             text of the latest current review while it is open: None once the segment is no longer accepted or the
             review went stale, by a new decision or by a real change of an end's state, reason or other segment),
-            and control when revealed.
+            chain, chain_length_um and counts (accepted segments: the chain among the accepted, see `chains`; else
+            None, None, False), exported (verified, and its chain among the verified counts), and control when
+            revealed.
         """
         if ids is not None and not ids:
             return []
@@ -1041,7 +1493,15 @@ class Store:
                 | {k: r[k] for k in keys}
                 | {"review": review, "review_reason": reason, "verified": verified}
                 | {"repair": repair if repair and r["status"] == "accepted" else None}
+                | {"chain": None, "chain_length_um": None, "counts": False, "exported": False}
             )
+        if any(row["status"] == "accepted" for row in out):  # the chains once per call, not per row
+            every, verified = self._chain_maps(state)
+            for row in out:
+                if row["id"] in every:
+                    chain = every[row["id"]]
+                    row |= {"chain": chain["chain"], "chain_length_um": chain["length_um"], "counts": chain["counts"]}
+                    row["exported"] = row["id"] in verified and verified[row["id"]]["counts"]
         return out
 
     # ends
@@ -1072,7 +1532,8 @@ class Store:
         with self._transaction(job, "set_end", args, ("worker",)) as result:
             rows = self._rows(
                 "SELECT ends.* FROM ends JOIN segments ON segments.id = ends.segment "
-                "WHERE ends.id = ? AND segments.status = 'accepted'",
+                "WHERE ends.id = ? AND segments.status = 'accepted' "
+                "AND ends.segment NOT IN (SELECT segment FROM controls)",
                 (end,),
             )
             if not rows:
@@ -1084,25 +1545,7 @@ class Store:
                 raise ValueError("other (a segment id) is given exactly when the state is joined")
             handed, join_point, join_at = row["handed_to"], None, None
             if state == "joined":
-                host = self._one("segments", other)
-                if host["status"] != "accepted" or other == row["segment"]:
-                    raise ValueError(
-                        f"an end joins another accepted segment; {other} is {host['status']}"
-                        f"{' and its own segment' if other == row['segment'] else ''}"
-                    )
-                host_points, host_radius = np.asarray(host["points"], dtype=float), np.asarray(host["radius"])
-                k, t, near, dist = _nearest_on_line(host_points, point)
-                own_radius = float(self._one("segments", row["segment"])["radius"][-row["side"]])
-                wider = max(own_radius, float(host_radius[k] + t * (host_radius[k + 1] - host_radius[k])))
-                limit = min(
-                    JOIN_CAP_UM, max(JOIN_MAX_UM, JOIN_RADII * wider)
-                )  # ends on opposite walls of a wide vessel
-                if dist > limit:
-                    raise ValueError(
-                        f"{end} is {dist:.1f} um from the line of {other}; a join may be at most "
-                        f"{round(limit, 1):g} um away here ({JOIN_RADII:g} times the larger radius {wider:.1f} um, "
-                        f"within {JOIN_MAX_UM:g} to {JOIN_CAP_UM:g} um)"
-                    )
+                host_points, k, t, near, dist = self._join_point(row, other)
                 result["distance_um"] = round(dist, 3)
                 side = int(np.argmin(np.linalg.norm(host_points[[0, -1]] - near, axis=1)))
                 partner = self._rows("SELECT * FROM ends WHERE id = ? AND state = 'open'", (f"{other}:{side}",))
@@ -1124,57 +1567,8 @@ class Store:
                     result["also_joined"] = partner[0]["id"]
                 join_point, join_at = near.tolist(), [k, t]
             elif state == "leaves_block":
-                blocks = self.blocks()
-                holder = next(
-                    (
-                        b
-                        for b in blocks
-                        if (np.asarray(b["low"]) <= point).all() and (point < np.asarray(b["high"])).all()
-                    ),
-                    None,
-                )
-                if holder is not None and holder["id"] == owner:  # inside its own cell: only out through a face ahead
-                    pts = np.asarray(self._one("segments", row["segment"])["points"], dtype=float)
-                    earlier = pts[-2::-1] if row["side"] else pts[1:]  # the other points, from this end inwards
-                    far = np.flatnonzero(np.linalg.norm(earlier - point, axis=1) >= DIRECTION_UM)
-                    if not len(far):
-                        raise ValueError(
-                            f"{end}: no point of its segment lies {DIRECTION_UM:g} um or more from the end, so it "
-                            "shows no direction; trace on, or close the end with a reason"
-                        )
-                    ahead = point - earlier[far[0]]
-                    ahead = ahead / np.linalg.norm(ahead)  # outward direction of the segment at this end
-                    low, high = np.asarray(holder["low"]), np.asarray(holder["high"])
-                    gaps, normals = np.r_[point - low, high - point], np.r_[-np.eye(3), np.eye(3)]
-                    agree = np.where(gaps <= holder["overlap_um"] + FACE_UM, normals @ ahead, -np.inf)
-                    faces = [int(f) for f in np.argsort(-agree, kind="stable") if agree[f] >= FACE_AGREEMENT]
-                    if not faces:
-                        axis = int(np.argmax(np.abs(ahead)))
-                        with np.errstate(divide="ignore", invalid="ignore"):
-                            exits = np.where(
-                                ahead > 0, (high - point) / ahead, np.where(ahead < 0, (low - point) / ahead, np.inf)
-                            )
-                        heading = f"{'-+'[int(ahead[axis] > 0)]}{'xyz'[axis]}"
-                        raise ValueError(
-                            f"the end at {point.round(1).tolist()} heads along {heading}, where block {owner} "
-                            f"continues for {exits.min():.0f} um: trace on from {end}, or close the end with a reason"
-                        )
-                    by_index = {tuple(b["index"]): b for b in blocks}
-                    cells = [list(holder["index"]) for _ in faces]
-                    for cell, face in zip(cells, faces, strict=True):
-                        cell[face % 3] += -1 if face < 3 else 1
-                    holder = next((by_index[tuple(c)] for c in cells if tuple(c) in by_index), None)
-                    if holder is None:  # at a corner the best face with a block behind it wins
-                        raise ValueError(
-                            f"the cell {cells[0]} across the face of block {owner} that the end heads to is not a "
-                            "block; close the end with a reason instead"
-                        )
-                if holder is None:
-                    raise ValueError(
-                        f"no block holds the end point {point.round(1).tolist()}; close the end "
-                        "(leaves_nerve, leaves_volume or image_edge) instead"
-                    )
-                handed = holder["id"]
+                pts = np.asarray(self._one("segments", row["segment"])["points"], dtype=float)
+                handed = self._hand_on(end, row["side"], pts, owner)
                 result["handed_to"] = handed
                 self._reopen([handed], result)
             elif state == "closed":
@@ -1195,14 +1589,16 @@ class Store:
             )
             if (state, reason, other) != (row["state"], row["reason"], row["other"]):
                 self._repair_made(row["segment"])
+            self._review_again(job, result)
         return next(e for e in self.ends() if e["id"] == end) | result
 
-    def ends(self, block: str | None = None, state: str | None = None) -> list[dict]:
+    def ends(self, block: str | None = None, state: str | None = None, reveal_controls: bool = False) -> list[dict]:
         """List the ends of accepted segments.
 
         Args:
             block: only ends of segments traced in this block or handed to it when given.
             state: only ends in this state when given.
+            reveal_controls: leave the ends of controls out (else they are listed like any end).
 
         Returns:
             Dicts with id, segment, side (0 first point, 1 last), point, block (of the segment), handed_to, owner
@@ -1215,6 +1611,8 @@ class Store:
             sql, params = sql + " AND (ends.block = ? OR ends.handed_to = ?)", params + [block, block]
         if state is not None:
             sql, params = sql + " AND ends.state = ?", params + [state]
+        if reveal_controls:
+            sql += " AND ends.segment NOT IN (SELECT segment FROM controls)"
         rows = self._rows(sql + f" ORDER BY {BY_ID_NUMBER}, ends.side", params)
         return [
             {k: v for k, v in r.items() if k != "review_mark"}  # a column of stores made in one earlier version
@@ -1231,30 +1629,45 @@ class Store:
 
         Returns:
             {"block", "segments": count per status, "candidates": count per disposition, "ends": count per state
-            (ends of segments traced here), "accepted_length_um": per class, "reviews": accepted segments per latest
-            current verdict, "unreviewed" and "verified", "todo": {"pending_candidates", "proposed_segments",
-            "open_ends" (open or handed here and not yet joined or closed)}: id lists}.
+            (ends of segments traced here), "accepted_length_um": per class, "chains": {"counting", "fragments"
+            (chains with an accepted segment here), "counting_segments", "fragment_segments" (accepted segments here),
+            "counting_length_um", "fragment_length_um" (their length here)}, "reviews": accepted segments per latest
+            current verdict, "unreviewed" (segments of chains that count without a current verdict), "verified" and
+            "exported", "todo": {"pending_candidates", "proposed_segments", "open_ends" (open or handed here and not
+            yet joined or closed)}: id lists}.
         """
         segments = [s for s in self.segments(block=block, reveal_controls=reveal_controls) if not s.get("control")]
-        left_out = {r[0] for r in self._db.execute("SELECT segment FROM controls")} if reveal_controls else set()
+        control_ids = {r[0] for r in self._db.execute("SELECT segment FROM controls")}
         candidates = self.candidates(block=block)
-        ends = [e for e in self.ends(block=block) if e["segment"] not in left_out]
+        ends = self.ends(block=block, reveal_controls=reveal_controls)
         own = [e for e in ends if block is None or e["block"] == block]
         accepted = [s for s in segments if s["status"] == "accepted"]
+        pieces = {s["id"]: float(np.linalg.norm(np.diff(s["points"], axis=0), axis=1).sum()) for s in accepted}
         length: dict[str, float] = {}
         for s in accepted:
-            piece = np.linalg.norm(np.diff(s["points"], axis=0), axis=1).sum()
-            length[s["class"]] = round(length.get(s["class"], 0.0) + float(piece), 3)
+            length[s["class"]] = round(length.get(s["class"], 0.0) + pieces[s["id"]], 3)
+        counting = [s for s in accepted if s["counts"]]
+        fragment = [s for s in accepted if not s["counts"]]
+        chains = {
+            "counting": len({s["chain"] for s in counting}),
+            "fragments": len({s["chain"] for s in fragment}),
+            "counting_segments": len(counting),
+            "fragment_segments": len(fragment),
+            "counting_length_um": round(sum(pieces[s["id"]] for s in counting), 3),
+            "fragment_length_um": round(sum(pieces[s["id"]] for s in fragment), 3),
+        }
         return {
             "block": block,
             "segments": {k: sum(s["status"] == k for s in segments) for k in SEGMENT_STATUS},
             "candidates": {k: sum(c["disposition"] == k for c in candidates) for k in DISPOSITIONS},
             "ends": {k: sum(e["state"] == k for e in own) for k in END_STATES},
             "accepted_length_um": length,
+            "chains": chains,
             "reviews": {k: sum(s["review"] == k for s in accepted) for k in VERDICTS}
             | {
-                "unreviewed": sum(s["review"] is None for s in accepted),
+                "unreviewed": sum(s["review"] is None and s["counts"] for s in accepted),
                 "verified": sum(s["verified"] for s in accepted),
+                "exported": sum(s["exported"] and s["id"] not in control_ids for s in accepted),
             },
             "todo": {
                 "pending_candidates": [c["id"] for c in candidates if c["disposition"] == "pending"],
@@ -1262,7 +1675,9 @@ class Store:
                 "open_ends": [
                     e["id"]
                     for e in ends
-                    if e["state"] in ("open", "leaves_block") and (block is None or e["owner"] == block)
+                    if e["state"] in ("open", "leaves_block")
+                    and (block is None or e["owner"] == block)
+                    and e["segment"] not in control_ids  # a control's end is never open work
                 ],
             },
         }
@@ -1278,11 +1693,12 @@ class Store:
         evidence: Iterable[str] = (),
         repair: str = "",
     ) -> dict:
-        """Record a verifier's verdict on an accepted segment or a disposed candidate (verifier).
+        """Record a verifier's verdict on an accepted segment of a chain that counts, or on a disposed candidate
+        (verifier). Fragments are not judged.
 
         Args:
             job: id of the reviewing job.
-            target: segment id "s.." (accepted) or candidate id "c.." (accepted or dismissed).
+            target: segment id "s.." (accepted, of a chain that counts) or candidate id "c.." (accepted or dismissed).
             verdict: confirmed, rejected or uncertain (the last two need a reason).
             reason: why.
             evidence: files (absolute or relative to the project folder) that must exist.
@@ -1292,44 +1708,97 @@ class Store:
         Returns:
             The review (as in `reviews`).
         """
+        return self._record_reviews(job, "add_review", [target], verdict, reason, evidence, repair)[0]
+
+    def add_reviews(
+        self, job: str, targets: Sequence[str], verdict: str, reason: str = "", evidence: Iterable[str] = ()
+    ) -> list[dict]:
+        """The same verdict on several segments (or candidates) in one transaction, all or none: the chain verdict
+        (verifier). Each target as in `add_review`; no repair.
+
+        Args:
+            job: id of the reviewing job.
+            targets: segment or candidate ids, each once.
+            verdict: confirmed, rejected or uncertain (the last two need a reason).
+            reason: why.
+            evidence: files (absolute or relative to the project folder) that must exist.
+
+        Returns:
+            The reviews (as in `reviews`), in the order of targets.
+        """
+        return self._record_reviews(job, "add_reviews", list(targets), verdict, reason, evidence, "")
+
+    def _record_reviews(
+        self, job: str, action: str, targets: list[str], verdict: str, reason: str, evidence: Iterable[str], repair: str
+    ) -> list[dict]:
+        """Check and store verdicts for `add_review` and `add_reviews` in one transaction.
+
+        Args:
+            job: id of the reviewing job.
+            action: name of the write for the event log.
+            targets: segment or candidate ids.
+            verdict: confirmed, rejected or uncertain.
+            reason: why.
+            evidence: evidence files.
+            repair: repair text ("" for none).
+
+        Returns:
+            The stored reviews (as in `reviews`), in the order of targets.
+        """
         _check(verdict, VERDICTS, "verdict")
         evidence = list(dict.fromkeys(str(p) for p in evidence))
-        args = {"target": target, "verdict": verdict, "reason": reason, "evidence": evidence, "repair": repair}
-        with self._transaction(job, "add_review", args, ("verifier",)) as result:
-            if repair.strip() and (verdict != "confirmed" or not target.startswith("s")):
+        args = {"targets": targets} if action == "add_reviews" else {"target": targets[0]}
+        args |= {"verdict": verdict, "reason": reason, "evidence": evidence, "repair": repair}
+        with self._transaction(job, action, args, ("verifier",)) as result:
+            if not targets or len(set(targets)) != len(targets):
+                raise ValueError("name each target once, at least one")
+            if repair.strip() and (verdict != "confirmed" or not targets[0].startswith("s")):
                 raise ValueError("a repair goes with a confirmed segment verdict only")
-            if target.startswith("s"):
-                row = self._one("segments", target)
-                decided = row["status"] == "accepted"
-            else:
-                row = self._one("candidates", target)
-                decided = row["disposition"] != "pending"
-            if not decided:
-                raise ValueError(
-                    f"{target} is not decided yet: only accepted segments and disposed candidates are reviewed"
-                )
             if verdict != "confirmed" and not reason.strip():
                 raise ValueError(f"a {verdict} verdict needs a reason")
             self._check_files(evidence)
-            n = self._review_count() + 1
-            self._db.execute(
+            segment_ids = [t for t in targets if t.startswith("s")]
+            chained = {r["id"]: r for r in self.segments(ids=segment_ids)} if segment_ids else {}
+            rows = []
+            for target in targets:
+                if target.startswith("s"):
+                    row = self._one("segments", target)
+                    decided = row["status"] == "accepted"
+                else:
+                    row = self._one("candidates", target)
+                    decided = row["disposition"] != "pending"
+                if not decided:
+                    raise ValueError(
+                        f"{target} is not decided yet: only accepted segments and disposed candidates are reviewed"
+                    )
+                if target.startswith("s") and not chained[target]["counts"]:
+                    raise ValueError(
+                        f"{target} is a fragment of a chain of {chained[target]['chain_length_um']:.0f} um; only "
+                        f"chains of {CHAIN_MIN_UM:.0f} um or anchored ones are judged"
+                    )
+                rows.append(row)
+            first = self._review_count() + 1
+            self._db.executemany(
                 "INSERT INTO reviews (n, id, target, block, verdict, reason, evidence, job, time, repair) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    n,
-                    f"r{n}",
-                    target,
-                    row["block"],
-                    verdict,
-                    reason,
-                    _dumps(evidence),
-                    job,
-                    datetime.now(UTC).isoformat(),
-                    repair.strip(),
-                ),
+                [
+                    (
+                        first + i,
+                        f"r{first + i}",
+                        t,
+                        row["block"],
+                        verdict,
+                        reason,
+                        _dumps(evidence),
+                        job,
+                        datetime.now(UTC).isoformat(),
+                        repair.strip(),
+                    )
+                    for i, (t, row) in enumerate(zip(targets, rows, strict=True))
+                ],
             )
-            result["id"] = f"r{n}"
-        return self.reviews(target, reveal_controls=True)[-1]
+            result["ids"] = [f"r{first + i}" for i in range(len(targets))]
+        return [self.reviews(t, reveal_controls=True)[-1] for t in targets]
 
     def reviews(self, target: str | None = None, block: str | None = None, reveal_controls: bool = False) -> list[dict]:
         """List reviews, oldest first.
@@ -1356,9 +1825,10 @@ class Store:
         ]
 
     def review_block(self, job: str, block: str, note: str) -> dict:
-        """Mark a traced block reviewed (verifier): every accepted segment of it has a current verdict. A verdict may be
-        a rejection or "uncertain": "reviewed" means reviewed, not approved; rejected items are reworked through
-        `reopen_block`. Refused while an accepted segment has no current review, and while work is left (work handed
+        """Mark a traced block reviewed (verifier): every accepted segment of it in a chain that counts has a current
+        verdict (fragments are not judged). A verdict may be a rejection or "uncertain": "reviewed" means reviewed,
+        not approved; rejected items are reworked through `reopen_block`. Refused while such a segment has no
+        current review, and while work is left (work handed
         in by other blocks while the block holds live controls waits and does not count). On a block that is reviewed
         already, the verifier who reviewed it may call it again to replace the note (nothing else changes); when the
         store knows no reviewer for it, any verifier may.
@@ -1384,11 +1854,14 @@ class Store:
             live = self._db.execute(f"SELECT 1 FROM ({LIVE_CONTROL_BLOCKS}) WHERE block = ?", (block,)).fetchone()
             if not live and any(self.summary(block)["todo"].values()):
                 raise ValueError(f"block {block} has work left: {self.summary(block)['todo']}")
-            left = [s["id"] for s in self.segments(block=block, status="accepted") if s["review"] is None]
+            accepted = self.segments(block=block, status="accepted")
+            left = [s["id"] for s in accepted if s["review"] is None and s["counts"]]  # fragments are not judged
             if left:
                 raise ValueError(f"block {block} has {len(left)} accepted segments without a review: {', '.join(left)}")
             self._db.execute(
-                "UPDATE blocks SET status = 'reviewed', note = ?, reviewed_by = ? WHERE id = ?", (note, job, block)
+                "UPDATE blocks SET status = 'reviewed', note = ?, reviewed_by = ?, sent_back_time = NULL, "
+                "sent_back_job = NULL WHERE id = ?",
+                (note, job, block),
             )
             summary = self.summary(block)
         return summary
@@ -1449,6 +1922,7 @@ class Store:
                 self._withdraw(ids, result)
             if any(self.summary(block)["todo"].values()):
                 self._reopen([block], result)
+            self._review_again(job, result)
         return {"reopened_blocks": []} | dict(result)
 
     def record_reveal(self, job: str, target: str) -> None:
@@ -1483,12 +1957,22 @@ class Store:
         Args:
             block: only the controls of this block when given.
 
+        The headline numbers count control CHAINS, by the chain's verdict from the counted verdicts of its members:
+        "confirmed" when every member is, "rejected" when at least one is and none is confirmed, "mixed" when some
+        are confirmed and some rejected, else "uncertain" (a member without a verdict included). A true chain is a
+        hit only when "confirmed"; a false chain is caught when "rejected" and passed (a false alarm) when
+        "confirmed"; "mixed" and "uncertain" are counted on their own, never as a hit or a catch.
+
         Returns:
-            {job: {"controls_seen", "true_seen", "true_confirmed", "false_seen", "false_rejected", "false_confirmed",
-            "hit_rate" (true confirmed / true seen), "false_alarm_rate" (false confirmed / false seen; None when
-            nothing was seen), "misses": [{"id", "control", "verdict"}] (true not confirmed, false not rejected, by
-            the counted verdict, None when there was none), "changed_after_reveal": [{"id", "control", "before",
-            "after"}] (the latest verdict differs from the counted one)}}.
+            {job: {"chains_seen", "true_chains", "true_confirmed", "true_rejected", "true_mixed", "true_uncertain",
+            "false_chains", "false_rejected" (caught), "false_confirmed" (passed), "false_mixed", "false_uncertain",
+            "hit_rate" (true confirmed / true chains), "false_alarm_rate" (false confirmed / false chains; None when
+            there were none), "misses": [{"chain", "control", "verdict"}] (true chains not confirmed, false chains
+            not rejected), "chains": [{"chain", "control", "members", "verdict"}] per control chain the job judged,
+            "changed_after_reveal": [{"id", "control", "before", "after"}] per segment (the latest verdict differs
+            from the counted one), "by_segment": {"controls_seen", "true_seen", "true_confirmed", "false_seen",
+            "false_rejected", "false_confirmed", "hit_rate", "false_alarm_rate", "misses": [{"id", "control",
+            "verdict"}]} (the same counted per control segment, None for a missing verdict)}}.
         """
         segments = {s["id"]: s for s in self.segments(block=block, reveal_controls=True) if s["control"]}
         first_reveal = {  # (job, block) -> number of the last review made before the job's first reveal there
@@ -1511,29 +1995,63 @@ class Store:
             for target in judged:
                 held.setdefault(job, {}).setdefault(target, None)
         controls = {k: s["control"] for k, s in segments.items()}
+        segs, ends = self._chain_data(("accepted", "retired"))  # retired controls keep their chains
+        groups = {c["chain"]: c["members"] for c in _chains_of(segs, ends, [g for g in segs if g in controls]).values()}
         report = {}
         for job, seen in sorted(held.items()):
+            chains = []
+            for chain, members in sorted(groups.items(), key=lambda item: int(item[0][1:])):
+                if not any(m in seen for m in members):
+                    continue
+                verdicts = [seen.get(m) for m in members]
+                rejected, confirmed = "rejected" in verdicts, "confirmed" in verdicts
+                verdict = (
+                    "confirmed"
+                    if verdicts.count("confirmed") == len(verdicts)
+                    else "mixed"
+                    if rejected and confirmed
+                    else "rejected"
+                    if rejected
+                    else "uncertain"
+                )
+                chains.append({"chain": chain, "control": controls[chain], "members": members, "verdict": verdict})
+            report[job] = {"chains_seen": len(chains)}
+            for kind in ("true", "false"):
+                mine = [c["verdict"] for c in chains if c["control"] == kind]
+                report[job][f"{kind}_chains"] = len(mine)
+                report[job] |= {f"{kind}_{v}": mine.count(v) for v in ("confirmed", "rejected", "mixed", "uncertain")}
+            true_n, false_n = report[job]["true_chains"], report[job]["false_chains"]
             true = [v for c, v in seen.items() if controls[c] == "true"]
             false = [v for c, v in seen.items() if controls[c] == "false"]
-            report[job] = {
-                "controls_seen": len(seen),
-                "true_seen": len(true),
-                "true_confirmed": true.count("confirmed"),
-                "false_seen": len(false),
-                "false_rejected": false.count("rejected"),
-                "false_confirmed": false.count("confirmed"),
-                "hit_rate": true.count("confirmed") / len(true) if true else None,
-                "false_alarm_rate": false.count("confirmed") / len(false) if false else None,
+            report[job] |= {
+                "hit_rate": report[job]["true_confirmed"] / true_n if true_n else None,
+                "false_alarm_rate": report[job]["false_confirmed"] / false_n if false_n else None,
                 "misses": [
-                    {"id": c, "control": controls[c], "verdict": v}
-                    for c, v in seen.items()
-                    if v != ("confirmed" if controls[c] == "true" else "rejected")
+                    {"chain": c["chain"], "control": c["control"], "verdict": c["verdict"]}
+                    for c in chains
+                    if c["verdict"] != ("confirmed" if c["control"] == "true" else "rejected")
                 ],
+                "chains": chains,
                 "changed_after_reveal": [
                     {"id": c, "control": controls[c], "before": v, "after": latest[job][c]}
                     for c, v in seen.items()
                     if latest[job][c] != v
                 ],
+                "by_segment": {
+                    "controls_seen": len(seen),
+                    "true_seen": len(true),
+                    "true_confirmed": true.count("confirmed"),
+                    "false_seen": len(false),
+                    "false_rejected": false.count("rejected"),
+                    "false_confirmed": false.count("confirmed"),
+                    "hit_rate": true.count("confirmed") / len(true) if true else None,
+                    "false_alarm_rate": false.count("confirmed") / len(false) if false else None,
+                    "misses": [
+                        {"id": c, "control": controls[c], "verdict": v}
+                        for c, v in seen.items()
+                        if v != ("confirmed" if controls[c] == "true" else "rejected")
+                    ],
+                },
             }
         return report
 
@@ -1543,7 +2061,8 @@ class Store:
         """Graph of the exported segments: trace points as nodes, joined ends merged with their join points.
 
         Args:
-            verified_only: only verified accepted segments; else all accepted ones. Controls are always left out.
+            verified_only: only the exported segments (verified, and their chain among the verified counts); else
+                the accepted segments of chains that count. Fragments and controls are always left out.
 
         Returns:
             (node positions (N, 3), node radii (N,), class of each node (of the segment its position comes from),
@@ -1552,7 +2071,7 @@ class Store:
         segments = [
             s
             for s in self.segments(status="accepted", reveal_controls=True)
-            if s["control"] is None and (s["verified"] or not verified_only)
+            if s["control"] is None and (s["exported"] if verified_only else s["counts"])
         ]
         if not segments:
             return np.zeros((0, 3)), np.zeros(0), [], []
@@ -1616,7 +2135,8 @@ class Store:
                 of the trace "s12" -> 12, vessel_class, confidence, channel, radius_median_um and
                 radius_half_median_um = the trace's median of the stored radius and by half maximum, from its
                 measures; empty when not measured).
-            verified_only: only verified segments; else all accepted ones (controls never).
+            verified_only: only the exported segments; else the accepted segments of chains that count (fragments
+                and controls never).
 
         Returns:
             {"nodes": count, "segments": count}.
@@ -1660,7 +2180,8 @@ class Store:
         Args:
             job: id of the exporting job.
             path: output file.
-            verified_only: only verified segments; else all accepted ones (controls never).
+            verified_only: only the exported segments; else the accepted segments of chains that count (fragments
+                and controls never).
 
         Returns:
             {"nodes": rows written, "trees": count, "loop_copies": count}.

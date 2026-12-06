@@ -812,3 +812,128 @@ height), table.py and cure_table.py (the before / after tables), and the picture
   of `scripts/recompute_tree_radii.py` (2026-12-03: each segment stores the mean radius along it; tips from
   measured nodes) the inflow is 9,806 nl/min in place of 15,704. The mass of nodes above 150 um radius stays in
   the tree and is flagged in the report.
+
+## Owner decisions of 2026-12-03 and the chain rule
+
+- The owner labelled the 40 lines; after a second look the set holds 12 vessels, 24 lines that are no vessel and
+  4 that cannot be told from pictures (labels, key and scripts: `E:\LivingEye\vessel_trace_projects\labelset_20261202`,
+  file `owner_labels_rev1.json`). Against it the verifier's first "confirmed" is right for 4 of 8 decided lines,
+  "uncertain" for 3 of 14, "rejected" for 0 of 7; about 23 % of the 256 judged worker lines inside the nerve are
+  vessels. A second reader who saw only the pictures agreed with the owner on 23 of 38 lines, near chance on lines
+  shorter than 130 um.
+- What length says (fourth batch, 811 worker lines inside the nerve, 776 of them adopted network pieces): the median
+  line is 60 um long and 93 % are shorter than 130 um; 425 ends are closed as "fades" and only 39 lines are joined
+  to another. Lines of 200 um and more: 9 of 9 judged ones confirmed at the first verdict, 2 of 2 labelled ones
+  vessels. Lines shorter than 80 um: 23 of 151 confirmed, 3 of 19 labelled ones vessels. Nobody, agent or person,
+  judges a single short piece reliably; everybody judges a long run reliably.
+- The owner asked for the chain rule (2026-12-04). It overrides the text above where they differ.
+
+### The chain rule
+
+A **chain** is a set of accepted segments connected through joined ends (`ends.state = "joined"`, the other segment
+accepted too). Its length is the sum of its members' centre-line lengths. A chain is **anchored** when one of its
+members' ends is closed with the reason `leaves_nerve`, `leaves_volume` or `image_edge`. A chain **counts** when it is
+anchored or at least `CHAIN_MIN_UM` = 200 um long; the segments of a chain that does not count are **fragments**.
+An end that leaves the block does not anchor a chain: the length of the neighbour block's segments is added once
+they are joined.
+
+Only chains that count are vessels of the data set:
+- The worker still accepts and adopts single pieces, and every answer that changes a chain says how long the chain is
+  and whether it counts. A fragment stays in the store as an accepted segment (the neighbour block or a rework round
+  may complete it), but it is not reviewed, not exported and not counted. The worker's task changes from "decide each
+  candidate" to "grow each vessel": after accepting a piece it follows the tube from both ends (the next network
+  pieces along it, or `trace` onward), joins what continues, and closes an end only when the tube ends there.
+- The verifier judges chains. `review list` gives the chains that count, `review evidence --chain` shows a whole
+  chain in one picture, and one verdict can cover all members of a chain. Fragments are not shown to the verifier
+  and not drawn in its views, so a real tube under a fragment is found by its search for missed vessels and comes
+  back to the worker as a place to extend.
+- Verified and exported: a segment is exported with `verified_only` when it is verified and the chain it forms with
+  the other verified segments counts. A rejected member can split a chain into fragments.
+- Controls are chains too: a false control is the shifted copy of a whole counting chain of the block with its joins;
+  a true control is a piece of the hand-traced tree of at least `CHAIN_MIN_UM`, cut into joined pieces of 60 to 150
+  um. Paths through blobs are no longer planted: a blob cannot reach the minimum length, the rule itself keeps it
+  out. Before its verdict the verifier cannot tell a control chain from a worker's chain.
+
+Known costs, to be measured in the fifth batch: a real vessel that shows only over a short stretch is not counted
+(the owner's labels hold four such lines, 68 to 89 um); a chain of pieces along a septum can reach 200 um, so the
+width rule and the verifier still have to stop it; the worker needs more steps per vessel.
+
+### Store (writer B)
+
+- `CHAIN_MIN_UM = 200.0`, `ANCHOR_REASONS = ("leaves_nerve", "leaves_volume", "image_edge")`.
+- `Store.chains(block=None, verified_only=False, reveal_controls=False) -> list[dict]`: the chains among the accepted
+  segments (with `verified_only` among the verified ones; a join counts only when both segments are in the set).
+  Controls form chains only among themselves; with `reveal_controls` they are left out, else they are listed like
+  any chain. `block`: the chains with at least one member in the block. Each chain: `"chain"` (the member id with
+  the smallest id number), `"members"` (ids in id-number order), `"blocks"`, `"length_um"`, `"length_by_block"`,
+  `"anchored"`, `"counts"`, `"short_by_um"` (0 when it counts), `"open_ends"` (ids of member ends in the state open
+  or leaves_block).
+- `Store.segments` rows of accepted segments gain `"chain"`, `"chain_length_um"`, `"counts"` (chain among the
+  accepted) and `"exported"` (verified and its chain among the verified counts); other statuses carry None / False.
+- `Store.summary` gains `"chains": {"counting", "fragments" (chains), "counting_segments", "fragment_segments",
+  "counting_length_um", "fragment_length_um"}` and `"reviews"."exported"`; `"unreviewed"` counts only segments of
+  chains that count.
+- `review_block` asks for a verdict on every accepted segment of a chain that counts, not on fragments. `add_review`
+  refuses a verdict on a fragment ("... is a fragment of a chain of N um; only chains of 200 um or anchored ones are
+  judged").
+- `Store.add_reviews(job, targets, verdict, reason, evidence) -> list[dict]`: the same verdict on several segments
+  in one transaction (the chain verdict); all or none.
+- `_graph`, `export_tables`, `export_swc`: with `verified_only` the exported segments, else the accepted segments of
+  chains that count; fragments never.
+- `control_report` adds per control chain the verdicts of its members: a control chain is `confirmed` when every
+  member is, `rejected` when at least one member is rejected and none confirmed, else `mixed` or `uncertain`.
+
+### Command line and pi tool (writer D)
+
+- Worker answers of `accept`, `adopt`, `end` and `reject` carry `"chain": {"id", "members", "length_um", "counts",
+  "short_by_um"}` for every chain they changed, and for a fragment a `"next"` text that names its open ends and
+  their continuations.
+- `chains --block B` (worker, orchestrator): the chains with a member in the block; for each that does not count its
+  open ends with **continuations**: pending candidates of the same stain with an end within 60 um of the open end
+  that lie ahead of it (direction from the end outward, cosine at least 0.5 to the offset when the offset exceeds
+  10 um, and to the candidate's own direction away from that end), nearest first, at most three, and accepted
+  segments whose line or end lies within the store's join limit.
+- `adopt`: two adopted lines, or an adopted line and an accepted segment, whose ends lie within 25 um and continue
+  each other (cosine of the two outward directions at most -0.5) are joined by the tool, as joins at branch points
+  are. A join between ends farther apart than 25 um is refused unless the stain continues between them (the measure
+  of the `fades` check on the straight connection); the refusal says to `trace` between the ends.
+- `blocks finish` works with fragments in the block; its answer gives the chain counts.
+- Verifier: `review list --block B` gives `"chains"`: per chain that counts and has a member of the block without
+  this verifier's current verdict: `"chain"`, `"length_um"`, `"members"` (the block's members, each as a segment was
+  listed before) and `"elsewhere_um"` (length in other blocks). `review evidence --chain sN`: the evidence picture
+  along the longest path through the chain's members in the block (member polylines put end to end in path order;
+  side branches keep their own `review evidence sM`). `review verdict --chain sN --verdict V --reason T --evidence
+  ...` records V for every member of the block that has no current verdict of this job (`--repair` only with a single
+  segment); the rule that a `confirmed` needs opened views from above and from the side holds for every member.
+  Fragments are not drawn in a verifier's views and not listed for it.
+- `control add`: a false control copies a whole chain that counts (members and joins) with one shift; a true control
+  is cut into joined pieces of 60 to 150 um (lengths drawn with the project's control seed); the blob-path kind is
+  refused with the reason above.
+- `score` reads the exported tables, so it scores chains that count.
+
+### As built (2026-12-04), where it differs from the text above
+
+- Control chains are planted with one store call, `Store.add_control_chain(job, block, control, members, joins,
+  end_reasons)`: every member and join, or nothing. `add_segment(control=...)` runs through the same code.
+- A false control is not a member-for-member copy: it is the chain's longest path, with 1 to 3 points trimmed off
+  each end, cut into new pieces. A copy with the source's own member lengths and point counts could be matched to
+  the worker's chain beside it in the verifier's list. Both control kinds are cut into pieces whose lengths are
+  drawn from the member lengths of the block's own counting chains (60 to 150 um when the block has fewer than
+  five such members; the answer's `piece_lengths` says `block` or `default`), resampled to 8 um. The draw is seeded
+  from the line and the block (there is no project-wide control seed), over the sorted pool of lengths, so the same
+  call gives the same pieces.
+- `review list` names a chain by its smallest member in the block and gives its length in the block only, without
+  `elsewhere_um`: a name or a length from another block would mark the chain as the worker's.
+- `review evidence --chain` draws a member only up to the branch point where the path leaves it (`cut_at_branch`).
+- The rule that a `confirmed` needs views of the verifier's own (from above and from the side, at most 330 um wide
+  and 60 um thick, among them views without traces, together holding 90 % of each member) is enforced by the tool
+  for single segments and for chains. That the views were opened stays a rule of the brief.
+- The gap check of a join (25 um up to the store's join limit) passes when the tube response on the straight
+  connection is at least half of the line's own over its last 20 um, or the vessel body covers at least half of the
+  connection.
+- Segments store their length (`length_um`); older stores are measured once on opening.
+- The older tests of store and command line run with `CHAIN_MIN_UM` lowered by a fixture (their volumes are too
+  small for a 200 um chain); the chain rule's own tests use the shipped 200 um.
+- Known tells of a worker's chain before the verdict, accepted and counted per batch by the orchestrator: a listed
+  chain shorter than 200 um in the block (it counts through another block or an anchor), and a chain that branches
+  (control chains never do).

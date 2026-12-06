@@ -13,6 +13,7 @@ tar --exclude=__pycache__ --exclude='*.pyc' --exclude=.git --exclude=.ruff_cache
   scripts/oxygen_defaults.py scripts/oxygen_whole_tree.py tests/test_oxygen_whole_tree.py tests/test_oxygen_field.py tests/test_greens_fft.py tests/test_netflow.py tests/test_greens.py tests/test_greens_files.py \
   tests/test_netflow_to_greens.py tests/test_swc_to_netflow.py \
   pyproject.toml Harvard_Manual_Optic_decimated_1mfaces/netflow_largest_tree \
+  Harvard_Manual_Optic_decimated_1mfaces/netflow_largest_tree_radii2 \
   Harvard_Manual_Optic_decimated_1mfaces/nerve_regions.npz |
   ssh -o BatchMode=yes "$HOST" "set -e; cd '$WORK'; rm -rf repo.new repo.old; mkdir -p repo.new logs results;
     tar -xf - -C repo.new; if [ -d repo ]; then mv repo repo.old; fi; mv repo.new repo; rm -rf repo.old;
