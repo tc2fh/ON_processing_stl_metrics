@@ -8,6 +8,7 @@
 //   exit          - raises an exception instead of killing the interpreter
 //   sqrt/fabs/abs - only in greens.cpp, bicgstab.cpp, gaussj.cpp and ludcmp.cpp: the same results, with a check
 //                   for Ctrl-C in front (see runtime_api.h)
+//   SQR/FMIN/FMAX and relatives - functions instead of upstream's macros with shared static variables (see below)
 //
 // The upstream files this is included into are compiled as they are; four files are replaced by our own versions
 // (nrutil.cpp and the three bicgstabBLASD*.cpp, see src/cpp/nrutil.cpp and src/cuda/bicgstabBLASD.cpp).
@@ -45,6 +46,51 @@
 #include <string>
 
 #include "runtime_api.h"
+
+// Upstream's nrutil.h (Numerical Recipes) defines SQR, FMIN, FMAX and their relatives as macros that park their
+// arguments in one static variable per macro. A macro used twice in one expression (greens.cpp line 728,
+// FMIN(..) + FMIN(..)*.., and every SQR(..) + SQR(..)) writes that variable twice with no order between the writes,
+// which is undefined behaviour. MSVC happens to evaluate in order; GCC at -O2 gives line 728 a wrong value, so with
+// g0method 2 the solver never converged on Linux, on the CPU and on the GPU (found on the cluster, 2026-12-13).
+// The header is included here once, so that its include guard keeps the macros out later, and they are replaced by
+// functions with the same argument types, result types and values.
+#include "nrutil.h"
+#undef SQR
+#undef DSQR
+#undef DMAX
+#undef DMIN
+#undef FMAX
+#undef FMIN
+#undef LMAX
+#undef LMIN
+#undef IMAX
+#undef IMIN
+namespace greens_nr {
+// Square as the macro computed it: the float product, widened to double. Args: a - the value. Returns: a*a.
+inline double sqr_f(float a) { return a == 0.0 ? 0.0 : a * a; }
+// Square in double precision. Args: a - the value. Returns: a*a.
+inline double sqr_d(double a) { return a == 0.0 ? 0.0 : a * a; }
+// Larger and smaller of two values in the macro's own type (float, double, long, int).
+// Args: a, b - the values (converted to the type as the macro's assignment did). Returns: the larger or smaller.
+inline float max_f(float a, float b) { return a > b ? a : b; }
+inline float min_f(float a, float b) { return a < b ? a : b; }
+inline double max_d(double a, double b) { return a > b ? a : b; }
+inline double min_d(double a, double b) { return a < b ? a : b; }
+inline long max_l(long a, long b) { return a > b ? a : b; }
+inline long min_l(long a, long b) { return a < b ? a : b; }
+inline int max_i(int a, int b) { return a > b ? a : b; }
+inline int min_i(int a, int b) { return a < b ? a : b; }
+}  // namespace greens_nr
+#define SQR(a) greens_nr::sqr_f(a)
+#define DSQR(a) greens_nr::sqr_d(a)
+#define DMAX(a, b) greens_nr::max_d(a, b)
+#define DMIN(a, b) greens_nr::min_d(a, b)
+#define FMAX(a, b) greens_nr::max_f(a, b)
+#define FMIN(a, b) greens_nr::min_f(a, b)
+#define LMAX(a, b) greens_nr::max_l(a, b)
+#define LMIN(a, b) greens_nr::min_l(a, b)
+#define IMAX(a, b) greens_nr::max_i(a, b)
+#define IMIN(a, b) greens_nr::min_i(a, b)
 
 #define fopen greens_rt::open_file
 #define fclose greens_rt::close_file

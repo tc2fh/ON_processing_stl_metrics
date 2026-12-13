@@ -10,7 +10,10 @@ cd "$(dirname "$0")/.."
 tar --exclude=__pycache__ --exclude='*.pyc' --exclude=.git --exclude=.ruff_cache --exclude=.pytest_cache -cf - \
   cluster oxygen_field greens_fft netflow_py greens_py NetFlowV2 GreensV4_GPU \
   scripts/__init__.py scripts/netflow_to_greens.py scripts/swc_to_netflow.py \
-  scripts/oxygen_defaults.py scripts/oxygen_whole_tree.py tests/test_oxygen_whole_tree.py tests/test_oxygen_field.py tests/test_greens_fft.py tests/test_netflow.py tests/test_greens.py tests/test_greens_files.py \
+  scripts/oxygen_defaults.py scripts/oxygen_whole_tree.py scripts/nerve_regions.py \
+  tests/test_oxygen_whole_tree.py tests/test_oxygen_field.py tests/test_oxygen_capillary.py \
+  tests/test_oxygen_advected.py tests/test_oxygen_regions.py tests/test_greens_fft.py tests/test_greens_fft_solver.py \
+  tests/test_netflow.py tests/test_greens.py tests/test_greens_files.py \
   tests/test_netflow_to_greens.py tests/test_swc_to_netflow.py \
   pyproject.toml Harvard_Manual_Optic_decimated_1mfaces/netflow_largest_tree \
   Harvard_Manual_Optic_decimated_1mfaces/netflow_largest_tree_radii2 \

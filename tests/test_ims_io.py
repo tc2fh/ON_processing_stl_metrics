@@ -12,7 +12,8 @@ import pytest
 from scripts import ims_io
 from scripts.ims_io import ImsFile
 
-REAL_FILE = Path("E:/LivingEye/F29_74_1_5X_all_6um__singleViewStitch_Sbg_Dcv_imaris_p_0.ims")
+# The real image lies two folders above the repo (LivingEye/processing_stl/<repo>), so a moved project still finds it.
+REAL_FILE = Path(__file__).resolve().parents[3] / "F29_74_1_5X_all_6um__singleViewStitch_Sbg_Dcv_imaris_p_0.ims"
 CHUNKS = (8, 16, 16)
 CHUNK_BYTES = 8 * 16 * 16 * 2
 LEVEL0 = (45, 70, 100)  # odd z, so every binned level drops a remainder
