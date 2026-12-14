@@ -52,18 +52,14 @@ def main() -> None:
     if args.count < 1:
         raise ValueError("--count must be at least 1")
     input_path = args.input.resolve()
-    output = args.output or input_path.with_name(
-        f"{input_path.stem}.top{args.count}_bodies_by_area.html"
-    )
+    output = args.output or input_path.with_name(f"{input_path.stem}.top{args.count}_bodies_by_area.html")
 
     started = time.perf_counter()
     mesh = read_surface(input_path)
     labeled, records = label_and_rank(mesh)
     keep_count = min(args.count, len(records))
     selected = extract_top(labeled, keep_count)
-    selected.cell_data["Surface-area rank"] = (
-        np.asarray(selected.cell_data["AreaRank"], dtype=np.int32) + 1
-    )
+    selected.cell_data["Surface-area rank"] = np.asarray(selected.cell_data["AreaRank"], dtype=np.int32) + 1
 
     selected_area = sum(float(record["surface_area"]) for record in records[:keep_count])
     total_area = sum(float(record["surface_area"]) for record in records)
@@ -88,10 +84,7 @@ def main() -> None:
     plotter.export_html(output)
     plotter.close()
 
-    details = (
-        f"{keep_count:,} largest bodies · {selected.n_cells:,} faces · "
-        f"{area_percent:.1f}% of total surface area"
-    )
+    details = f"{keep_count:,} largest bodies · {selected.n_cells:,} faces · {area_percent:.1f}% of total surface area"
     add_html_overlay(output, input_path.stem, details)
 
     report_path = output.with_suffix(".json")

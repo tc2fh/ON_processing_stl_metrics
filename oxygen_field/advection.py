@@ -257,7 +257,12 @@ def advect(
     p_in = blood.po2(c_tip, terr.hd)
     g = (terr.conductance / np.maximum(terr.held, 1))[tip]
     f_source = flow.source * c_tip[tip]
-    c_out, p_blood, u_cell, slope = np.zeros(len(tip)), np.full(len(tip), np.nan), np.zeros(len(tip)), np.zeros(len(tip))
+    c_out, p_blood, u_cell, slope = (
+        np.zeros(len(tip)),
+        np.full(len(tip), np.nan),
+        np.zeros(len(tip)),
+        np.zeros(len(tip)),
+    )
     for lv in range(len(flow.cell_cuts) - 1):
         cells = flow.order[flow.cell_cuts[lv] : flow.cell_cuts[lv + 1]]
         edges = slice(flow.edge_cuts[lv], flow.edge_cuts[lv + 1])

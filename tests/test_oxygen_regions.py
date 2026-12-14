@@ -209,8 +209,16 @@ def test_a_thick_sleeve_with_an_anoxic_front_matches_the_closed_form(factor: flo
         box = ((-w, -w, -2 * h), (w, w, 2 * h))
         origin, shape = solve_grid(net, fr, h, box=box)
         r = solve(
-            net, fr, params, res, spacing=h, box=box, device="cpu", consumption_scale=np.full(shape, factor),
-            max_outer=400, tol=1e-7,
+            net,
+            fr,
+            params,
+            res,
+            spacing=h,
+            box=box,
+            device="cpu",
+            consumption_scale=np.full(shape, factor),
+            max_outer=400,
+            tol=1e-7,
         )
         ix, iy, _ = np.indices(shape)
         radial = np.hypot(origin[0] + (ix + 0.5) * h - c[0], origin[1] + (iy + 0.5) * h - c[1])
@@ -361,8 +369,17 @@ def test_the_face_flux_inflow_balances_the_consumption_of_a_union_without_vessel
     net, fr = make_vessels([[0, 0, -20], [0, 0, 20]], [[0, 1]], d, 1.0e9)
     origin, shape = solve_grid(net, fr, h, box=box)
     r = solve(
-        net, fr, params, res, spacing=h, box=box, device="cpu", consumption_scale=np.full(shape, 0.25), tol=1e-6,
-        balance_tol=1e-5, max_outer=400,
+        net,
+        fr,
+        params,
+        res,
+        spacing=h,
+        box=box,
+        device="cpu",
+        consumption_scale=np.full(shape, 0.25),
+        tol=1e-6,
+        balance_tol=1e-5,
+        max_outer=400,
     )
     ix, iy, _ = np.indices(shape)
     radial = np.hypot(origin[0] + (ix + 0.5) * h, origin[1] + (iy + 0.5) * h)
@@ -382,8 +399,18 @@ def test_the_face_flux_inflow_and_the_supplies_close_the_budget_when_the_boundar
     inflows are equal and opposite (all to 1e-6 relative)."""
     net, fr = branching_tree(0)
     r = solve(
-        net, fr, NERVE, spacing=25.0, box=BOX, device="cpu", tissue_distance=60.0, tol=1e-8, balance_tol=1e-8,
-        linear_rtol=1e-10, capillary=CapillaryParams(perfusion=40.0), consumption_scale=np.full((16, 16, 16), np.nan),
+        net,
+        fr,
+        NERVE,
+        spacing=25.0,
+        box=BOX,
+        device="cpu",
+        tissue_distance=60.0,
+        tol=1e-8,
+        balance_tol=1e-8,
+        linear_rtol=1e-10,
+        capillary=CapillaryParams(perfusion=40.0),
+        consumption_scale=np.full((16, 16, 16), np.nan),
     )
     labels = np.zeros(r.po2.shape, np.uint8)
     labels[6:12] = 3

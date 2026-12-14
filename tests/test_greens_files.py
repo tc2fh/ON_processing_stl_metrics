@@ -610,5 +610,11 @@ def test_expected_lists_everything_the_extension_checks() -> None:
         "nsl1", "nsl2", "nvaryparams", "nruns", "vary_ints", "vary_values", "npostgreensout", "npostgreensparams",
     } <= set(got)  # fmt: skip
     assert (got["mxx"], got["myy"], got["mzz"], got["nseg"], got["nnod"], got["nnodbc"], got["nresis"]) == (
-        8, 8, 4, 6, 6, 2, 16,
+        8,
+        8,
+        4,
+        6,
+        6,
+        2,
+        16,
     )

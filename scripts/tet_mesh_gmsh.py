@@ -79,13 +79,16 @@ def tetra_edge_ratios(mesh: meshio.Mesh) -> dict[str, float] | None:
         axis=1,
     )
     ratios = lengths.max(axis=1) / np.maximum(lengths.min(axis=1), np.finfo(float).eps)
-    volumes = np.abs(
-        np.einsum(
-            "ij,ij->i",
-            tet_points[:, 1] - tet_points[:, 0],
-            np.cross(tet_points[:, 2] - tet_points[:, 0], tet_points[:, 3] - tet_points[:, 0]),
+    volumes = (
+        np.abs(
+            np.einsum(
+                "ij,ij->i",
+                tet_points[:, 1] - tet_points[:, 0],
+                np.cross(tet_points[:, 2] - tet_points[:, 0], tet_points[:, 3] - tet_points[:, 0]),
+            )
         )
-    ) / 6.0
+        / 6.0
+    )
     return {
         "edge_ratio_p50": float(np.percentile(ratios, 50)),
         "edge_ratio_p90": float(np.percentile(ratios, 90)),

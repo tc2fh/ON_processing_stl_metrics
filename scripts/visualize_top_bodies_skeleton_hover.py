@@ -321,11 +321,7 @@ def main() -> None:
     if args.count < 1 or args.n_rays < 1 or args.prune_terminal_branch_nodes < 0:
         raise ValueError("--count and --n-rays must be at least 1")
     input_path = args.input.resolve()
-    prune_suffix = (
-        f"_pruned{args.prune_terminal_branch_nodes}"
-        if args.prune_terminal_branch_nodes
-        else ""
-    )
+    prune_suffix = f"_pruned{args.prune_terminal_branch_nodes}" if args.prune_terminal_branch_nodes else ""
     output = args.output or input_path.with_name(
         f"{input_path.stem}.top{args.count}_bodies_skeleton{prune_suffix}_hover.html"
     )
@@ -345,9 +341,9 @@ def main() -> None:
         mesh_fix=False,
     )
     original_coordinates = np.asarray(skeleton.vertices, dtype=np.float32)
-    radii = skeleton.swc.set_index("node_id").loc[
-        np.arange(len(original_coordinates)), "radius"
-    ].to_numpy(dtype=np.float32)
+    radii = (
+        skeleton.swc.set_index("node_id").loc[np.arange(len(original_coordinates)), "radius"].to_numpy(dtype=np.float32)
+    )
     kept_node_ids, pruned_edges, pruned_branch_count = prune_terminal_branches(
         skeleton.edges,
         len(original_coordinates),
@@ -356,9 +352,7 @@ def main() -> None:
     coordinates = original_coordinates[kept_node_ids]
     areas = np.pi * radii[kept_node_ids] ** 2
 
-    line_cells = np.column_stack(
-        (np.full(len(pruned_edges), 2, dtype=np.int64), pruned_edges)
-    ).ravel()
+    line_cells = np.column_stack((np.full(len(pruned_edges), 2, dtype=np.int64), pruned_edges)).ravel()
     lines = pv.PolyData(coordinates, lines=line_cells)
     nodes = pv.PolyData(coordinates)
     plotter = pv.Plotter(off_screen=True, window_size=(1600, 1000))

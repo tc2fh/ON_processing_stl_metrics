@@ -78,11 +78,7 @@ def skeletonize_mesh(
     cleanup: bool,
     mesh_fix: bool,
 ) -> sk.skeletonize.base.Skeleton:
-    fixed = (
-        sk.pre.fix_mesh(mesh, remove_disconnected=False, inplace=False)
-        if mesh_fix
-        else mesh
-    )
+    fixed = sk.pre.fix_mesh(mesh, remove_disconnected=False, inplace=False) if mesh_fix else mesh
     skel = sk.skeletonize.by_wavefront(fixed, waves=waves, step_size=step_size)
     if cleanup:
         skel = sk.post.clean_up(skel, mesh=fixed, inplace=False)
@@ -761,8 +757,7 @@ def save_summary_figure(
 
     ax_high_tortuosity.imshow(high_tortuosity_image)
     threshold_text = ", ".join(
-        f"{plane_names[axis]}/{axis}: {high_tortuosity_thresholds[axis]:.3f}"
-        for axis in ("x", "y", "z")
+        f"{plane_names[axis]}/{axis}: {high_tortuosity_thresholds[axis]:.3f}" for axis in ("x", "y", "z")
     )
     ax_high_tortuosity.set_title(
         "High-Tortuosity Interval Boxes: median > 1.2 × corresponding-axis mean\n"
@@ -945,10 +940,7 @@ def main() -> None:
     print(f"Skeleton: {len(skel.vertices):,} nodes, {len(skel.edges):,} edges")
 
     samples, edge_to_branch = branch_samples(skel, tortuosity_window_nodes=args.tortuosity_window_nodes)
-    metrics_by_axis = {
-        axis: plane_metrics(samples, mesh=mesh, planes=planes, axis=axis)
-        for axis in ("x", "y", "z")
-    }
+    metrics_by_axis = {axis: plane_metrics(samples, mesh=mesh, planes=planes, axis=axis) for axis in ("x", "y", "z")}
     tortuosity_means, tortuosity_thresholds, intervals_by_axis, highlight_boxes = high_tortuosity_boxes(
         metrics_by_axis,
         mesh_bounds=np.asarray(mesh.bounds, dtype=float),
@@ -976,8 +968,7 @@ def main() -> None:
         save_metrics_only_figure(metrics_by_axis, tortuosity_thresholds, figure_path)
     else:
         tortuosity_points_by_axis = {
-            axis: plane_tortuosity_points(samples, metrics=metrics_by_axis[axis], axis=axis)
-            for axis in ("x", "y", "z")
+            axis: plane_tortuosity_points(samples, metrics=metrics_by_axis[axis], axis=axis) for axis in ("x", "y", "z")
         }
         use_pyvista_screenshots = pyvista_screenshot_available()
         if not use_pyvista_screenshots:

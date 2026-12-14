@@ -253,9 +253,7 @@ class SolverRun:
     stays.
     """
 
-    def __init__(
-        self, owner: QWidget, tick: Callable[[int], None], done: Callable[[object, str, str], None]
-    ) -> None:
+    def __init__(self, owner: QWidget, tick: Callable[[int], None], done: Callable[[object, str, str], None]) -> None:
         """Create an idle runner whose timers and cleanup belong to a widget.
 
         Args:

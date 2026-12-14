@@ -1,15 +1,15 @@
 """Tests of the advected capillary field (`oxygen_field.advection`, spec docs/capillary_advected_field_spec.md).
 
-  - 1-D channel against the exact plug-flow solution with a decaying flow (first-order convergence) and the exact
-    discrete flows;
-  - oxygen conservation of the full solver on the random branching networks and the diamond network (different
-    hematocrits);
-  - the per-cell model recovered when there is no transport (against direct balances and `capillary.exchange`);
-  - the flow potential against the analytic radial case, and exact discrete flux conservation on shells;
-  - the upwind sweep against an independent per-cell reference (direction, hematocrit mixing) and the maximum
-    principle;
-  - components: no blood for a fragment without a source, sink rescaling, the warning, conservation;
-  - the model switch (balls raise, advected False is the old result) and GPU against CPU.
+- 1-D channel against the exact plug-flow solution with a decaying flow (first-order convergence) and the exact
+  discrete flows;
+- oxygen conservation of the full solver on the random branching networks and the diamond network (different
+  hematocrits);
+- the per-cell model recovered when there is no transport (against direct balances and `capillary.exchange`);
+- the flow potential against the analytic radial case, and exact discrete flux conservation on shells;
+- the upwind sweep against an independent per-cell reference (direction, hematocrit mixing) and the maximum
+  principle;
+- components: no blood for a fragment without a source, sink rescaling, the warning, conservation;
+- the model switch (balls raise, advected False is the old result) and GPU against CPU.
 """
 
 from __future__ import annotations
@@ -262,7 +262,12 @@ def test_flow_potential_matches_the_analytic_radial_case_and_conserves_flux_on_s
 
 
 def sweep_reference(
-    terr: cap.Territories, bp: BloodPass, flow: adv.Flow, shape: tuple, source_cells: int, p_in: np.ndarray,
+    terr: cap.Territories,
+    bp: BloodPass,
+    flow: adv.Flow,
+    shape: tuple,
+    source_cells: int,
+    p_in: np.ndarray,
     p_cell: np.ndarray,
 ) -> tuple:
     """Independent per-cell implementation of the upwind sweep: cells in order of decreasing potential, neighbours and

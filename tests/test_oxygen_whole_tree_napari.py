@@ -1688,7 +1688,9 @@ def test_a_regions_result_adds_a_hidden_labels_layer_and_the_region_table(make_p
     panel.open_result(results["capillary"])
     assert panel.region_layer is None and name not in viewer.layers and "region core" not in panel.tree_summary.text()
     wrong = variant(
-        regions_result, regions_result.with_name("wrong.npz"), lambda d: d.update(regions=d["regions"][:-1]),
+        regions_result,
+        regions_result.with_name("wrong.npz"),
+        lambda d: d.update(regions=d["regions"][:-1]),
         lambda s: None,
     )
     panel.open_result(regions_result)

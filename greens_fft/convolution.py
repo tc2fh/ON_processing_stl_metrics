@@ -70,22 +70,12 @@ class TissueConvolver:
             self._xp = np
         # Offsets from the first plane, summed in float64 (upstream does it in float32).
         squares = [(np.asarray(a, dtype=np.float64) - float(a[0])) ** 2 for a in axes]
-        distance = np.sqrt(
-            squares[0][:, None, None]
-            + squares[1][None, :, None]
-            + squares[2][None, None, :]
-        )
+        distance = np.sqrt(squares[0][:, None, None] + squares[1][None, :, None] + squares[2][None, None, :])
         distance[0, 0, 0] = 1.0
-        table = (
-            FAC / distance
-            if decay is None
-            else FAC / distance * np.exp(-distance / decay)
-        )
+        table = FAC / distance if decay is None else FAC / distance * np.exp(-distance / decay)
         table[0, 0, 0] = SELF_FACTOR * FAC / req
         # n per axis: fast FFT length >= 2m - 1. Source index of each circulant slot: k, n - k or the zero slot m.
-        self.padded = tuple(
-            scipy.fft.next_fast_len(2 * m - 1, real=True) for m in self.shape
-        )
+        self.padded = tuple(scipy.fft.next_fast_len(2 * m - 1, real=True) for m in self.shape)
         index = []
         for m, n in zip(self.shape, self.padded):
             k = np.arange(n)
@@ -119,9 +109,7 @@ class TissueConvolver:
         """
         xp = self._xp
         padded = xp.zeros(self.padded, dtype=self.dtype)
-        padded[: self.shape[0], : self.shape[1], : self.shape[2]] = xp.asarray(
-            strength, dtype=self.dtype
-        )
+        padded[: self.shape[0], : self.shape[1], : self.shape[2]] = xp.asarray(strength, dtype=self.dtype)
         spectrum = self._rfftn(padded) * self._kernel
         crop = tuple(slice(0, m) for m in self.shape)
         if self.device == "gpu":
@@ -190,9 +178,7 @@ def point_source_potential(
     if device == "gpu":
         import cupy
 
-        kernel = _compiled.setdefault(
-            "psum", cupy.RawModule(code=_KERNEL).get_function("psum")
-        )
+        kernel = _compiled.setdefault("psum", cupy.RawModule(code=_KERNEL).get_function("psum"))
         t = cupy.ascontiguousarray(cupy.asarray(targets, dtype=cupy.float64))
         out = cupy.empty(len(t))
         args = (

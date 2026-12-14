@@ -130,16 +130,41 @@ def make_vessels(
     q = np.asarray(flow, float) * np.ones(nseg)
     hd = np.asarray(hd, float) * np.ones(nseg)
     net = Network(
-        title="t", box=(1, 1, 1), grid=(2, 2, 2), lb=0.0, maxl=100.0, nodsegm=3, segname=np.arange(1, nseg + 1),
-        segtyp=np.full(nseg, 5), segnodname=segments + 1, diam=np.asarray(diam, float) * np.ones(nseg), q=q,
-        hd=hd, nodname=names, cnode=points, bcnodname=np.array([1, nnode]), bctyp=np.array([2, 2]),
-        bcprfl=np.array([q[0], -q[0]]), bchd=np.array([hd[0], hd[-1]]),
+        title="t",
+        box=(1, 1, 1),
+        grid=(2, 2, 2),
+        lb=0.0,
+        maxl=100.0,
+        nodsegm=3,
+        segname=np.arange(1, nseg + 1),
+        segtyp=np.full(nseg, 5),
+        segnodname=segments + 1,
+        diam=np.asarray(diam, float) * np.ones(nseg),
+        q=q,
+        hd=hd,
+        nodname=names,
+        cnode=points,
+        bcnodname=np.array([1, nnode]),
+        bctyp=np.array([2, 2]),
+        bcprfl=np.array([q[0], -q[0]]),
+        bchd=np.array([hd[0], hd[-1]]),
     )
     result = FlowResult(
-        network=net, flowing=np.ones(nseg, bool), ista=segments[:, 0], iend=segments[:, 1], nodpress=np.zeros(nnode),
-        segpress=np.zeros(nseg), lseg=np.linalg.norm(points[segments[:, 1]] - points[segments[:, 0]], axis=1),
-        cond=np.ones(nseg), tau=np.zeros(nseg), velocity=np.zeros(nseg), viscosity=np.zeros(nseg), converged=True,
-        iterations=1, warnings=[], log="",
+        network=net,
+        flowing=np.ones(nseg, bool),
+        ista=segments[:, 0],
+        iend=segments[:, 1],
+        nodpress=np.zeros(nnode),
+        segpress=np.zeros(nseg),
+        lseg=np.linalg.norm(points[segments[:, 1]] - points[segments[:, 0]], axis=1),
+        cond=np.ones(nseg),
+        tau=np.zeros(nseg),
+        velocity=np.zeros(nseg),
+        viscosity=np.zeros(nseg),
+        converged=True,
+        iterations=1,
+        warnings=[],
+        log="",
     )
     return net, result
 
@@ -406,8 +431,18 @@ def test_wall_face_conductance_limits() -> None:
     consumption, where it is never below and at some faces more than 5% above the unscreened value."""
     h, d_alpha = 10.0, 0.0937
     cpl = build_exchange(
-        np.array([[0.0, 0.0, -100.0]]), np.array([[0.0, 0.0, 100.0]]), np.array([40.0]), np.array([0.9]),
-        np.array([0]), np.array([1]), np.array([-100.0, -100.0, -120.0]), (20, 20, 24), h, 2.0, h, d_alpha,
+        np.array([[0.0, 0.0, -100.0]]),
+        np.array([[0.0, 0.0, 100.0]]),
+        np.array([40.0]),
+        np.array([0.9]),
+        np.array([0]),
+        np.array([1]),
+        np.array([-100.0, -100.0, -120.0]),
+        (20, 20, 24),
+        h,
+        2.0,
+        h,
+        d_alpha,
     )
     faces = cpl.group_face
     g0 = cpl.conductance(np.full(len(faces), 1.0e-12))
@@ -717,10 +752,24 @@ def test_short_segments_of_a_resolved_vessel_get_their_share_of_the_wall_exchang
     n, c = 80, np.array([1.3, -2.2, 0.7])
     z = np.linspace(-200.0, 200.0, n + 1)
     pts = z[:, None] * u + c
-    cut = solve(*make_vessels(pts, np.stack([np.arange(n), np.arange(1, n + 1)], 1), 40.0, 1.0e7),
-                linear_params(10.0, 3.0), spacing=10.0, margin=100.0, device="cpu", tol=1e-6, balance_tol=1e-5)
-    whole = solve(*make_vessels(pts[[0, -1]], [[0, 1]], 40.0, 1.0e7), linear_params(10.0, 3.0), spacing=10.0,
-                  margin=100.0, device="cpu", tol=1e-6, balance_tol=1e-5)
+    cut = solve(
+        *make_vessels(pts, np.stack([np.arange(n), np.arange(1, n + 1)], 1), 40.0, 1.0e7),
+        linear_params(10.0, 3.0),
+        spacing=10.0,
+        margin=100.0,
+        device="cpu",
+        tol=1e-6,
+        balance_tol=1e-5,
+    )
+    whole = solve(
+        *make_vessels(pts[[0, -1]], [[0, 1]], 40.0, 1.0e7),
+        linear_params(10.0, 3.0),
+        spacing=10.0,
+        margin=100.0,
+        device="cpu",
+        tol=1e-6,
+        balance_tol=1e-5,
+    )
     middle = cut.segment_flux[8:-8]
     assert cut.converged and whole.converged
     assert middle.min() > 0.8 * np.median(middle) and middle.max() < 1.2 * np.median(middle)
@@ -797,8 +846,18 @@ def test_face_areas_follow_the_staircase_rule() -> None:
     by h^2 gives 1), and their sum is the length of the vessel."""
     h = 10.0
     cpl = build_exchange(
-        np.array([[0.3, -0.2, -100.0]]), np.array([[0.3, -0.2, 100.0]]), np.array([60.0]), np.array([0.9]),
-        np.array([0]), np.array([1]), np.array([-100.0, -100.0, -120.0]), (20, 20, 24), h, 2.0, 1000.0, 0.0937,
+        np.array([[0.3, -0.2, -100.0]]),
+        np.array([[0.3, -0.2, 100.0]]),
+        np.array([60.0]),
+        np.array([0.9]),
+        np.array([0]),
+        np.array([1]),
+        np.array([-100.0, -100.0, -120.0]),
+        (20, 20, 24),
+        h,
+        2.0,
+        1000.0,
+        0.0937,
     )
     length = cpl.group_length[cpl.group_face]
     assert 1.15 < length.max() / length.min() < 1.42 and abs(length.sum() / 200.0 - 1.0) < 1e-9
@@ -938,8 +997,18 @@ def test_thin_pieces_with_the_midpoint_outside_the_grid_exchange_nothing() -> No
     are; without the midpoint filter the rings of all of them would be clamped onto the edge cells."""
     h = 10.0
     cpl = build_exchange(
-        np.array([[0.3, 0.2, -302.0]]), np.array([[0.3, 0.2, 298.0]]), np.array([8.0]), np.array([0.9]),
-        np.array([0]), np.array([1]), np.array([-105.0, -105.0, -105.0]), (21, 21, 21), h, 2.0, h, 0.0937,
+        np.array([[0.3, 0.2, -302.0]]),
+        np.array([[0.3, 0.2, 298.0]]),
+        np.array([8.0]),
+        np.array([0.9]),
+        np.array([0]),
+        np.array([1]),
+        np.array([-105.0, -105.0, -105.0]),
+        (21, 21, 21),
+        h,
+        2.0,
+        h,
+        0.0937,
     )
     middle = -302.0 + h * (np.arange(60) + 0.5)
     valid = np.zeros(60, bool)
@@ -955,8 +1024,18 @@ def test_thin_piece_conductance_is_scaled_by_the_weight_that_falls_on_tissue() -
     h, origin, shape = 10.0, np.array([-100.0, -100.0, -120.0]), (30, 20, 24)
     start, end = np.array([[0.0, 0.0, -100.0], [33.0, 0.0, -100.0]]), np.array([[0.0, 0.0, 100.0], [33.0, 0.0, 100.0]])
     cpl = build_exchange(
-        start, end, np.array([60.0, 4.0]), np.array([0.9, 0.9]), np.array([0, 2]), np.array([1, 3]), origin, shape, h,
-        2.0, h, 0.0937,
+        start,
+        end,
+        np.array([60.0, 4.0]),
+        np.array([0.9, 0.9]),
+        np.array([0, 2]),
+        np.array([1, 3]),
+        origin,
+        shape,
+        h,
+        2.0,
+        h,
+        0.0937,
     )
     thin = np.flatnonzero(cpl.piece_segment == 1)
     mid = start[1] + cpl.piece_t[thin, None] * (end[1] - start[1])
@@ -1019,7 +1098,14 @@ def test_tissue_distance_restricts_consumption_to_a_sleeve_around_the_vessel() -
         c = np.random.default_rng(seed).uniform(-0.5, 0.5, 2) * h
         net, fr = make_vessels([[c[0], c[1], -2 * h], [c[0], c[1], 2 * h]], [[0, 1]], d, 1.0e9)
         r = solve(
-            net, fr, params, res, spacing=h, box=((-w, -w, -2 * h), (w, w, 2 * h)), device="cpu", tissue_distance=width,
+            net,
+            fr,
+            params,
+            res,
+            spacing=h,
+            box=((-w, -w, -2 * h), (w, w, 2 * h)),
+            device="cpu",
+            tissue_distance=width,
             max_outer=400,
         )
         ix, iy, _ = np.indices(r.po2.shape)
