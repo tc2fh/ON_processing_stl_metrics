@@ -1,5 +1,6 @@
 """Tests for scripts/ims_io.py on a small synthetic Imaris file (and the real one when it is present)."""
 
+import os
 import threading
 import time
 from collections.abc import Iterator
@@ -12,8 +13,10 @@ import pytest
 from scripts import ims_io
 from scripts.ims_io import ImsFile
 
-# The real image lies two folders above the repo (LivingEye/processing_stl/<repo>), so a moved project still finds it.
-REAL_FILE = Path(__file__).resolve().parents[3] / "F29_74_1_5X_all_6um__singleViewStitch_Sbg_Dcv_imaris_p_0.ims"
+# The real image is too large for the repository. It lies in the data folder: the one the environment variable
+# LIVINGEYE_DATA names, otherwise the folder two levels above the repo (<data>/processing_stl/<repo>).
+REAL_FILE = Path(os.environ.get("LIVINGEYE_DATA") or Path(__file__).resolve().parents[1].parent.parent)
+REAL_FILE = REAL_FILE / "F29_74_1_5X_all_6um__singleViewStitch_Sbg_Dcv_imaris_p_0.ims"
 CHUNKS = (8, 16, 16)
 CHUNK_BYTES = 8 * 16 * 16 * 2
 LEVEL0 = (45, 70, 100)  # odd z, so every binned level drops a remainder

@@ -261,6 +261,8 @@ def test_two_trees_several_inlets_and_the_cap(tmp_path, monkeypatch) -> None:
     assert params.qtol == pytest.approx(1e-6 * smallest)
     report = json.loads((out / "end_boundaries.json").read_text())
     assert report["inlet_pressure_mmhg"] == 62.0 and report["venous_pressure_mmhg"] == 6.0
+    # the inputs by their paths from the output folder: the same text on every machine
+    assert (report["input_folder"], report["labels_file"]) == ("../tree", "../out.csv")
     assert [row["note"] for row in report["labels"]] == ["first", "second a", "second b"]
     # each tree rooted at its first inlet; tree numbers as in tree.nodes.csv
     parent = read_swc(out / "tree.swc")[2]

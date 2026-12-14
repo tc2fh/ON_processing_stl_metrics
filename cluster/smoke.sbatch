@@ -3,14 +3,14 @@
 # against NumPy, then the fast tests of the solver and compiled-package test files. Test failures do not stop the
 # later steps (each test file is its own pytest run).
 # Usage: bash cluster/remote.sh sbatch cluster/smoke.sbatch
-#SBATCH -A bii_dsc_community
+# Account and log file: cluster/remote.sh passes them to sbatch from cluster/config.sh. Submitted another way, the
+# job is charged to your default account and its log (slurm-<job id>.out) lands in the snapshot folder.
 #SBATCH -p gpu-mig
 #SBATCH --gres=gpu:1g.24gb:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --time=00:40:00
 #SBATCH -J o2_smoke
-#SBATCH --output=/scratch/tc2fh/LivingEyeSSH/oxygen_solvers/logs/%x-%j.out
 set -ux
 source "$SLURM_SUBMIT_DIR/cluster/common.sh"
 hostname

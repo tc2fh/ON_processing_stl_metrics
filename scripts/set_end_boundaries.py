@@ -38,8 +38,10 @@ Output folder (new; never the input folder): Network.dat, RheolParams.dat (the i
 inlet inflow), ContourParams.dat (copied), tree.swc (ids = new node names, each tree rooted at its first inlet, the
 input's header lines with the builder's inlet points replaced by the inlets of this run, plus one naming this run),
 tree.nodes.csv and tree.segments.csv (scripts/skeleton_to_csv.py), end_boundaries.csv (one row per leaf of the input
-tree and per node that became a leaf; floats in full precision) and end_boundaries.json. Tree numbers everywhere are
-the tree_id of tree.nodes.csv (connected parts numbered by their first node).
+tree and per node that became a leaf; floats in full precision) and end_boundaries.json (the settings and totals of
+the run; it names the input folder and the labels file by their paths from the output folder, with forward slashes, so
+that it reads the same on every machine). Tree numbers everywhere are the tree_id of tree.nodes.csv (connected parts
+numbered by their first node).
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ import argparse
 import csv
 import json
 import numbers
+import os
 import sys
 from pathlib import Path
 
@@ -637,9 +640,15 @@ def main(argv: list[str] | None = None) -> dict:
         writer.writerow(END_COLUMNS)
         for row in report["ends"]:
             writer.writerow([repr(float(v)) if isinstance(v, (float, np.floating)) else v for v in row])
+    sources = []
+    for path in (tree, args.end_labels.resolve()):
+        try:
+            sources.append(Path(os.path.relpath(path, output)).as_posix())
+        except ValueError:  # Windows: no path from one drive to another
+            sources.append(str(path))
     summary = {
-        "input_folder": str(tree),
-        "labels_file": str(args.end_labels.resolve()),
+        "input_folder": sources[0],
+        "labels_file": sources[1],
         "inlet_pressure_mmhg": args.inlet_pressure_mmhg,
         "venous_pressure_mmhg": args.venous_pressure_mmhg,
         "inlet_velocity_cm_s": velocity,

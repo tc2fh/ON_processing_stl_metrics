@@ -2,6 +2,7 @@
 masks of the nerve outline: core_mask.npy, gap_mask.npy and sheath_mask.npy (bool, axes x, z, y of the imaging grid).
 
 Run:  python -m scripts.nerve_regions [--masks DIR] [--out FILE.npz]
+(--masks defaults to the folder nerve_outline_trial of the data folder, see MASKS below.)
 
 The output is one compressed npz that `oxygen_field.region_labels` reads:
   labels      uint8, axes (x, y, z) (the masks' (x, z, y) transposed), 3 core, 2 gap, 1 sheath, 0 everything else;
@@ -26,11 +27,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 
-MASKS = Path(r"E:\LivingEye\nerve_outline_trial")
+# The nerve outline is too large for the repository. It lies in the data folder: the one the environment variable
+# LIVINGEYE_DATA names, otherwise the folder two levels above the repo (<data>/processing_stl/<repo>).
+MASKS = Path(os.environ.get("LIVINGEYE_DATA") or Path(__file__).resolve().parents[1].parent.parent)
+MASKS = MASKS / "nerve_outline_trial"
 OUT = Path(__file__).resolve().parents[1] / "Harvard_Manual_Optic_decimated_1mfaces" / "nerve_regions.npz"
 CODES = {"sheath": 1, "gap": 2, "core": 3}
 
