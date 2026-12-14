@@ -60,6 +60,55 @@ Files: `Harvard_Manual_Optic_decimated_1mfaces/netflow_largest_tree/`.
 | 14 | Phase separation at bifurcations | Optional; the NetFlowV2 bifurcation law | cited | [11], [12], [13] |
 | 15 | Flow convergence tolerance | 1e-6 of the inflow instead of NetFlowV2's fixed 0.001 nl/min | our choice (numerical) | none |
 
+## Rules of the two-body network (owner's decisions of 2026-12-13)
+
+For the full size run the network holds two bodies of the hand surface (dark blue and orange on the top-20 page; the
+decisions are in `docs/oxygen_modeling_notes.md`). Rules 2 to 4 and 12 to 15 above hold unchanged. Rules 1 and 5 to 11
+are replaced by the rules below. The old rules stay in the code (`scripts/swc_to_netflow.py` without inlet points) and
+describe every result before 2026-12-13.
+
+Implementation: `scripts/swc_to_netflow.py --inlet-xyz-um` (which trees), `scripts/recompute_tree_radii.py`
+(diameters from the full hand surface) and `scripts/set_end_boundaries.py` (rules T3 to T8). The labels of T3 and T4
+are in `Harvard_Manual_Optic_decimated_1mfaces/two_bodies_end_labels.csv`, one row per end with who decided and why.
+
+| # | Rule | Value | Status | Source |
+|---|------|-------|--------|--------|
+| T1 | Which vessels are simulated | The trees holding the chosen inlets: the dark blue and the orange body, after removal of terminal branches of 3 nodes or fewer (old rule 1) | owner's decision | project owner, 2026-12-13 |
+| T2 | Segment diameter | Measured on the full hand surface along each segment (`recompute_tree_radii.py`); outer wall as hand-segmented | owner's decision of 2026-11-30 | see that script's docstring |
+| T3 | Inlets | The trunk ends near the large-x end of each body: posterior ciliary arteries. Dark blue at x 19.20, y 4.56, z 0.95 mm; orange at x 19.90, y 7.43, z 7.02 mm (the node where its skeleton forked at the cut face, both fork spurs removed) | expert identification | the project's clinical collaborator, through the owner |
+| T4 | Ends that are no openings | Removed with their terminal branch. By rule: a terminal branch shorter than the radius of the vessel it joins (a skeleton spur inside that vessel; 2 ends). By label from pictures of the hand surface: 5 more ends (spur, side pocket, a ring of vessels broken by the tree skeleton, thin vessels whose width is read too large) | expert review | owner's labels of 2026-12-13, page `.lavish/end-labels.html` |
+| T5 | Boundary at an inlet | Pressure 62 mmHg (seated; second case supine about 80 mmHg, sensitivity run 50 mmHg) | owner's decision, derived | `docs/autoregulation_literature_pressures.md` |
+| T6 | Boundary at every other end | A fixed conductance g = c x d_end^3 to the venous pressure, 6 mmHg. d_end capped at the widest inlet end of the tree | owner's decision; cube: cited | Murray [6], Sherman [7]; outflow by the cube of the diameter [8], [9] |
+| T7 | End diameter d_end | Median of the diameters of the last three segments of the terminal branch, counted from the end | our choice | none; see note |
+| T8 | The constant c | One value for both trees, set so that the inflow at the dark blue inlet is 3.4 cm/s times the lumen area of its end diameter (rule 7) | owner's decision | project owner; velocity: [1], [2] and the note on rule 7 |
+
+Notes.
+
+- **Why T5 and T6 replace fixed flows.** With a fixed Murray share at every end (rules 8 to 11) the two-body network
+  gave a lowest pressure 417 mmHg below the inlet and half of the ends below the venous pressure: two side trees with
+  209 of the 350 dark blue ends hang on single links of 56 and 72 um, and a prescribed flow is forced through them
+  whatever pressure it takes. With T5 and T6 every pressure lies between the venous and the inlet pressure, and an
+  end behind a narrow link gets less flow instead. The regulation model (`docs/autoregulation_spec.md`) needs
+  pressure boundaries in any case.
+- **How T6 is written to the files.** The end conductances are not extra segments (the oxygen solvers would read them
+  as vessels). With phase separation off the conductances of the segments do not depend on the flows, so the network
+  with end conductances is linear; `set_end_boundaries.py` solves it and writes the equivalent netflow boundaries:
+  inlets as pressure nodes, every outlet with the flow g (p_end - 6 mmHg). The conductances are kept in
+  `end_boundaries.csv`. If diameters change (regulation), the flows must be solved again with the same conductances.
+- **T7.** Vessels narrow towards their ends (one orange end: 332 um down to 52 um over its last 1.7 mm), so the median
+  over the whole terminal branch (old rule 5, made for the raw skeleton radii with their spikes) overstates the end.
+  The diameters of T2 are measured per segment and have no such spikes. Limit: a terminal branch of one or two
+  segments that starts inside a wide vessel still reads too wide; the two such ends that would have drawn more than
+  1% of the flow were removed by label (T4).
+- **T4, rings.** The hand surface holds rings of vessels; a tree-shaped skeleton breaks each ring at some point and
+  leaves an end there. One wide end of this kind was removed by label. The flow solver can handle rings, the files
+  around it assume trees; joining broken rings is not done.
+- **T4, limit.** Cut faces of wide vessels that the skeleton does not mark with a wide end were looked for in the
+  skeleton only (a wide vessel that stops with nothing half as wide beyond it: 7 places, none taken as an opening),
+  not on the surface itself.
+- **T3, T6: direction of flow.** Three wide ends are real ends of the traced surface (rounded tips of vessels of 108
+  to 282 um at their ends). Whether blood enters or leaves there is not known; they are outlets by the owner's label.
+
 ## Notes on the rules
 
 ### Rule 7: inlet velocity

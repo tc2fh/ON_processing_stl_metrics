@@ -168,6 +168,116 @@ against 1.038e-5 cm3 O2/s, mean 8.4 against 10.1 mmHg, tissue below 1 mmHg 30.6%
 | Cluster jobs of 2026-11-19/20 | All finished (o2_km25, o2_cmpc, o2_cmpk, and the direction A runs 23341216/17). Km 1.6 at 25 um against 50 um: uptake 1.0596e-5 against 1.0562e-5 cm3 O2/s, extraction 0.183, tissue below 1 mmHg 30.8% against 30.6%, blood within 0.05 mmHg flow-weighted (worst segment 1.7 mmHg). |
 | Advected capillary field | Not approved; owner reviewing the spec on a Lavish page before deciding whether to hand it to an Opus orchestrator. |
 | Advected capillary field, decided later the same day (page `.lavish/capillary-advected-field-spec.html`) | Build it, sink rule a (uniform sink in the tip's own territory; rule b not built), flow domain by a border-crossing test. Measured: 18% of tip blood (flow-weighted; median 13%, 95th percentile 55%) drains outside its own territory, so ONE GLOBAL Darcy solve. Built and reviewed (`CapillaryParams(advected=True)`, `--advected`; off = per-cell model bit for bit). 50 um with regions, per-cell against advected: extraction 0.544 against 0.511, territory tissue below 10 mmHg 0.0% against 13.2%, 18.7% of the capillary uptake moves between cells. 25 um runs on the cluster (results/run1129). Details: `docs/capillary_advected_field_spec.md`, "As built". |
+| Advected capillary field at 25 um (cluster run1129, finished 2026-11-29) | Converged; the 50 against 25 um check passes (capillary uptake 2.166e-5 against 2.163e-5 cm3 O2/s, extraction 0.511 both) and the hypoxic far ends of the territories remain (territory cells below 10 mmHg 13.2% at 50 um, 15.4% at 25 um, against 0.0% in the per-cell model). Against the per-cell model at 25 um: capillary uptake 8.6% lower, tissue outside the nerve below 10 mmHg 26.8% against 12.8%. Cost: about 2 h per run, 90% in the CPU sweep. Details: `docs/capillary_advected_field_spec.md`, section "Results at 25 um". |
+| Image channels (told to the owner by the biological collaborator, recorded 2026-11-29) | Green is SMA-488 (smooth muscle actin), red is endomucin-568, white is LYVE1-647 (lymphatic vessels). The Imaris files carry no channel names; by display colour channel 0 = green, channel 1 = red, channel 2 = white (F24_76 file) or light blue (F29_74 file). Voxel size from the headers: 2.57 um in x and y, 6.0 um in z. |
+| Which image the tree belongs to (measured 2026-11-29) | The hand-traced tree and the nerve outline are in the frame of `E:\LivingEye\F29_74_1_5X_all_6um__singleViewStitch_Sbg_Dcv_imaris_p_0.ims` (background subtracted and deconvolved by the collaborator): at 500 random tree nodes that file is bright (median 1798 counts in channel 0, 1920 in channel 1, 430 in channel 2, against 18, 66 and 5 a few voxels away). In the F24_76 file the same points show no signal: it is a different sample. The label volume `stl_8bit` has the extent of the F24_76 file. Vessel tracing inside the nerve works from the F29_74 file (spec: `docs/vessel_trace_spec.md`). |
+
+## Decisions taken on 2026-12-13 (project owner, page `.lavish/autoregulation-spec.html`)
+
+Next addition to the flow and oxygen model: blood flow autoregulation after the Arciero group (wall tension model with
+pressure, shear and conducted metabolic responses). Spec, sources and the measurements behind the first decision:
+`docs/autoregulation_spec.md`.
+
+| Topic | Decision |
+|---|---|
+| Basis | Equations in the form of Fry, Arciero et al. 2025 on the hybrid network of Albright et al. 2023 (the arterioles-only paper is Fry 2020 and is not the most recent). |
+| Control state of the tree | Build and verify on reference networks first; the tree is settled afterwards. Measured reason: with the present fixed flows the tree loses 100 mmHg (median) from the inlet to a tip, so no plausible inlet pressure gives the wall model a valid state. |
+| Tip signal | From the capillary territories. |
+| Regulating vessels | All inside the published fit range, wider ones fixed. |
+| Pressures | Decided by the owner on 2026-12-13 after the literature search (`docs/autoregulation_literature_pressures.md`, page `.lavish/autoregulation-pressures.html`): nominal set for a seated person, inlet 62, venous 6, outside the wall 4 mmHg; supine set of about 80 / 6 / 4 mmHg as a second case; inlet 50 mmHg as a sensitivity run (the value lamina models give the circle of Zinn-Haller; our inlet tip is 84 um wide); one outside pressure for the whole tree, not one per region. None of the three is measured in the vessels of the nerve; nearest direct values: ophthalmic artery 93/71 and ophthalmic vein 3.9 mmHg in lying monkeys (Hayreh and Edwards 1971), human orbital tissue 4.0 to 4.4 mmHg, 7 mmHg assumed behind the lamina by Guidoboni 2014. |
+| Coupling | Quasi-steady outer loop. |
+| First experiments | Autoregulation curve, response to demand, capacity 0 to 100%, raised outside pressure. |
+
+## Decision taken on 2026-12-13 (project owner): which vessels and which inlets for the full size run
+
+- **Vessels:** the networks of two bodies of the hand surface, the dark blue and the orange one on the page
+  `Harvard_Manual_Optic_decimated_1mfaces/Harvard_Manual_Optic_decimated_1mfaces.top20_bodies_by_area.html`. All runs
+  so far used the dark blue body alone. Checked against that page's colour map (tab20 over the surface-area rank):
+  dark blue is rank 1 (208 mm2 of surface; skeleton tree 3 of the top-3 skeleton, 7,787 nodes) and orange is rank 3
+  (93 mm2; tree 2, 1,848 nodes). The body of rank 2 (light blue, 119 mm2; tree 1) is NOT one of the two. The owner
+  called them "the top 2 bodies by surface area"; the colours name ranks 1 and 3, and the colours are taken as meant
+  because they are the two bodies with a wide trunk. Confirmed by the owner on 2026-12-13, together with the two inlet ends below.
+- **Inlets:** the two largest vessels near the large-x end. They are the posterior ciliary arteries, as identified
+  by the project's clinical collaborator. This replaces the earlier inlet (the tip with the largest x, an 84 um
+  vessel of the dark blue body; rule 6 of `docs/netflow_modeling_rules.md`, confirmed 2026-12-03 and now superseded).
+  Dark blue: the cut end of its trunk at x = 19.20, y = 4.56, z = 0.95 mm (344 um wide with the recomputed radii).
+  Orange: the cut end of its trunk near x = 20.2, y = 7.3, z = 6.7 mm (width to be measured; the raw skeleton radii
+  there are not usable).
+- Inlet velocity: the 3.4 cm/s of rule 7 was derived for the central retinal artery. Colour Doppler values in 189
+  healthy adults are the same in the short posterior ciliary arteries as in the central retinal artery (peak systolic
+  11.2 against 11.0 cm/s, end diastolic 3.7 and 3.6 against 3.3 cm/s; Kaiser, Schotzau, Flammer 1996, Am J Ophthalmol
+  122:364, doi:10.1016/s0002-9394(14)72063-x, PubMed abstract), so the value is kept. With inlets of this width the
+  inflow is far larger than before (about 190,000 nl/min through a 344 um end against 9,806 nl/min).
+
+## Decisions taken on 2026-12-13 (project owner, page `.lavish/two-body-network.html`): ends of the two-body network
+
+The first build of the two-body network (`netflow_two_bodies_radii2`) showed three problems; the owner chose the
+recommended answer to each.
+
+- **Orange inlet:** the skeleton forks into two spurs at the cut face of the orange trunk and the inlet leaf sat on
+  one of them (58 um end on a 430 um trunk). Decision: remove the end fork; the fork node becomes the inlet and takes
+  the trunk's measured width.
+- **Rule at the vessel ends for the full size run:** pressure boundaries instead of a fixed flow at every end. Inlets
+  at 62 mmHg; after every other open end a fixed resistance to the venous 6 mmHg, with conductance = c x end width
+  cubed; the one constant c set by 3.4 cm/s at the dark blue inlet. Reason: with fixed Murray flows the lowest
+  pressure lay 417 mmHg below the inlet and half of the ends lay below the venous pressure; the regulation model
+  needs this rule in any case.
+- **Which wide ends are real openings:** Claude sorts every end near a wide vessel by rule (skeleton spur inside its
+  parent vessel, hidden cut face, real cut end) and brings close-up pictures of the doubtful ones, showing the hand
+  surface, for the owner or the clinical collaborator to label. No full size run before the ends are settled.
+
+Implementation: `scripts/set_end_boundaries.py` (brief `docs/agent_briefs/end_boundaries_writer.md`) reads a finished
+tree folder and a file of end labels and writes a new folder. The end resistances are not extra segments in the
+network: the tool solves the network with the resistances and writes the equivalent netflow boundaries (inlets as
+pressure nodes, every outlet with the flow the resistance gives), so the geometry the oxygen solvers read stays the
+measured one. The conductances are kept in `end_boundaries.csv` for the regulation model.
+
+## Labels of the wide ends (project owner, page `.lavish/end-labels.html`, 2026-12-13) and the network built from them
+
+Of the 415 ends of the two-body network 404 were sorted by rule (2 inlets, 402 thin ends that stay open). The owner
+labelled the other eleven from pictures of the full hand surface, taking Claude's reading in ten cases:
+
+- stay open as outflow: end 2 (node 1652, orange), end 3 (node 2759, dark blue), end 6 (node 2582, dark blue). They
+  are real ends of the traced surface; whether blood enters or leaves there is not known.
+- no opening, removed with their end branch: end 1 (node 840), end 4 (2141), end 5 (2397, a ring of vessels the tree
+  skeleton broke), end 7 (2119), end 8 (2369), end 10 (3287), end 11 (3028).
+- end 9 (node 663, a 287 um vessel that seems to stop; Claude's reading was "cannot tell"): no opening added.
+
+The labels are in `Harvard_Manual_Optic_decimated_1mfaces/two_bodies_end_labels.csv` (node numbers above are those of
+`netflow_two_bodies_radii2`). Rules T1 to T8 of `docs/netflow_modeling_rules.md` record the method. One rule was
+changed by Claude while building and told to the owner: the width of an end is the median of its last three
+segments, not of its whole end branch (vessels narrow towards their ends).
+
+Network built with them: `Harvard_Manual_Optic_decimated_1mfaces/netflow_two_bodies_radii2_ends` (9,612 nodes, 9,610
+segments, 2 inlets, 405 outlets; node numbers differ from the input folder, `end_boundaries.csv` lists every end).
+
+| | dark blue | orange |
+|---|---|---|
+| inlet end width (um) | 344 | 507 |
+| inflow at 62 mmHg (nl/min) | 189,875 (3.4 cm/s, set) | 42,204 (0.35 cm/s over the 507 um width) |
+| outlets | 344 | 61 |
+| outlet pressures p5 / p50 / p95 (mmHg) | 6.6 / 16.1 / 58.4 | 30.7 / 56.9 / 61.4 |
+
+c = 6.60536e-05 nl/min/mmHg/um^3. All nodal pressures lie between 6.4 and 62 mmHg; largest segment velocity 10.5
+cm/s, median 1.4 mm/s. Three features of this network to keep in mind when reading results:
+
+1. **One end takes 42% of the dark blue flow:** end 3 (282 um wide at its end, 60.5 mmHg), 80,350 nl/min. All other
+   ends are 132 um or thinner.
+2. **Most dark blue ends are poorly supplied:** 211 of the 344 dark blue outlets each take less than 0.1% of the
+   flow, together 5.8% (median outlet pressure 9.4 mmHg against 47 mmHg for the other 133). They are the two side
+   trees that hang on single links of 56 and 72 um. With the old fixed-flow rule this showed as pressures far below
+   zero; now it shows as low flow.
+3. **The orange artery carries a fifth of the dark blue flow** although its trunk is wider: its 61 ends are all
+   thin (108 um or less) and their resistances limit the flow (median outlet pressure 56.9 mmHg). The same c holds
+   for both bodies by the owner's rule.
+
+Decision on feature 3 (project owner, in the session, 2026-12-13, on Claude's recommendation): the orange body keeps
+the same end constant as the dark blue one. Reasons given to the owner: c stands for the vessel bed behind an end of a
+given width, and nothing says that bed differs between the two arteries; a constant of its own, set to reach 3.4 cm/s
+at the orange inlet (412,200 nl/min), would have to be about 20 times larger (1.31e-03) and would push ten times the flow
+through the same 61 thin ends, to make up for branches of the orange body that were not traced. The orange inflow is
+therefore read as a lower bound: it is what the traced ends can carry. A run with a separate orange constant stays
+possible as a sensitivity case (the tool takes one constant per run; it would need the two bodies built separately).
 
 ## Roadmap items stated by the project owner
 
