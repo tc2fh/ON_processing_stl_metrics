@@ -17,8 +17,10 @@ submit (use `scancel <jobid>`, never `scancel -u`). Work folder: `/scratch/tc2fh
 All commands run from the repo root in Git Bash. If ssh says "Permission denied" the login lapsed: log in again
 interactively, do not retry in a loop.
 
-1. Sync a snapshot of the local repo (one way, repeatable, replaces `<work>/repo` atomically):
-   `bash cluster/sync.sh`
+1. Sync a snapshot of the local repo (one way, repeatable): `bash cluster/sync.sh`. Every sync unpacks into a new
+   folder `<work>/snapshots/<UTC time>-<commit>` and points the link `<work>/repo` at it. A job runs in the
+   snapshot it was submitted from, so syncing while jobs run or wait is safe (since 2026-12-13; before that a
+   sync replaced the folder under a running job). Snapshots older than 14 days are removed by the next sync.
 2. Build the environment (once, and again after changes to `netflow_py/`, `greens_py/` or the upstream sources;
    uv Python 3.12 in `<work>/venv`, CuPy `cupy-cuda13x`, netflow and greens compiled with gcc 14.2, CUDA 13.0.2,
    greens for sm_100 and sm_120): `bash cluster/remote.sh sbatch cluster/build_env.sbatch`.
@@ -35,4 +37,7 @@ interactively, do not retry in a loop.
    `bash cluster/remote.sh tail -n 40 /scratch/tc2fh/LivingEyeSSH/oxygen_solvers/logs/<name>-<id>.out`
 5. Fetch logs and small results into `cluster_results/` (untracked): `bash cluster/fetch.sh`
 
-Sync after every local code change, then resubmit. At most two jobs of yours at a time.
+Sync after every local code change, then resubmit. Number of jobs at a time: no fixed limit since 2026-12-13
+(owner: as many as are available, knowing that other jobs run on the account); look at the queue first and
+leave the owner's other jobs alone. Work that needs no GPU goes to the CPU partition with
+`sbatch -p standard --gres=none ...` before the template name (the templates then print "no GPU on this node").

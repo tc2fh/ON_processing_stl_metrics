@@ -12,4 +12,5 @@ if [ -z "${CLUSTER_SKIP_VENV:-}" ]; then
   # shellcheck disable=SC1091
   source "$WORK/venv/bin/activate"
 fi
-cd "$WORK/repo"
+# The snapshot the job was submitted from (see sync.sh); a job submitted by hand from elsewhere must set it.
+cd "${SLURM_SUBMIT_DIR:?submit with cluster/remote.sh, from a snapshot of the repo}"

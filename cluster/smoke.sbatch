@@ -12,7 +12,7 @@
 #SBATCH -J o2_smoke
 #SBATCH --output=/scratch/tc2fh/LivingEyeSSH/oxygen_solvers/logs/%x-%j.out
 set -ux
-source /scratch/tc2fh/LivingEyeSSH/oxygen_solvers/repo/cluster/common.sh
+source "$SLURM_SUBMIT_DIR/cluster/common.sh"
 hostname
 nvidia-smi
 python - <<'PY'

@@ -13,7 +13,7 @@
 #SBATCH -J o2_build_env
 #SBATCH --output=/scratch/tc2fh/LivingEyeSSH/oxygen_solvers/logs/%x-%j.out
 set -euxo pipefail
-CLUSTER_SKIP_VENV=1 source /scratch/tc2fh/LivingEyeSSH/oxygen_solvers/repo/cluster/common.sh
+CLUSTER_SKIP_VENV=1 source "$SLURM_SUBMIT_DIR/cluster/common.sh"
 
 # GPU architectures of the two target GPUs (B200 = 100, RTX Pro 6000 Blackwell = 120); greens' own default list
 # ends at 120 and has no sm_100 code.
