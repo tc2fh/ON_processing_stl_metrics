@@ -18,6 +18,7 @@ import trimesh
 from scipy.spatial import cKDTree
 from skeletor.post.radiusextraction import get_radius_ray
 
+import scripts.recompute_tree_radii as recompute
 from scripts import skeleton_to_csv, swc_to_netflow
 from scripts.recompute_tree_radii import (
     cut_radius,
@@ -910,19 +911,29 @@ RAW_SWC = """# raw skeleton: a tree with a zero-length edge (nodes 3 and 4) and 
 """
 
 
-@pytest.fixture
-def tree_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
-    """A tree folder made by swc_to_netflow.py and skeleton_to_csv.py from RAW_SWC, and a box surface around it."""
-    (tmp_path / "raw.swc").write_text(RAW_SWC)
+def build_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str, *options: str) -> Path:
+    """A tree folder made by swc_to_netflow.py (with the options) and skeleton_to_csv.py from the raw SWC text."""
+    (tmp_path / "raw.swc").write_text(raw)
     tree = tmp_path / "tree"
-    monkeypatch.setattr(sys, "argv", ["swc_to_netflow", str(tmp_path / "raw.swc"), "--output-dir", str(tree)])
+    monkeypatch.setattr(sys, "argv", ["swc_to_netflow", str(tmp_path / "raw.swc"), "--output-dir", str(tree), *options])
     swc_to_netflow.main()
     monkeypatch.setattr(sys, "argv", ["skeleton_to_csv", str(tree / "tree.swc"), "--network", str(tree / "Network.dat"),
                                       "--output-prefix", str(tree / "tree")])  # fmt: skip
     skeleton_to_csv.main()
+    return tree
+
+
+def box(extents: tuple[float, float, float], centre: tuple[float, float, float]) -> trimesh.Trimesh:
+    """A box surface with the given extents around the centre (um)."""
+    return trimesh.creation.box(extents=extents, transform=trimesh.transformations.translation_matrix(centre))
+
+
+@pytest.fixture
+def tree_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """A tree folder made by swc_to_netflow.py and skeleton_to_csv.py from RAW_SWC, and a box surface around it."""
+    tree = build_folder(tmp_path, monkeypatch, RAW_SWC)
     surface = tmp_path / "box.stl"
-    trimesh.creation.box(extents=(300, 120, 60), transform=trimesh.transformations.translation_matrix((100, 0, 0))
-                         ).export(surface)  # fmt: skip
+    box((300, 120, 60), (100, 0, 0)).export(surface)
     return tree, surface
 
 
@@ -1035,3 +1046,145 @@ def test_refuses_to_write_into_the_tree_folder_or_a_full_folder_or_with_other_op
     with pytest.raises(SystemExit):
         main([str(tree), str(surface), "--output-dir", str(tmp_path / "full")])
     assert not (tree / "sub").exists()
+
+
+TWO_TREES_SWC = (
+    RAW_SWC.replace(
+        "# raw skeleton:", "# raw skeleton, the same tree again 500 um higher with twice the radii and one"
+    ).replace("separate two-node body", "separate two-node body; the copy's branch to (160, 20) goes on to (200, 30)")
+    + "".join(
+        f"{int(i) + 20} 0 {x} {y} {float(z) + 500} {2 * float(r)} {int(p) + 20 if p != '-1' else -1}\n"
+        for i, _, x, y, z, r, p in (line.split() for line in RAW_SWC.splitlines()[1:10])
+    )
+    + "30 0 200 30 500 7.0 26\n"
+)
+# the wide copy first (its leaf (200, -30, 500)), then the first tree's leaf at the origin
+TWO_INLETS = ["--inlet-xyz-um", "200", "-30", "500", "--inlet-xyz-um", "0", "0", "0"]
+
+
+def two_trees(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """A folder of the two different trees of TWO_TREES_SWC with TWO_INLETS, and a surface of two boxes, the one
+    around the copy wider, so that the first tree (the copy) has the larger old and new inflow."""
+    tree = build_folder(tmp_path, monkeypatch, TWO_TREES_SWC, *TWO_INLETS)
+    surface = tmp_path / "boxes.stl"
+    trimesh.util.concatenate([box((300, 120, 60), (100, 0, 0)), box((300, 200, 120), (100, 0, 500))]).export(surface)
+    return tree, surface
+
+
+@pytest.mark.parametrize("boundary", ["keep", "recompute"])
+def test_main_rebuilds_a_folder_of_two_trees_with_their_inlets(tmp_path: Path, monkeypatch, boundary: str) -> None:
+    """A folder of two trees of different sizes, tips and inflows, built with two inlet points (the second not the
+    default inlet of its tree), is rebuilt with the same points: both trees are measured and kept with their boundary
+    nodes, the summary gives each tree its own inlet, old and new values, and the flow tolerance is 1e-6 of the
+    smaller recomputed inflow, which is the second tree's. Without the points the rebuild check refuses the folder."""
+    tree, surface = two_trees(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit):
+        main([str(tree), str(surface), "--output-dir", str(tmp_path / "without")])
+    keep = ["--keep-boundary-flows"] if boundary == "keep" else []
+    report = main([str(tree), str(surface), "--output-dir", str(tmp_path / "new"), *TWO_INLETS, *keep])
+    old, new = (netflow.Network.from_file(folder / "Network.dat") for folder in (tree, tmp_path / "new"))
+    assert np.array_equal(old.bcnodname, new.bcnodname) and np.array_equal(old.bctyp, new.bctyp)
+    assert report["counts"]["nodes"] == 17 and report["counts"]["measured"] == 11
+    inlets = report["summary"]["inlets"]
+    assert all(set(inlet) == {"inlet_node", "inlet_xyz_um", "tip_diameter_um", "inflow_nl_min"} for inlet in inlets)
+    assert [inlet["inlet_node"] for inlet in inlets] == [16, 1] and "inlet_tip_diameter_um" not in report["summary"]
+    assert [inlet["inlet_xyz_um"] for inlet in inlets] == [[200, -30, 500], [0, 0, 0]]
+    assert report["parameters"]["inlet_points_xyz"] == [[200, -30, 500], [0, 0, 0]]
+    assert new.bcnodname[[0, 3]].tolist() == [16, 1]  # each tree's inlet row comes first among its three leaves
+    # the old values are each tree's own: the inflows of the old folder, the tips of 2 x 7 and 2 x 6 um (the floor)
+    assert [inlet["inflow_nl_min"]["old"] for inlet in inlets] == pytest.approx(old.bcprfl[[0, 3]].tolist())
+    assert [inlet["tip_diameter_um"]["old"] for inlet in inlets] == pytest.approx([14.0, 12.0])
+    qtol = netflow.RheolParams.from_file(tmp_path / "new" / "RheolParams.dat").qtol
+    if boundary == "keep":
+        assert np.array_equal(new.bcprfl, old.bcprfl)
+    else:
+        new_inflows = [inlet["inflow_nl_min"]["new"] for inlet in inlets]
+        assert new_inflows == pytest.approx(new.bcprfl[[0, 3]].tolist()) and new_inflows[0] > new_inflows[1]
+        assert qtol == pytest.approx(1e-6 * new_inflows[1])
+        assert all(inlet["tip_diameter_um"]["new"] != inlet["tip_diameter_um"]["old"] for inlet in inlets)
+    result = netflow.simulate(new, netflow.RheolParams.from_file(tmp_path / "new" / "RheolParams.dat"), solver="direct")
+    assert result.converged
+
+
+def refuse(argv: list[str], capsys: pytest.CaptureFixture) -> str:
+    """Run main expecting a refusal; return its one-line message (the parser's error, or the exit message)."""
+    with pytest.raises(SystemExit) as stop:
+        main(argv)
+    if stop.value.code == 2:
+        return capsys.readouterr().err.strip().splitlines()[-1]
+    assert isinstance(stop.value.code, str) and "\n" not in stop.value.code
+    return stop.value.code
+
+
+def test_a_tree_without_an_inner_node_is_refused_before_the_measurement(tmp_path, monkeypatch, capsys) -> None:
+    """The kept two-node body has only leaves, so none of its radii can be measured: refused at once, by name."""
+    points = ["--inlet-xyz-um", "0", "0", "0", "--inlet-xyz-um", "500", "500", "500"]
+    tree = build_folder(tmp_path, monkeypatch, RAW_SWC, *points)
+    monkeypatch.setattr(recompute, "recentred_radii", None)  # the measurement must not start
+    message = refuse([str(tree), str(tmp_path / "none.stl"), "--output-dir", str(tmp_path / "new"), *points], capsys)
+    assert message.endswith("tree 2 (inlet node 9) has no inner node, so no radius of it can be measured")
+
+
+def test_a_tree_without_a_measured_node_ends_in_a_one_line_error(tmp_path, monkeypatch, capsys) -> None:
+    """When no node of a tree could be measured on the surface (here the first tree's readings are taken away),
+    the run ends with a message naming the tree, and nothing is written."""
+    tree, surface = two_trees(tmp_path, monkeypatch)
+    measure = recompute.recentred_radii
+
+    def without_the_first_tree(volume, xyz, *rest):
+        """The real measurement, with the readings of the nodes above z = 250 (the first tree) taken away."""
+        out = measure(volume, xyz, *rest)
+        out[0][xyz[:, 2] > 250] = np.nan
+        return out
+
+    monkeypatch.setattr(recompute, "recentred_radii", without_the_first_tree)
+    message = refuse([str(tree), str(surface), "--output-dir", str(tmp_path / "new"), *TWO_INLETS], capsys)
+    assert message == f"no node of tree 1 (inlet node 16) has a measured radius on {surface}"
+    assert not (tmp_path / "new").exists()
+
+
+def test_errors_of_the_inlet_options_are_one_line(tmp_path, monkeypatch, capsys) -> None:
+    """A point within the default snap distance but beyond a given one is refused with the converter's message,
+    which also shows that --snap-distance-um is passed on."""
+    point = ["--inlet-xyz-um", "0", "0", "3"]
+    tree = build_folder(tmp_path, monkeypatch, RAW_SWC, *point)
+    argv = [str(tree), str(tmp_path / "none.stl"), "--output-dir", str(tmp_path / "new"), *point]
+    message = refuse([*argv, "--snap-distance-um", "1"], capsys)
+    assert "3.0 um from the nearest leaf" in message and "more than the snap distance of 1 um" in message
+
+
+def test_trees_touching_at_a_node_are_refused_before_the_measurement(tmp_path, monkeypatch, capsys) -> None:
+    """A second tree whose root lies on a leaf of the first cannot be matched to the raw nodes by position: refused."""
+    copy = "".join(
+        f"{int(i) + 20} 0 {float(x) + 200} {float(y) - 30} {z} {r} {int(p) + 20 if p != '-1' else -1}\n"
+        for i, _, x, y, z, r, p in (line.split() for line in RAW_SWC.splitlines()[1:10])
+    )
+    points = ["--inlet-xyz-um", "0", "0", "0", "--inlet-xyz-um", "400", "-60", "0"]
+    tree = build_folder(tmp_path, monkeypatch, RAW_SWC + copy, *points)
+    monkeypatch.setattr(recompute, "recentred_radii", None)
+    message = refuse([str(tree), str(tmp_path / "none.stl"), "--output-dir", str(tmp_path / "new"), *points], capsys)
+    assert "tree.swc has node pairs at the same position: 1, e.g. at [200.0, -30.0, 0.0] um" in message
+
+
+def test_pressure_outlets_give_no_outflow_range(tree_folder, tmp_path, monkeypatch) -> None:
+    """With every outlet held at a pressure no boundary row carries an outflow: the summary says so (None) and gives
+    the inflow; the folder is written."""
+    (tmp_path / "pressure").mkdir()
+    tree = build_folder(tmp_path / "pressure", monkeypatch, RAW_SWC, "--outlet-rule", "pressure")
+    surface = tree_folder[1]
+    report = main([str(tree), str(surface), "--output-dir", str(tmp_path / "new"), "--outlet-rule", "pressure"])
+    boundary = report["summary"]["boundary"]
+    assert all(boundary[name]["outlet_outflow_nl_min_min_max"] is None for name in ("old", "recomputed", "kept"))
+    new = netflow.Network.from_file(tmp_path / "new" / "Network.dat")
+    assert boundary["recomputed"]["inflow_nl_min"] == pytest.approx(new.bcprfl[new.bctyp != 0].sum(), rel=1e-6)
+
+
+def test_fill_along_tree_fills_each_tree_and_needs_a_known_node_in_every_tree() -> None:
+    """Two chains: each is filled from its own known node; a tree without a known node is refused."""
+    xyz = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [0, 5, 0], [1, 5, 0]], float)
+    edges = np.array([[0, 1], [1, 2], [3, 4]])
+    value = np.array([10.0, np.nan, np.nan, np.nan, 30.0])
+    filled = fill_along_tree(xyz, edges, value, np.isfinite(value))
+    assert np.allclose(filled, [10, 10, 10, 30, 30])
+    with pytest.raises(ValueError, match="no node of a tree"):
+        fill_along_tree(xyz, edges, value, np.array([True, False, False, False, False]))

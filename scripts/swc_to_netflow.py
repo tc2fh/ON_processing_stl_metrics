@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Convert the largest tree of an SWC skeleton into NetFlow input files (no GUI dependencies).
+"""Convert the largest tree of an SWC skeleton, or the trees holding chosen inlets, into NetFlow input files.
 
 read_swc loads and validates an SWC file. The tree is cleaned (zero-length edges merged, radii median filtered
 along branches and floored at a minimum), turned into a NetFlow network (one segment per skeleton edge, diameter =
 sum of the end radii), given an inflow at the leaf with the largest x and outlets at all other leaves, and
-written as Network.dat, RheolParams.dat and ContourParams.dat plus the converted tree as tree.swc.
+written as Network.dat, RheolParams.dat and ContourParams.dat plus the converted tree as tree.swc (no GUI
+dependencies).
+
+With --inlet-xyz-um (repeatable) each given point selects the leaf nearest to it (within --snap-distance-um) as the
+inlet of its tree; exactly the trees holding a selected leaf are kept, one inlet per tree, in one network. Every rule
+below then holds per tree: its inflow comes from its own inlet tip, its outlets are its own other leaves, its Murray
+shares are computed within it and capped at its own inlet tip diameter, and its own leaf with the smallest x is its
+pressure reference. The flow tolerance of RheolParams.dat is 1e-6 of the smallest inflow.
 
 The inflow is the inlet velocity times the lumen area of the inlet's tip vessel. The tip diameter of a
 leaf is twice the median raw radius over its terminal branch (the leaf up to, not including, the branch
@@ -39,6 +46,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 PERCENTILES = (1, 5, 50, 95, 99, 100)
+SNAP_DISTANCE_UM = 300.0  # default largest distance from an inlet point to its leaf
 
 
 def read_swc(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -115,8 +123,10 @@ def swc_tree_to_network(
     min_radius_um: float,
     median_window: int,
     outlet_rule: str,
+    inlet_points_xyz: np.ndarray | None = None,
+    snap_distance_um: float = SNAP_DISTANCE_UM,
 ) -> tuple[netflow.Network, np.ndarray, dict]:
-    """Clean the largest tree of an SWC skeleton and build the NetFlow network for it.
+    """Clean the largest tree of an SWC skeleton, or the trees holding chosen inlets, and build their NetFlow network.
 
     Args:
         coordinates_xyz: (N, 3) node positions (x, y, z) in um.
@@ -132,17 +142,26 @@ def swc_tree_to_network(
         outlet_rule: "pressure" holds every outlet at outlet_pressure_mmhg; "murray" splits the inflow among all
             outlets in proportion to the cube of their tip diameter, capped at the inlet tip diameter, and
             holds the outlet with the smallest x at outlet_pressure_mmhg.
+        inlet_points_xyz: Optional (P, 3) points (x, y, z) in um. None: the largest tree is kept and its leaf with
+            the largest x is the inlet. Given: after cleaning, each point selects the leaf nearest to it as an inlet,
+            the trees holding a selected leaf are kept (in node order) and all others dropped, and every rule above
+            holds per tree (inflow from its own inlet tip, its own other leaves as outlets, Murray shares within the
+            tree capped at its own inlet tip diameter, its own outlet with the smallest x as pressure reference).
+        snap_distance_um: Largest distance in um from an inlet point to its leaf.
 
     Returns:
-        The network (node and segment names start at 1), the filtered radius of each network node in um
-        and a report dict (counts, the number of merged zero-length edges, the number of nodes whose filtered
-        radius is the minimum radius because it was below it or no branch gave a finite vote, raw and filtered
-        radius percentiles,
-        inlet node name, coordinates, tip and segment diameter and inflow in nl/min, the outlet rule and, for
-        "murray", the reference outlet, its share, the number of outlets capped at the inlet tip diameter, the
-        share each of them gets and the five largest uncapped shares as (node name, tip diameter, share)).
-        The simulated segment diameters are not affected by tip diameters and the cap; those only set the
-        inflow and the flow split.
+        The network (node and segment names start at 1; boundary nodes tree by tree in the order of the inlets, each
+        tree's inlet first, then its outlets in node order), the filtered radius of each network node in um and a
+        report dict. The report holds, over all kept trees: counts (nodes, segments, leaves), the number of merged
+        zero-length edges, the number of nodes whose filtered radius is the minimum radius because it was below it or
+        no branch gave a finite vote, raw and filtered radius percentiles and the outlet rule; and under "trees" one
+        dict per tree in the order of the inlets: its counts (nodes, segments, leaves, outlets), inlet node name,
+        coordinates, tip and segment diameter and inflow in nl/min, with inlet points the point and its distance to
+        the inlet, and for "murray" the reference outlet, its share, the number of outlets capped at the inlet tip
+        diameter, the share each of them gets and the five largest uncapped shares as (node name, tip diameter,
+        share). With one tree its dict is also merged into the report, so the inlet and reference keys stand at the
+        top level; with several trees they exist only under "trees". The simulated segment diameters are not
+        affected by tip diameters and the cap; those only set the inflow and the flow split.
 
     The tip diameter of a leaf is twice the median of the finite raw radii of the nodes of its terminal
     branch, from the leaf up to but excluding the branch point or leaf at the other end of the branch,
@@ -151,16 +170,20 @@ def swc_tree_to_network(
     A merged leaf contributes the largest finite radius of the nodes merged.
 
     Ties resolve to the lowest node index: of several equally large trees the one containing the lowest
-    node is kept, and of several leaves with the same largest x the lowest becomes the inlet. A node
-    merged from zero-length edges takes the largest finite raw radius of the nodes merged. A window
-    without a finite radius votes NaN at a branch point; the minimum radius is used only when no
-    branch gives a finite vote.
+    node is kept, of several leaves with the same largest x the lowest becomes the inlet, and of several leaves
+    equally near an inlet point the lowest is chosen. A node merged from zero-length edges takes the largest finite
+    raw radius of the nodes merged. A window without a finite radius votes NaN at a branch point; the minimum radius
+    is used only when no branch gives a finite vote.
 
     Raises:
         ValueError: If a coordinate is not finite, outlet_rule is unknown, median_window is not an odd integer
             >= 1, the velocity or the minimum radius is not positive and finite, the outlet pressure is not finite,
             the hematocrit is outside [0, 1), the largest connected component is not a tree (it has a cycle, e.g.
-            mutual or self parents) or it has fewer than two nodes after merging zero-length edges.
+            mutual or self parents) or it has fewer than two nodes after merging zero-length edges; with inlet points
+            also if the points are not a non-empty finite (P, 3) array, the snap distance is not positive and finite,
+            the skeleton has fewer than two nodes after merging zero-length edges or no leaf, a connected component
+            is not a tree, a point lies farther than the snap distance from every leaf or two points select leaves of
+            the same tree.
     """
     if not np.isfinite(coordinates_xyz).all():
         raise ValueError("node coordinates must be finite")
@@ -176,24 +199,40 @@ def swc_tree_to_network(
         raise ValueError("inlet hematocrit must be in [0, 1)")
     if not 0 < min_radius_um < np.inf:
         raise ValueError("minimum radius must be positive and finite")
+    chosen = inlet_points_xyz is not None
+    if chosen:
+        points = np.asarray(inlet_points_xyz, dtype=float)
+        if points.ndim != 2 or points.shape[1] != 3 or not len(points):
+            raise ValueError(f"inlet points must be a non-empty (P, 3) array, not of shape {points.shape}")
+        if not np.isfinite(points).all():
+            raise ValueError(f"inlet points must be finite: {points.tolist()}")
+        if not 0 < snap_distance_um < np.inf:
+            raise ValueError("snap distance must be positive and finite")
     parent_edges = np.flatnonzero(parent >= 0)
     edges = np.column_stack([parent_edges, parent[parent_edges]])
-    _, labels = _components(len(radius), edges)
-    keep = np.flatnonzero(labels == np.bincount(labels).argmax())
+    components, labels = _components(len(radius), edges)
+    keep = np.arange(len(radius)) if chosen else np.flatnonzero(labels == np.bincount(labels).argmax())
     new_index = np.full(len(radius), -1)
     new_index[keep] = np.arange(len(keep))
     edges = new_index[edges[np.isin(edges[:, 0], keep)]]
-    if len(edges) != len(keep) - 1:
+    if chosen and len(edges) != len(keep) - components:
+        raise ValueError(
+            f"a connected component is not a tree: {len(keep)} nodes in {components} components but {len(edges)} edges"
+        )
+    if not chosen and len(edges) != len(keep) - 1:
         raise ValueError(f"the largest connected component is not a tree: {len(keep)} nodes but {len(edges)} edges")
     xyz, raw = coordinates_xyz[keep], np.where(np.isfinite(radius[keep]), radius[keep], np.nan)
 
     zero = np.all(xyz[edges[:, 0]] == xyz[edges[:, 1]], axis=1)
     count, merged_label = _components(len(keep), edges[zero])
     if count < 2:
-        raise ValueError("the largest tree has fewer than two nodes after merging zero-length edges")
+        raise ValueError(
+            f"the {'skeleton' if chosen else 'largest tree'} has fewer than two nodes after merging zero-length edges"
+        )
     merged_raw = np.full(count, np.nan)
     np.fmax.at(merged_raw, merged_label, raw)
-    xyz, raw = xyz[np.unique(merged_label, return_index=True)[1]], merged_raw
+    first = np.unique(merged_label, return_index=True)[1]
+    xyz, raw, tree = xyz[first], merged_raw, labels[keep][first]
     edges = merged_label[edges[~zero]]
     degree = np.bincount(edges.ravel(), minlength=count)
     neighbors = [[] for _ in range(count)]
@@ -220,25 +259,90 @@ def swc_tree_to_network(
                 votes[node].append(np.median(window) if len(window) else np.nan)
     finite_votes = [[x for x in v if np.isfinite(x)] for v in votes]
     filtered = np.array([np.median(v) if v else np.nan for v in finite_votes])
+
+    # the inlets, and the trees holding them (with one tree kept, as the largest, this changes nothing)
+    leaves = np.flatnonzero(degree == 1)
+    if chosen:
+        if not len(leaves):
+            raise ValueError("the skeleton has no leaf to put an inlet on")
+        distance = np.linalg.norm(xyz[leaves][None] - points[:, None], axis=2)
+        nearest = np.argmin(distance, axis=1)
+        for point, k, gap in zip(points, nearest, distance[np.arange(len(points)), nearest]):
+            if gap > snap_distance_um:
+                raise ValueError(
+                    f"inlet point {point.tolist()} is {gap:.1f} um from the nearest leaf, at "
+                    f"{xyz[leaves[k]].round(2).tolist()}: more than the snap distance of "
+                    f"{snap_distance_um:g} um"
+                )
+        inlets = leaves[nearest]
+        for i in range(1, len(points)):
+            same = np.flatnonzero(tree[inlets[:i]] == tree[inlets[i]])
+            if len(same):
+                raise ValueError(
+                    f"inlet points {points[same[0]].tolist()} and {points[i].tolist()} select leaves of the same "
+                    "tree; give one inlet point per tree"
+                )
+    else:
+        inlets = np.array([leaves[np.argmax(xyz[leaves, 0])]])
+    kept = np.isin(tree, tree[inlets])
+    renumber = np.cumsum(kept) - 1
+    merged = int(np.isin(labels[keep], tree[inlets]).sum() - kept.sum())
+    edges = renumber[edges[kept[edges[:, 0]]]]
+    xyz, raw, tree, tip, filtered, degree = (v[kept] for v in (xyz, raw, tree, tip, filtered, degree))
+    inlets, count = renumber[inlets], int(kept.sum())
     raised = int(np.sum(~(filtered >= min_radius_um)))
     filtered = np.where(filtered >= min_radius_um, filtered, min_radius_um)
 
     segment_diameter = filtered[edges[:, 0]] + filtered[edges[:, 1]]
     leaves = np.flatnonzero(degree == 1)
-    inlet = leaves[np.argmax(xyz[leaves, 0])]
-    inlet_diameter = segment_diameter[np.flatnonzero((edges == inlet).any(axis=1))[0]]
-    inflow = inlet_velocity_cm_s * 1e4 * np.pi * tip[inlet] ** 2 / 4 * 60 / 1e6
-    outlets = leaves[leaves != inlet]
-    boundary = np.concatenate([[inlet], outlets])
-    bctyp = np.where(boundary == inlet, 2, 0)
-    bcprfl = np.where(boundary == inlet, inflow, outlet_pressure_mmhg)
-    if outlet_rule == "murray":
-        is_capped = tip[outlets] > tip[inlet]
-        capped = np.minimum(tip[outlets], tip[inlet])
-        share = capped**3 / np.sum(capped**3)
-        reference = outlets[np.argmin(xyz[outlets, 0])]
-        bctyp = np.where(boundary == reference, 0, 2)
-        bcprfl = np.concatenate([[inflow], np.where(outlets == reference, outlet_pressure_mmhg, -inflow * share)])
+    boundary, bctyp, bcprfl, trees = [], [], [], []
+    for number, inlet in enumerate(inlets):
+        own = leaves[tree[leaves] == tree[inlet]]
+        inlet_diameter = segment_diameter[np.flatnonzero((edges == inlet).any(axis=1))[0]]
+        inflow = inlet_velocity_cm_s * 1e4 * np.pi * tip[inlet] ** 2 / 4 * 60 / 1e6
+        outlets = own[own != inlet]
+        nodes = int(np.sum(tree == tree[inlet]))
+        boundary.append(np.concatenate([[inlet], outlets]))
+        bctyp.append(np.where(boundary[-1] == inlet, 2, 0))
+        bcprfl.append(np.where(boundary[-1] == inlet, inflow, outlet_pressure_mmhg))
+        entry = {
+            "nodes": nodes,
+            "segments": nodes - 1,
+            "leaves": len(own),
+            "inlet_node": int(inlet) + 1,
+            "inlet_xyz": xyz[inlet],
+            "inlet_tip_diameter": float(tip[inlet]),
+            "inlet_diameter": float(inlet_diameter),
+            "inlet_flow": float(inflow),
+            "outlets": len(outlets),
+        }
+        if chosen:
+            entry |= {
+                "inlet_point": points[number],
+                "inlet_point_distance": float(np.linalg.norm(xyz[inlet] - points[number])),
+            }
+        if outlet_rule == "murray":
+            is_capped = tip[outlets] > tip[inlet]
+            capped = np.minimum(tip[outlets], tip[inlet])
+            share = capped**3 / np.sum(capped**3)
+            reference = outlets[np.argmin(xyz[outlets, 0])]
+            bctyp[-1] = np.where(boundary[-1] == reference, 0, 2)
+            bcprfl[-1] = np.concatenate(
+                [[inflow], np.where(outlets == reference, outlet_pressure_mmhg, -inflow * share)]
+            )
+            entry |= {
+                "reference_node": int(reference) + 1,
+                "reference_xyz": xyz[reference],
+                "reference_share": float(share[outlets == reference][0]),
+                "capped_outlets": int(is_capped.sum()),
+                "capped_share": float(tip[inlet] ** 3 / np.sum(capped**3)),
+                "top_shares": [
+                    (int(outlets[i]) + 1, float(tip[outlets[i]]), float(share[i]))
+                    for i in np.flatnonzero(~is_capped)[np.argsort(-share[~is_capped])[:5]]
+                ],
+            }
+        trees.append(entry)
+    boundary = np.concatenate(boundary)
     segments = len(edges)
     network = netflow.Network(
         title=f"Network from SWC tree with {count} nodes",
@@ -256,38 +360,23 @@ def swc_tree_to_network(
         nodname=np.arange(1, count + 1),
         cnode=xyz,
         bcnodname=boundary + 1,
-        bctyp=bctyp,
-        bcprfl=bcprfl,
+        bctyp=np.concatenate(bctyp),
+        bcprfl=np.concatenate(bcprfl),
         bchd=np.full(len(boundary), inlet_hematocrit),
     )
     report = {
         "nodes": count,
         "segments": segments,
         "leaves": len(leaves),
-        "merged_zero_length_edges": int(zero.sum()),
+        "merged_zero_length_edges": merged,
         "raised_to_minimum": raised,
         "raw_percentiles": np.nanpercentile(raw, PERCENTILES),
         "filtered_percentiles": np.percentile(filtered, PERCENTILES),
-        "inlet_node": int(inlet) + 1,
-        "inlet_xyz": xyz[inlet],
-        "inlet_tip_diameter": float(tip[inlet]),
-        "inlet_diameter": float(inlet_diameter),
-        "inlet_flow": float(inflow),
-        "outlets": len(outlets),
         "outlet_rule": outlet_rule,
+        "trees": trees,
     }
-    if outlet_rule == "murray":
-        report |= {
-            "reference_node": int(reference) + 1,
-            "reference_xyz": xyz[reference],
-            "reference_share": float(share[outlets == reference][0]),
-            "capped_outlets": int(is_capped.sum()),
-            "capped_share": float(tip[inlet] ** 3 / np.sum(capped**3)),
-            "top_shares": [
-                (int(outlets[i]) + 1, float(tip[outlets[i]]), float(share[i]))
-                for i in np.flatnonzero(~is_capped)[np.argsort(-share[~is_capped])[:5]]
-            ],
-        }
+    if len(trees) == 1:
+        report |= trees[0]
     return network, filtered, report
 
 
@@ -313,7 +402,29 @@ def main() -> None:
     parser.add_argument("--inlet-hematocrit", type=float, default=0.45)
     parser.add_argument("--min-radius-um", type=float, default=6.0)
     parser.add_argument("--median-window", type=int, default=5)
+    parser.add_argument(
+        "--inlet-xyz-um",
+        type=float,
+        nargs=3,
+        action="append",
+        metavar=("X", "Y", "Z"),
+        help="inlet point in um (repeatable, one per tree): the nearest leaf becomes the inlet of its tree and only "
+        "the trees holding such a leaf are kept (default: the largest tree with its leaf of largest x as inlet)",
+    )
+    parser.add_argument(
+        "--snap-distance-um",
+        type=float,
+        help=f"largest distance from an inlet point to its leaf in um (default {SNAP_DISTANCE_UM:g}; needs "
+        "--inlet-xyz-um)",
+    )
     args = parser.parse_args()
+    if args.snap_distance_um is not None and not args.inlet_xyz_um:
+        parser.error("--snap-distance-um needs --inlet-xyz-um")
+    chosen = {}
+    if args.inlet_xyz_um:
+        chosen["inlet_points_xyz"] = np.array(args.inlet_xyz_um)
+    if args.snap_distance_um is not None:
+        chosen["snap_distance_um"] = args.snap_distance_um
 
     try:
         zyx, radius, parent = read_swc(args.swc)
@@ -327,14 +438,16 @@ def main() -> None:
             min_radius_um=args.min_radius_um,
             median_window=args.median_window,
             outlet_rule=args.outlet_rule,
+            **chosen,
         )
     except (OSError, ValueError) as err:
         parser.error(" ".join(str(err).split()))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     network.to_file(args.output_dir / "Network.dat")
-    netflow.RheolParams(
-        consthd=args.inlet_hematocrit, qtol=1e-6 * report["inlet_flow"], phaseseparation=False
-    ).to_file(args.output_dir / "RheolParams.dat")
+    smallest_inflow = min(entry["inlet_flow"] for entry in report["trees"])
+    netflow.RheolParams(consthd=args.inlet_hematocrit, qtol=1e-6 * smallest_inflow, phaseseparation=False).to_file(
+        args.output_dir / "RheolParams.dat"
+    )
     low, high = network.cnode.min(axis=0), network.cnode.max(axis=0)
     z = network.cnode[:, 2].mean()
     corners = [(low[0], low[1]), (high[0], low[1]), (low[0], high[1])]
@@ -346,8 +459,14 @@ def main() -> None:
     )
     tree_parent = np.zeros(len(filtered), dtype=int)
     tree_parent[network.segnodname[:, 0] - 1] = network.segnodname[:, 1]
-    swc_lines = [
-        f"# largest tree of {args.swc} converted by scripts/swc_to_netflow.py",
+    swc_lines = [f"# largest tree of {args.swc} converted by scripts/swc_to_netflow.py"]
+    if args.inlet_xyz_um:
+        points = "; ".join(" ".join(repr(float(v)) for v in point) for point in args.inlet_xyz_um)
+        swc_lines = [
+            f"# trees with chosen inlets of {args.swc} converted by scripts/swc_to_netflow.py",
+            f"# inlet points (x y z um, one per tree): {points}",
+        ]
+    swc_lines += [
         "# units: um (x y z radius); radii median filtered; ids = Network.dat node names; parent -1 = root",
         "# id type x y z radius parent",
     ]
@@ -365,23 +484,29 @@ def main() -> None:
     print("radius percentiles (um)      " + "  ".join(f"p{p}" if p < 100 else "max" for p in PERCENTILES))
     for name in ("raw", "filtered"):
         print(f"  {name:<8} " + "  ".join(f"{v:.2f}" for v in report[f"{name}_percentiles"]))
-    print(
-        f"inlet node {report['inlet_node']} at xyz {np.round(report['inlet_xyz'], 2).tolist()}, "
-        f"tip diameter {report['inlet_tip_diameter']:.2f} um, segment diameter {report['inlet_diameter']:.2f} um, "
-        f"inflow {report['inlet_flow']:.4f} nl/min, outlets {report['outlets']}"
-    )
-    if report["outlet_rule"] == "pressure":
-        print(f"outlet rule pressure: every outlet at {args.outlet_pressure_mmhg} mmHg")
-    else:
+    for number, tree in enumerate(report["trees"], start=1):
+        if args.inlet_xyz_um:
+            print(
+                f"tree {number}: nodes {tree['nodes']}, segments {tree['segments']}, leaves {tree['leaves']}, "
+                f"inlet point {tree['inlet_point'].tolist()} at {tree['inlet_point_distance']:.1f} um from its leaf"
+            )
         print(
-            f"outlet rule murray, reference outlet node {report['reference_node']} at xyz "
-            f"{np.round(report['reference_xyz'], 2).tolist()}, share {report['reference_share']:.2%}"
+            f"inlet node {tree['inlet_node']} at xyz {np.round(tree['inlet_xyz'], 2).tolist()}, "
+            f"tip diameter {tree['inlet_tip_diameter']:.2f} um, segment diameter {tree['inlet_diameter']:.2f} um, "
+            f"inflow {tree['inlet_flow']:.4f} nl/min, outlets {tree['outlets']}"
         )
-        capped = f"outlets capped at the inlet tip diameter: {report['capped_outlets']}"
-        print(capped + (f", each with share {report['capped_share']:.2%}" if report["capped_outlets"] else ""))
-        print("largest uncapped shares (node, tip diameter um, share):")
-        for node, diameter, share in report["top_shares"]:
-            print(f"  {node} {diameter:.2f} {share:.2%}")
+        if report["outlet_rule"] == "pressure":
+            print(f"outlet rule pressure: every outlet at {args.outlet_pressure_mmhg} mmHg")
+        else:
+            print(
+                f"outlet rule murray, reference outlet node {tree['reference_node']} at xyz "
+                f"{np.round(tree['reference_xyz'], 2).tolist()}, share {tree['reference_share']:.2%}"
+            )
+            capped = f"outlets capped at the inlet tip diameter: {tree['capped_outlets']}"
+            print(capped + (f", each with share {tree['capped_share']:.2%}" if tree["capped_outlets"] else ""))
+            print("largest uncapped shares (node, tip diameter um, share):")
+            for node, diameter, share in tree["top_shares"]:
+                print(f"  {node} {diameter:.2f} {share:.2%}")
 
 
 if __name__ == "__main__":

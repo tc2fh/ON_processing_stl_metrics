@@ -72,20 +72,25 @@ measured node towards an end; all of them are counted in the report.
 
 Pipeline. The tree folder was made by scripts/swc_to_netflow.py from a raw SWC skeleton (named in the first line of
 tree.swc) and scripts/skeleton_to_csv.py. The new radii replace the raw radii of the tree's nodes, and the same code
-runs again: swc_to_netflow.swc_tree_to_network (largest tree, running median along branches, radius floor, segment
-diameter = sum of the end radii, boundary conditions) and skeleton_to_csv.skeleton_tables; then the segment diameters
-are replaced as above (--segment-points 0 keeps the pipeline's). The new tree uses --new-median-window (default 1, no
-running median: the new radii have no sphere-ray noise to smooth, and a median of 5 moves a third of the nodes by more
-than 10 % away from the surface). Before anything is written, the old Network.dat is rebuilt from the old raw radii
-with --median-window and the other options; if it does not match, the script stops.
+runs again: swc_to_netflow.swc_tree_to_network (largest tree, or with --inlet-xyz-um the trees holding the inlet
+points the folder was made with, one inlet each; running median along branches, radius floor, segment diameter = sum
+of the end radii, boundary conditions) and skeleton_to_csv.skeleton_tables; then the segment diameters are replaced
+as above (--segment-points 0 keeps the pipeline's). The new tree uses --new-median-window (default 1, no running
+median: the new radii have no sphere-ray noise to smooth, and a median of 5 moves a third of the nodes by more than
+10 % away from the surface). Before anything is written, the old Network.dat is rebuilt from the old raw radii with
+--median-window and the other options (inlet points included); if it does not match, the script stops. It also stops
+before the measurement if two nodes of tree.swc share a position (the raw nodes are matched to the tree's by position)
+or a tree has only leaves (only inner nodes are measured), and after it if no node of a tree was measured.
 
 Boundary conditions. The inflow (inlet velocity times the inlet tip area) and the Murray outlet shares depend on the tip
 radii (medians over the terminal branches), taken from the measured nodes of each terminal branch only: a filled value
 (the leaf, a node filled from the branch point) is used only where a branch has no measured node (counted in the
 report); swc_to_netflow runs a second time with the other values dropped to give these boundary conditions. By default
 they are derived from the new radii as the old pipeline did, together with the flow tolerance of RheolParams.dat (1e-6
-of the inflow); --keep-boundary-flows keeps the old boundary rows and RheolParams.dat. The report gives inflow, outlet
-flow range and tolerance of old, recomputed and kept side by side.
+of the inflow; with several trees of the smallest inflow); --keep-boundary-flows keeps the old boundary rows and
+RheolParams.dat. The report gives inflow (summed over the trees), outlet flow range and tolerance of old, recomputed
+and kept side by side (no outlet flow range when every outlet is held at a pressure), and per tree its inlet node,
+tip diameter and inflow, old and new.
 
 The surface is taken as the outer wall of the vessels (the hand segmentation, by the owner's decision of 2026-11-30),
 so the radii are outer radii, not lumen radii. --compare-surface measures a second surface (for example a decimated
@@ -119,6 +124,7 @@ import netflow
 import numpy as np
 import trimesh
 from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import spsolve
 from scipy.spatial import cKDTree
 
@@ -646,18 +652,19 @@ def fill_along_tree(xyz: np.ndarray, edges: np.ndarray, value: np.ndarray, known
 
     Args:
         xyz: (N, 3) node positions in um.
-        edges: (E, 2) node index pairs of a connected tree.
+        edges: (E, 2) node index pairs of one or several trees.
         value: (N,) values; those of unknown nodes are ignored.
-        known: (N,) True where the value is known; at least one node must be known.
+        known: (N,) True where the value is known; at least one node of every tree must be known.
 
     Returns:
         (N,) values, the known ones unchanged.
 
     Raises:
-        ValueError: If no node is known.
+        ValueError: If no node of a tree is known.
     """
-    if not known.any():
-        raise ValueError("no node has a measured radius")
+    labels = connected_components(coo_matrix((np.ones(len(edges)), tuple(edges.T)), shape=(len(xyz),) * 2))[1]
+    if not np.isin(labels, labels[known]).all():
+        raise ValueError("no node of a tree has a measured radius")
     if known.all():
         return value.copy()
     weight = 1.0 / np.maximum(np.linalg.norm(xyz[edges[:, 0]] - xyz[edges[:, 1]], axis=1), 1e-9)
@@ -711,9 +718,20 @@ def main(argv: list[str] | None = None) -> dict:
         default=SEGMENT_POINTS,
         help="points measured inside each segment for its diameter (0: the pipeline's node rule)",
     )
+    parser.add_argument(
+        "--inlet-xyz-um",
+        type=float,
+        nargs=3,
+        action="append",
+        metavar=("X", "Y", "Z"),
+        help="as for swc_to_netflow.py: the inlet points the tree folder was made with (repeatable)",
+    )
+    parser.add_argument("--snap-distance-um", type=float, help="as for swc_to_netflow.py (needs --inlet-xyz-um)")
     args = parser.parse_args(argv)
     if args.segment_points < 0 or args.new_median_window < 1 or args.new_median_window % 2 == 0:
         parser.error("--segment-points must be >= 0 and --new-median-window an odd number >= 1")
+    if args.snap_distance_um is not None and not args.inlet_xyz_um:
+        parser.error("--snap-distance-um needs --inlet-xyz-um")
     tree, output = args.tree.resolve(), (args.output_dir or args.tree.parent / f"{args.tree.name}_radii2").resolve()
     if output == tree or tree in output.parents:
         parser.error("the output folder must not be the tree folder or inside it")
@@ -723,9 +741,10 @@ def main(argv: list[str] | None = None) -> dict:
     raw_path = args.raw_swc
     if raw_path is None:
         first = swc_lines[0]
-        if not (first.startswith("# largest tree of ") and " converted by " in first):
+        prefix = next((p for p in ("# largest tree of ", "# trees with chosen inlets of ") if first.startswith(p)), "")
+        if not (prefix and " converted by " in first):
             parser.error("tree.swc does not name its raw SWC in the first line; give --raw-swc")
-        raw_path = Path(first[len("# largest tree of ") : first.rindex(" converted by ")])
+        raw_path = Path(first[len(prefix) : first.rindex(" converted by ")])
         raw_path = raw_path if raw_path.is_absolute() or raw_path.exists() else WORKSPACE / raw_path
     options = {
         "inlet_velocity_cm_s": args.inlet_velocity_cm_s,
@@ -735,12 +754,19 @@ def main(argv: list[str] | None = None) -> dict:
         "median_window": args.median_window,
         "outlet_rule": args.outlet_rule,
     }
+    if args.inlet_xyz_um:
+        options["inlet_points_xyz"] = args.inlet_xyz_um
+    if args.snap_distance_um is not None:
+        options["snap_distance_um"] = args.snap_distance_um
 
     # the old folder must come out of the old raw radii with these options
-    raw_zyx, raw_radius, raw_parent = read_swc(raw_path)
-    raw_xyz = raw_zyx[:, ::-1]
+    try:
+        raw_zyx, raw_radius, raw_parent = read_swc(raw_path)
+        raw_xyz = raw_zyx[:, ::-1]
+        rebuilt, old_filtered, old_report = swc_tree_to_network(raw_xyz, raw_radius, raw_parent, **options)
+    except (OSError, ValueError) as err:
+        parser.error(" ".join(str(err).split()))
     old = netflow.Network.from_file(tree / "Network.dat")
-    rebuilt, old_filtered, old_report = swc_tree_to_network(raw_xyz, raw_radius, raw_parent, **options)
 
     def same_network(net: netflow.Network, boundary_flows: bool) -> bool:
         """True if net equals the old Network.dat as written (6 decimals), boundary flows only when asked."""
@@ -763,6 +789,24 @@ def main(argv: list[str] | None = None) -> dict:
     edges = np.column_stack([child, tree_parent[child]])
     degree = np.bincount(edges.ravel(), minlength=len(xyz))
     leaf = degree == 1
+    # refuse before the measurement what is knowable now: the raw nodes are put on the tree by position, and only
+    # inner nodes are measured, so every tree needs one
+    duplicate = cKDTree(xyz).query_pairs(1e-5, output_type="ndarray")
+    if len(duplicate):
+        parser.error(
+            f"tree.swc has node pairs at the same position: {len(duplicate)}, e.g. at "
+            f"{xyz[duplicate[0, 0]].round(3).tolist()} um (trees touching?); this is not supported"
+        )
+    tree_label = connected_components(
+        coo_matrix((np.ones(len(edges)), tuple(edges.T)), shape=(len(xyz),) * 2), directed=False
+    )[1]
+    tree_names = {  # tree label -> its name in messages, numbered as the inlet points
+        tree_label[entry["inlet_node"] - 1]: f"tree {number} (inlet node {entry['inlet_node']})"
+        for number, entry in enumerate(old_report["trees"], start=1)
+    }
+    for label, name in tree_names.items():
+        if leaf[tree_label == label].all():
+            parser.error(f"{name} has no inner node, so no radius of it can be measured")
     neighbours = [[] for _ in range(len(xyz))]
     for a, b in edges:
         neighbours[a].append(b)
@@ -788,6 +832,9 @@ def main(argv: list[str] | None = None) -> dict:
         )
     ]
     measured[stray], known[stray] = np.nan, False
+    for label, name in tree_names.items():
+        if not known[tree_label == label].any():
+            raise SystemExit(f"no node of {name} has a measured radius on {args.surface}")
     if known.sum() < len(xyz) / 2:
         raise SystemExit(f"only {known.sum()} of {len(xyz)} nodes measurable: is {args.surface} wound inward?")
     new_tree_raw = fill_along_tree(xyz, edges, measured, known)
@@ -810,7 +857,11 @@ def main(argv: list[str] | None = None) -> dict:
     if not same_network(tip_network, False):
         raise SystemExit("the tree for the tip diameters differs from the old one (a bug: please report)")
     network.bcprfl = tip_network.bcprfl
-    new_report |= {key: tip_report[key] for key in ("inlet_flow", "inlet_tip_diameter")}
+    for tree_report, tip_tree_report in zip(new_report["trees"], tip_report["trees"]):
+        tree_report |= {key: tip_tree_report[key] for key in ("inlet_flow", "inlet_tip_diameter")}
+    smallest_inflow = {
+        name: min(t["inlet_flow"] for t in r["trees"]) for name, r in (("old", old_report), ("new", new_report))
+    }
 
     # segment diameters from cuts along each segment (or the pipeline's node rule)
     pairs = np.asarray(network.segnodname) - 1
@@ -842,13 +893,15 @@ def main(argv: list[str] | None = None) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     old_bcprfl = old.bcprfl.copy()
     rheology = netflow.RheolParams.from_file(tree / "RheolParams.dat")
-    old_qtol, new_qtol = rheology.qtol, 1e-6 * new_report["inlet_flow"]
+    old_qtol, new_qtol = rheology.qtol, 1e-6 * smallest_inflow["new"]
     old.diam = network.diam
     if args.keep_boundary_flows:
         shutil.copyfile(tree / "RheolParams.dat", output / "RheolParams.dat")
     else:
-        if not np.isclose(old_qtol, 1e-6 * old_report["inlet_flow"], rtol=1e-12):
-            raise SystemExit("RheolParams.dat's flow tolerance is not 1e-6 of the inflow; use --keep-boundary-flows")
+        if not np.isclose(old_qtol, 1e-6 * smallest_inflow["old"], rtol=1e-12):
+            raise SystemExit(
+                "RheolParams.dat's flow tolerance is not 1e-6 of the (smallest) inflow; use --keep-boundary-flows"
+            )
         old.bcprfl = network.bcprfl
         rheology.qtol = new_qtol
         rheology.to_file(output / "RheolParams.dat")
@@ -885,6 +938,15 @@ def main(argv: list[str] | None = None) -> dict:
     unmeasured = ~known & ~leaf
     end_min = np.minimum(new_filtered[pairs[:, 0]], new_filtered[pairs[:, 1]])
     end_max = np.maximum(new_filtered[pairs[:, 0]], new_filtered[pairs[:, 1]])
+    inlets = [  # one per tree; the new values are those of the recomputed boundary flows
+        {
+            "inlet_node": new_tree["inlet_node"],
+            "inlet_xyz_um": np.round(new_tree["inlet_xyz"], 2).tolist(),
+            "tip_diameter_um": {"old": old_tree["inlet_tip_diameter"], "new": new_tree["inlet_tip_diameter"]},
+            "inflow_nl_min": {"old": old_tree["inlet_flow"], "new": new_tree["inlet_flow"]},
+        }
+        for old_tree, new_tree in zip(old_report["trees"], new_report["trees"])
+    ]
     report = {
         "method": "node radius: smallest ray equal-area radius sqrt(mean d^2) over planes through the node"
         " (normals over a hemisphere), the node first moved across its vessel; leaves and unmeasurable nodes"
@@ -963,7 +1025,9 @@ def main(argv: list[str] | None = None) -> dict:
             "boundary": {
                 name: {
                     "inflow_nl_min": float(flows[flows > 0].sum()),
-                    "outlet_outflow_nl_min_min_max": [float(-flows[flows < 0].max()), float(-flows[flows < 0].min())],
+                    "outlet_outflow_nl_min_min_max": (  # None: every outlet is held at a pressure
+                        [float(-flows[flows < 0].max()), float(-flows[flows < 0].min())] if (flows < 0).any() else None
+                    ),
                     "qtol_nl_min": qtol,
                 }
                 for name, flows, qtol in (
@@ -973,7 +1037,8 @@ def main(argv: list[str] | None = None) -> dict:
                 )
             }
             | {"written": "kept" if args.keep_boundary_flows else "recomputed"},
-            "inlet_tip_diameter_um": {"old": old_report["inlet_tip_diameter"], "new": new_report["inlet_tip_diameter"]},
+            **({"inlet_tip_diameter_um": inlets[0]["tip_diameter_um"]} if len(inlets) == 1 else {}),
+            "inlets": inlets,
             "hydraulic_over_stored_segment_radius": (
                 stats(segment["hydraulic"] / segment["radius"]) if segment else None
             ),

@@ -12,14 +12,14 @@ import pytest
 import scripts.swc_to_netflow as converter
 from scripts.swc_to_netflow import main, read_swc, swc_tree_to_network
 
-OPTIONS = dict(
-    inlet_velocity_cm_s=10.0,
-    outlet_pressure_mmhg=5.0,
-    inlet_hematocrit=0.4,
-    min_radius_um=1.0,
-    median_window=1,
-    outlet_rule="pressure",
-)
+OPTIONS = {
+    "inlet_velocity_cm_s": 10.0,
+    "outlet_pressure_mmhg": 5.0,
+    "inlet_hematocrit": 0.4,
+    "min_radius_um": 1.0,
+    "median_window": 1,
+    "outlet_rule": "pressure",
+}
 
 
 def chain(radius: list[float], spacing: float = 100.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -56,9 +56,7 @@ def simulate_network(network: netflow.Network, solver: str) -> netflow.FlowResul
 
 def y_tree(radius: list[float]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build a Y: root 0 at the origin, arms (1, 2), (3, 4), (5, 6) leaving in +x, +y and -x directions."""
-    xyz = np.array(
-        [[0, 0, 0], [10, 0, 0], [30, 0, 0], [0, 10, 0], [0, 30, 0], [-10, 0, 0], [-20, 0, 0]], dtype=float
-    )
+    xyz = np.array([[0, 0, 0], [10, 0, 0], [30, 0, 0], [0, 10, 0], [0, 30, 0], [-10, 0, 0], [-20, 0, 0]], dtype=float)
     return xyz, np.array(radius, dtype=float), np.array([-1, 0, 1, 0, 3, 0, 5])
 
 
@@ -212,7 +210,7 @@ def test_converter_module_does_not_import_the_gui_stack() -> None:
         "import sys, scripts.swc_to_netflow\n"
         "sys.exit(any(name.split('.')[0] in ('napari', 'qtpy', 'PyQt6') for name in sys.modules))"
     )
-    assert subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parents[1]).returncode == 0
+    assert subprocess.run([sys.executable, "-c", code], check=False, cwd=Path(__file__).parents[1]).returncode == 0
 
 
 @pytest.mark.parametrize(
@@ -381,22 +379,22 @@ def test_pressure_rule_has_no_reference_outlet():
 @pytest.mark.parametrize(
     "change",
     [
-        dict(outlet_rule="random"),
-        dict(median_window=4),
-        dict(median_window=0),
-        dict(inlet_velocity_cm_s=0.0),
-        dict(inlet_velocity_cm_s=-1.0),
-        dict(inlet_velocity_cm_s=np.nan),
-        dict(inlet_velocity_cm_s=np.inf),
-        dict(outlet_pressure_mmhg=np.nan),
-        dict(outlet_pressure_mmhg=np.inf),
-        dict(inlet_hematocrit=np.nan),
-        dict(min_radius_um=np.nan),
-        dict(min_radius_um=np.inf),
-        dict(inlet_hematocrit=1.0),
-        dict(inlet_hematocrit=-0.1),
-        dict(min_radius_um=0.0),
-        dict(min_radius_um=-1.0),
+        {"outlet_rule": "random"},
+        {"median_window": 4},
+        {"median_window": 0},
+        {"inlet_velocity_cm_s": 0.0},
+        {"inlet_velocity_cm_s": -1.0},
+        {"inlet_velocity_cm_s": np.nan},
+        {"inlet_velocity_cm_s": np.inf},
+        {"outlet_pressure_mmhg": np.nan},
+        {"outlet_pressure_mmhg": np.inf},
+        {"inlet_hematocrit": np.nan},
+        {"min_radius_um": np.nan},
+        {"min_radius_um": np.inf},
+        {"inlet_hematocrit": 1.0},
+        {"inlet_hematocrit": -0.1},
+        {"min_radius_um": 0.0},
+        {"min_radius_um": -1.0},
     ],
 )
 def test_invalid_parameters_raise_value_error(change):
@@ -486,20 +484,27 @@ def test_command_line_defaults(tmp_path, monkeypatch):
     real = swc_tree_to_network
     monkeypatch.setattr(converter, "swc_tree_to_network", lambda *a, **k: (calls.update(k), real(*a, **k))[1])
     run_main(tmp_path, monkeypatch, y_tree([20] * 7))
-    assert calls == dict(
-        inlet_velocity_cm_s=3.4,
-        outlet_pressure_mmhg=0.0,
-        inlet_hematocrit=0.45,
-        min_radius_um=6.0,
-        median_window=5,
-        outlet_rule="murray",
-    )
+    assert calls == {
+        "inlet_velocity_cm_s": 3.4,
+        "outlet_pressure_mmhg": 0.0,
+        "inlet_hematocrit": 0.45,
+        "min_radius_um": 6.0,
+        "median_window": 5,
+        "outlet_rule": "murray",
+    }
 
 
 @pytest.mark.parametrize(
-    "option", [("--median-window", "4"), ("--median-window", "0"), ("--inlet-velocity-cm-s", "0"),
-               ("--inlet-hematocrit", "1"), ("--inlet-hematocrit", "-0.1"), ("--min-radius-um", "0"),
-               ("--outlet-rule", "random")]
+    "option",
+    [
+        ("--median-window", "4"),
+        ("--median-window", "0"),
+        ("--inlet-velocity-cm-s", "0"),
+        ("--inlet-hematocrit", "1"),
+        ("--inlet-hematocrit", "-0.1"),
+        ("--min-radius-um", "0"),
+        ("--outlet-rule", "random"),
+    ],
 )
 def test_invalid_arguments_are_rejected(tmp_path, monkeypatch, option):
     """Out-of-range option values make the command line exit with an error."""
@@ -569,3 +574,273 @@ def test_chain_pressure_drop_is_poiseuille(tmp_path, monkeypatch):
     expected = sum(inflow * 100.0 * params.constvisc / (facfp * d**4) for d in network.diam)
     inlet = network.bcnodname[0] - 1
     assert result.nodpress[inlet] - result.nodpress[network.bcnodname[1] - 1] == pytest.approx(expected, rel=1e-4)
+
+
+def join(parts: list[tuple], shifts: list[tuple[float, float, float]]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """One skeleton of several trees, each moved by its shift; node indices follow the order of the parts."""
+    xyz = np.vstack([part[0] + shift for part, shift in zip(parts, shifts)])
+    starts = np.cumsum([0] + [len(part[1]) for part in parts[:-1]])
+    parent = np.concatenate([np.where(part[2] >= 0, part[2] + start, -1) for part, start in zip(parts, starts)])
+    return xyz, np.concatenate([part[1] for part in parts]), parent
+
+
+def forest() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Three trees far apart: a Y (nodes 0 to 6), a chain of four (7 to 10) and THREE_OUTLETS (11 to 15)."""
+    parts = [y_tree([20, 20, 15, 18, 12, 16, 10]), chain([10, 12, 14, 16]), THREE_OUTLETS]
+    return join(parts, [(0, 0, 0), (0, 1000, 0), (0, 0, 1000)])
+
+
+# leaf 4 of THREE_OUTLETS (2, 3, 1070) and leaf 6 of the Y (-20, 0, 0), given in that order
+FOREST_INLETS = np.array([[2.0, 3.0, 1071.0], [-19.0, 0.0, 0.0]])
+
+
+@pytest.mark.parametrize("rule", ["murray", "pressure"])
+def test_chosen_inlets_keep_their_trees_with_one_inlet_and_reference_each(rule: str) -> None:
+    """Inlets in two of three trees: exactly those trees are kept, each with one inflow node at the chosen leaf and
+    (murray) one pressure node, its own leaf of smallest x; the boundary flows of each tree leave only the flow of its
+    reference outlet; the direct solver converges and conserves the flow of each tree separately."""
+    network, filtered, report = convert(*forest(), outlet_rule=rule, inlet_points_xyz=FOREST_INLETS)
+    assert report["nodes"] == 12 and report["segments"] == 10 and len(report["trees"]) == 2
+    assert "inlet_node" not in report and network.cnode[:, 1].max() < 1000  # the chain is dropped
+    assert np.allclose(sorted(filtered), sorted([20, 20, 15, 18, 12, 16, 10, 10, 40, 30, 35, 20]))
+    # nodes keep the input order: the Y is 1 to 7, THREE_OUTLETS 8 to 12; boundary rows follow the inlet order
+    first, second = report["trees"]
+    assert (first["inlet_node"], second["inlet_node"]) == (11, 7)
+    assert np.allclose(first["inlet_xyz"], [2, 3, 1070]) and first["inlet_point_distance"] == pytest.approx(1.0)
+    assert list(network.bcnodname) == [11, 9, 10, 12, 7, 3, 5]
+    tree_of = np.where(network.bcnodname <= 7, 1, 0)
+    params = netflow.RheolParams(varyviscosity=False, phaseseparation=False, qtol=1e-9)
+    result = netflow.simulate(network, params, solver="direct")
+    assert result.converged
+    leaving = outflows(result, network.bcnodname)  # positive where flow leaves the network
+    for k, entry in enumerate(report["trees"]):
+        rows = tree_of == k
+        inflow = 10.0 * 1e4 * np.pi * entry["inlet_tip_diameter"] ** 2 / 4 * 60 / 1e6
+        inlet_row = rows & (network.bcnodname == entry["inlet_node"])
+        assert network.bctyp[inlet_row].tolist() == [2] and network.bcprfl[inlet_row] == pytest.approx(inflow)
+        assert leaving[rows].sum() == pytest.approx(0.0, abs=1e-6 * inflow)  # conserved within the tree
+        assert leaving[inlet_row] == pytest.approx(-inflow, rel=1e-6)
+        if rule == "pressure":
+            assert np.all(network.bctyp[rows & ~inlet_row] == 0)
+            continue
+        reference = rows & (network.bctyp == 0)
+        assert network.bcnodname[reference].tolist() == [entry["reference_node"]]
+        outlets = network.bcnodname[rows & ~inlet_row]
+        assert entry["reference_node"] == outlets[np.argmin(network.cnode[outlets - 1, 0])]
+        flows = network.bcprfl[rows & (network.bctyp == 2)].sum()
+        assert flows == pytest.approx(inflow * entry["reference_share"], rel=1e-12)
+        assert leaving[reference] == pytest.approx(inflow * entry["reference_share"], rel=1e-6)
+    if rule == "murray":
+        assert second["inlet_tip_diameter"] == pytest.approx(26.0) and second["reference_node"] == 5
+        assert first["reference_node"] == 12 and first["reference_share"] == pytest.approx(
+            40**3 / (70**3 + 60**3 + 40**3)
+        )
+
+
+def test_murray_cap_is_each_trees_own_inlet_tip() -> None:
+    """Each tree caps its outlets at its own inlet tip diameter, not at the widest inlet: the Y's inlet tip (26 um)
+    caps both its outlets (35 and 30 um), which the other tree's inlet tip (70 um) would not; there only the 80 um
+    outlet is capped."""
+    first, second = convert(*forest(), outlet_rule="murray", inlet_points_xyz=FOREST_INLETS)[2]["trees"]
+    assert (first["inlet_tip_diameter"], second["inlet_tip_diameter"]) == (pytest.approx(70.0), pytest.approx(26.0))
+    assert (first["capped_outlets"], second["capped_outlets"]) == (1, 2)
+    assert second["capped_share"] == pytest.approx(0.5) and second["reference_share"] == pytest.approx(0.5)
+    assert first["capped_share"] == pytest.approx(70**3 / (70**3 + 60**3 + 40**3))
+
+
+@pytest.mark.parametrize(
+    ("points", "change", "message"),
+    [
+        ([[2, 3, 1070], [-19, 0, 500]], {}, r"inlet point \[-19.0, 0.0, 500.0\] is 500.0 um from the nearest leaf"),
+        (
+            [[-20, 0, 2]],
+            {"snap_distance_um": 1.0},
+            r"2.0 um from the nearest leaf, at \[-20.0, 0.0, 0.0\]: more than the snap distance of 1 um",
+        ),
+        ([[30, 0, 0], [-20, 0, 0]], {}, r"\[30.0, 0.0, 0.0\] and \[-20.0, 0.0, 0.0\] select leaves of the same tree"),
+        ([[30, np.nan, 0]], {}, "inlet points must be finite"),
+        ([[30, np.inf, 0]], {}, "inlet points must be finite"),
+        ([[30, 0]], {}, "non-empty .P, 3. array"),
+        (np.zeros((0, 3)), {}, "non-empty .P, 3. array"),
+        ([[30, 0, 0]], {"snap_distance_um": 0.0}, "snap distance must be positive"),
+        ([[30, 0, 0]], {"snap_distance_um": np.nan}, "snap distance must be positive"),
+    ],
+)
+def test_chosen_inlet_errors(points, change: dict, message: str) -> None:
+    """A point too far from every leaf, two points in one tree, and invalid points or snap distances are refused."""
+    with pytest.raises(ValueError, match=message):
+        convert(*forest(), outlet_rule="murray", inlet_points_xyz=points, **change)
+
+
+def test_each_tree_reports_its_own_values() -> None:
+    """The per-tree entries hold each tree's own counts, inlet point, distance and inlet segment diameter, not the
+    totals or the first tree's values: THREE_OUTLETS (5 nodes, 4 leaves) first, the Y (7 nodes, 3 leaves) second."""
+    points = np.array([[2.0, 3.0, 1071.0], [-19.0, 0.0, 2.0]])
+    network, _, report = convert(*forest(), outlet_rule="murray", inlet_points_xyz=points)
+    counts = [(entry["nodes"], entry["segments"], entry["leaves"], entry["outlets"]) for entry in report["trees"]]
+    assert counts == [(5, 4, 4, 3), (7, 6, 3, 2)]
+    for entry, point in zip(report["trees"], points):
+        assert np.array_equal(entry["inlet_point"], point)
+        assert entry["inlet_point_distance"] == pytest.approx(np.linalg.norm(entry["inlet_xyz"] - point))
+        segment = np.flatnonzero((network.segnodname == entry["inlet_node"]).any(axis=1))
+        assert entry["inlet_diameter"] == network.diam[segment[0]]
+    assert report["trees"][1]["inlet_point_distance"] == pytest.approx(np.sqrt(5.0))
+    assert report["trees"][0]["inlet_diameter"] != report["trees"][1]["inlet_diameter"]
+
+
+def test_dropped_trees_count_nowhere() -> None:
+    """A dropped tree with a zero-length edge, radii below the minimum and huge radii changes nothing: the network
+    and the merged, raised and percentile figures equal those of a skeleton without that tree."""
+    y, odd = y_tree([20, 20, 15, 18, 12, 16, 10]), chain([0.5, 0.5, 0.5, 900.0])
+    odd[0][2] = odd[0][1]
+    with_odd = join([y, odd, THREE_OUTLETS], [(0, 0, 0), (0, 1000, 0), (0, 0, 1000)])
+    without = join([y, THREE_OUTLETS], [(0, 0, 0), (0, 0, 1000)])
+    assert convert(*with_odd)[2]["merged_zero_length_edges"] == 0  # the default keeps the largest tree only
+    results = [convert(*data, outlet_rule="murray", inlet_points_xyz=FOREST_INLETS) for data in (with_odd, without)]
+    (first, first_filtered, first_report), (second, second_filtered, second_report) = results
+    assert np.array_equal(first.cnode, second.cnode) and np.array_equal(first.diam, second.diam)
+    assert np.array_equal(first_filtered, second_filtered)
+    for key in ("nodes", "segments", "leaves", "merged_zero_length_edges", "raised_to_minimum"):
+        assert first_report[key] == second_report[key], key
+    for key in ("raw_percentiles", "filtered_percentiles"):
+        assert np.array_equal(first_report[key], second_report[key]), key
+
+
+def test_inlet_point_ties_and_the_snap_distance_edge() -> None:
+    """A point equally far from two leaves of different trees takes the leaf of lower index (here the Y's (0, 30, 0),
+    not the chain's (0, 1000, 0)); a point exactly at the snap distance from its leaf is accepted."""
+    report = convert(*forest(), inlet_points_xyz=[[0.0, 515.0, 0.0]], snap_distance_um=1000.0)[2]
+    assert report["nodes"] == 7 and np.array_equal(report["inlet_xyz"], [0.0, 30.0, 0.0])
+    report = convert(*forest(), inlet_points_xyz=[[-20.0, 0.0, 2.0]], snap_distance_um=2.0)[2]
+    assert report["inlet_point_distance"] == 2.0 and report["nodes"] == 7
+
+
+def test_a_point_in_the_tree_of_any_earlier_point_is_refused() -> None:
+    """Points A, B, A' with A and A' in the same tree are refused even though B lies between them."""
+    points = [[-20.0, 0.0, 0.0], [2.0, 3.0, 1070.0], [30.0, 0.0, 0.0]]
+    with pytest.raises(ValueError, match=r"\[-20.0, 0.0, 0.0\] and \[30.0, 0.0, 0.0\] select leaves of the same tree"):
+        convert(*forest(), inlet_points_xyz=points)
+
+
+def test_chosen_inlets_refuse_a_component_that_is_not_a_tree() -> None:
+    """With inlet points every component must be a tree, not only the largest."""
+    xyz, radius, parent = forest()
+    parent[7] = 8  # the chain's root and its child are each other's parents
+    with pytest.raises(ValueError, match="a connected component is not a tree"):
+        convert(xyz, radius, parent, inlet_points_xyz=FOREST_INLETS)
+
+
+@pytest.mark.parametrize("tree", ["y", "forest", "zero length leaf"])
+def test_choosing_the_default_inlet_gives_the_default_network(tmp_path: Path, tree: str) -> None:
+    """Choosing as inlet point the leaf the default rule picks (the largest tree's leaf of largest x) gives the same
+    network, byte for byte, and the same filtered radii, also when other trees are dropped and when the leaf was merged
+    from a zero-length edge."""
+    data = {"y": y_tree([20, 20, 15, 18, 12, 16, 10]), "forest": forest()}.get(tree)
+    if data is None:
+        data = chain([20.0, 20.0, 20.0, 50.0], spacing=10.0)
+        data[0][3] = data[0][2]
+    written = []
+    for name, extra in (("default", {}), ("chosen", None)):
+        if extra is None:
+            extra = {"inlet_points_xyz": [written[0][2]["inlet_xyz"] + [3.0, -4.0, 0.0]]}
+        network, filtered, report = convert(*data, outlet_rule="murray", **extra)
+        network.to_file(tmp_path / f"{name}.dat")
+        written.append(((tmp_path / f"{name}.dat").read_bytes(), filtered, report))
+    assert written[0][0] == written[1][0] and np.array_equal(written[0][1], written[1][1])
+    for key in ("nodes", "merged_zero_length_edges", "raised_to_minimum", "inlet_flow", "reference_node", "top_shares"):
+        assert written[0][2][key] == written[1][2][key]
+
+
+REAL_SWC = Path("Harvard_Manual_Optic_decimated_1mfaces") / (
+    "Harvard_Manual_Optic_decimated_1mfaces.top3_bodies_skeleton_pruned3.swc"
+)
+REAL_TREE = Path(__file__).parents[1] / "Harvard_Manual_Optic_decimated_1mfaces" / "netflow_largest_tree"
+
+
+@pytest.mark.skipif(not (REAL_TREE.parent / REAL_SWC.name).exists(), reason="the real skeleton is not present")
+def test_default_run_on_the_real_skeleton_writes_the_existing_files_byte_for_byte(tmp_path, monkeypatch) -> None:
+    """Without inlet points the command line writes exactly the files of the existing netflow_largest_tree folder,
+    which the code before inlet points existed wrote from the same skeleton with the defaults."""
+    monkeypatch.chdir(Path(__file__).parents[1])
+    monkeypatch.setattr(sys, "argv", ["swc_to_netflow", str(REAL_SWC), "--output-dir", str(tmp_path / "out")])
+    main()
+    for name in ("Network.dat", "RheolParams.dat", "ContourParams.dat"):
+        assert (tmp_path / "out" / name).read_bytes() == (REAL_TREE / name).read_bytes(), name
+    written, existing = ((folder / "tree.swc").read_text().splitlines() for folder in (tmp_path / "out", REAL_TREE))
+    assert written[1:] == existing[1:]  # the first line names the SWC path as given: its separator follows the OS
+    assert written[0].replace("/", "\\") == existing[0].replace("/", "\\")
+
+
+def test_main_with_chosen_inlets_writes_both_trees(tmp_path, monkeypatch, capsys) -> None:
+    """The command line takes repeated inlet points: tree.swc names them, the flow tolerance is 1e-6 of the smallest
+    inflow, both trees are printed, and the files simulate with each tree's flow conserved."""
+    points = [str(v) for p in FOREST_INLETS for v in ("--inlet-xyz-um", *p.tolist())]
+    out = run_main(tmp_path, monkeypatch, forest(), *NO_FILTER, *points, "--snap-distance-um", "2")
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "nodes 12, segments 10, leaves 7"
+    assert [line.split(":")[0] for line in lines if line.startswith("tree ")] == ["tree 1", "tree 2"]
+    header = (out / "tree.swc").read_text().splitlines()[:2]
+    assert header[0].startswith("# trees with chosen inlets of ") and header[0].endswith(
+        " converted by scripts/swc_to_netflow.py"
+    )
+    assert header[1] == "# inlet points (x y z um, one per tree): 2.0 3.0 1071.0; -19.0 0.0 0.0"
+    network = netflow.Network.from_file(out / "Network.dat")
+    params = netflow.RheolParams.from_file(out / "RheolParams.dat")
+    inflows = network.bcprfl[[0, 4]]
+    assert network.bctyp[[0, 4]].tolist() == [2, 2] and params.qtol == pytest.approx(1e-6 * inflows.min())
+    assert inflows.min() < inflows.max()
+    result = netflow.simulate(network, params, solver="direct")
+    leaving = outflows(result, network.bcnodname)
+    assert (
+        result.converged
+        and leaving[:4].sum() == pytest.approx(0, abs=1e-5)
+        and leaving[4:].sum() == pytest.approx(0, abs=1e-5)
+    )
+
+
+def test_main_with_one_inlet_point_prints_it_and_writes_it_exactly(tmp_path, monkeypatch, capsys) -> None:
+    """One inlet point is printed with its distance, and tree.swc's header gives it back as the same floats."""
+    point = [-20.1, 0.30000000000000004, 1e-7]
+    out = run_main(tmp_path, monkeypatch, forest(), "--inlet-xyz-um", *map(repr, point))
+    printed = [line for line in capsys.readouterr().out.splitlines() if line.startswith("tree ")]
+    assert printed == [f"tree 1: nodes 7, segments 6, leaves 3, inlet point {point} at 0.3 um from its leaf"]
+    header = (out / "tree.swc").read_text().splitlines()[1]
+    assert [float(v) for v in header.split(": ")[1].split()] == point
+
+
+def test_main_passes_the_snap_distance_on(tmp_path, monkeypatch, capsys) -> None:
+    """--snap-distance-um reaches the converter: 2 um refuses a point 2.2 um from its leaf, which the default takes."""
+    with pytest.raises(SystemExit):
+        run_main(tmp_path, monkeypatch, forest(), "--inlet-xyz-um", "-20", "0", "2.2", "--snap-distance-um", "2")
+    assert "more than the snap distance of 2 um" in capsys.readouterr().err
+    assert (run_main(tmp_path, monkeypatch, forest(), "--inlet-xyz-um", "-20", "0", "2.2") / "Network.dat").exists()
+
+
+def test_snap_distance_needs_inlet_points(tmp_path, monkeypatch) -> None:
+    """--snap-distance-um alone is refused, and a point beyond it ends with a one-line error."""
+    with pytest.raises(SystemExit):
+        run_main(tmp_path, monkeypatch, forest(), "--snap-distance-um", "5")
+    with pytest.raises(SystemExit):
+        run_main(tmp_path, monkeypatch, forest(), "--inlet-xyz-um", "0", "0", "500")
+    assert not (tmp_path / "out").exists()
+
+
+def test_consumers_take_a_network_of_two_trees() -> None:
+    """The flow solution of two trees with chosen inlets passes through netflow_to_greens.cut_box (each tree a part
+    with its own inflow and one pressure node of cut_box's choice, flows kept) and oxygen_field.solve (blood enters
+    both trees at the inlet tension), the two consumers that walk the network."""
+    from oxygen_field import solve
+    from scripts.netflow_to_greens import cut_box
+
+    network, _, report = convert(*forest(), outlet_rule="murray", inlet_points_xyz=FOREST_INLETS)
+    flow = simulate_network(network, "direct")
+    low, high = network.cnode.min(axis=0) - 50, network.cnode.max(axis=0) + 50
+    cut, boundary_po2 = cut_box(network, flow, low, high, 25.0, 75.0, 100.0)
+    assert np.allclose(cut.q, flow.network.q) and sorted(boundary_po2.tolist()).count(75.0) == 2
+    assert sorted(cut.bcnodname[boundary_po2 == 75.0].tolist()) == [7, 11]
+    pressure_nodes = cut.bcnodname[cut.bctyp == 0]
+    assert len(pressure_nodes) == 2 and (pressure_nodes <= 7).sum() == 1  # one per tree (the Y has nodes 1 to 7)
+    result = solve(network, flow, spacing=25.0, inlet_po2=75.0, margin=50.0, device="cpu")
+    for entry in report["trees"]:
+        inlet_segment = np.flatnonzero((network.segnodname == entry["inlet_node"]).any(axis=1))[0]
+        assert result.segment_po2[inlet_segment] == pytest.approx(75.0, abs=1.0)
