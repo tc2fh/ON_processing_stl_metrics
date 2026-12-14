@@ -130,12 +130,12 @@ def html_subplot_overlay(selections: list[dict[str, object]]) -> tuple[str, str]
     for selection, position in zip(selections, positions):
         labels.append(
             f'<div class="subplot-info" style="{position}">'
-            f'<strong>Top {selection["percentage"]}% by surface area rank</strong><br>'
-            f'{selection["component_count"]:,} bodies &nbsp; '
-            f'{selection["surface_area_fraction"]:.1%} of total area<br>'
-            f'{selection["skeleton_tree_count"]:,} trees &nbsp; '
-            f'{selection["skeleton_node_count"]:,} nodes &nbsp; '
-            f'{selection["skeleton_length"]:,.0f} length</div>'
+            f"<strong>Top {selection['percentage']}% by surface area rank</strong><br>"
+            f"{selection['component_count']:,} bodies &nbsp; "
+            f"{selection['surface_area_fraction']:.1%} of total area<br>"
+            f"{selection['skeleton_tree_count']:,} trees &nbsp; "
+            f"{selection['skeleton_node_count']:,} nodes &nbsp; "
+            f"{selection['skeleton_length']:,.0f} length</div>"
         )
     style = (
         "<style>.subplot-info{position:fixed;z-index:10;padding:7px 9px;"
@@ -179,22 +179,21 @@ def add_png_subplot_labels(png_path: Path, selections: list[dict[str, object]]) 
         )
         draw.text(
             (x + 10, y + 7),
-            f'Top {selection["percentage"]}% by surface area rank',
+            f"Top {selection['percentage']}% by surface area rank",
             fill="#111111",
             font=title_font,
         )
         draw.text(
             (x + 10, y + title_size + 10),
-            f'{selection["component_count"]:,} bodies    '
-            f'{selection["surface_area_fraction"]:.1%} of total area',
+            f"{selection['component_count']:,} bodies    {selection['surface_area_fraction']:.1%} of total area",
             fill="#111111",
             font=detail_font,
         )
         draw.text(
             (x + 10, y + title_size + detail_size + 15),
-            f'{selection["skeleton_tree_count"]:,} trees    '
-            f'{selection["skeleton_node_count"]:,} nodes    '
-            f'{selection["skeleton_length"]:,.0f} length',
+            f"{selection['skeleton_tree_count']:,} trees    "
+            f"{selection['skeleton_node_count']:,} nodes    "
+            f"{selection['skeleton_length']:,.0f} length",
             fill="#111111",
             font=detail_font,
         )
@@ -322,8 +321,7 @@ def main() -> None:
         selected.save(selected_path, binary=True, recompute_normals=True)
         export_seconds[str(percentage)] = time.perf_counter() - stage
         print(
-            f"Wrote top {percentage}%: {selected_path} "
-            f"({keep_count:,} bodies, {selected.n_cells:,} faces)",
+            f"Wrote top {percentage}%: {selected_path} ({keep_count:,} bodies, {selected.n_cells:,} faces)",
             flush=True,
         )
         if percentage == percentages[-1]:

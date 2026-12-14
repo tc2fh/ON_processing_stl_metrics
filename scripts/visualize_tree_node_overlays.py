@@ -159,7 +159,7 @@ def inject_html_labels(html_path: Path, labels: list[dict[str, str]]) -> None:
     for label, position in zip(labels, positions):
         blocks.append(
             f'<div class="subplot-info" style="{position}">'
-            f'<strong>{label["title"]}</strong><br>'
+            f"<strong>{label['title']}</strong><br>"
             f'<span style="color:{TREE_COLOR}">{label["tree_line"]}</span><br>'
             f'<span style="color:#b85f00">{label["area_line"]}</span></div>'
         )
@@ -361,8 +361,7 @@ def main() -> None:
     }
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     print(
-        f"Skeletonized {len(union_ranks):,} union bodies and {union_mesh.n_cells:,} faces "
-        f"in {skeleton_seconds:.1f}s",
+        f"Skeletonized {len(union_ranks):,} union bodies and {union_mesh.n_cells:,} faces in {skeleton_seconds:.1f}s",
         flush=True,
     )
     print(f"Wrote PNG: {png_path}", flush=True)

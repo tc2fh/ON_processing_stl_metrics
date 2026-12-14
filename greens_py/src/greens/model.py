@@ -506,7 +506,5 @@ def write_network(path: str | Path, network: Network, boundary_po2: np.ndarray) 
         out.append(f"{a['nodname'][i]} " + " ".join(f(v) for v in a["cnode"][i]))
     out += [f"{n} Total number of boundary nodes", "Node Bctype Press/Flow HD PO2"]
     for i in range(n):
-        out.append(
-            f"{a['bcnodname'][i]} {a['bctyp'][i]} {f(a['bcprfl'][i])} {f(a['bchd'][i])} {f(boundary_po2[i])}"
-        )
+        out.append(f"{a['bcnodname'][i]} {a['bctyp'][i]} {f(a['bcprfl'][i])} {f(a['bchd'][i])} {f(boundary_po2[i])}")
     Path(path).write_text("\n".join(out) + "\n", encoding="latin-1", newline="\n")

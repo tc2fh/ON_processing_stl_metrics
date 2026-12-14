@@ -32,10 +32,18 @@ PARITY_FILES = [
     "network.exelem",
     "SegPress.ps",
 ]
-NETWORK_ARRAYS = (
-    ["segname", "segtyp", "segnodname", "diam", "nodname", "cnode", "bcnodname", "bctyp", "bcprfl", "bchd"]
-    + ["nodsegm", "q", "hd"]
-)
+NETWORK_ARRAYS = [
+    "segname",
+    "segtyp",
+    "segnodname",
+    "diam",
+    "nodname",
+    "cnode",
+    "bcnodname",
+    "bctyp",
+    "bcprfl",
+    "bchd",
+] + ["nodsegm", "q", "hd"]
 CONSTANT_PARAMS = netflow.RheolParams(varyviscosity=False, phaseseparation=False, constvisc=3.0)
 
 
@@ -134,13 +142,24 @@ def _junction_network(order: str, spur: bool) -> netflow.Network:
     number = {letter: i + 1 for i, letter in enumerate(order)}
     segments = [("A", "J", 20.0), ("J", "B", 15.0), ("J", "C", 12.0)] + ([("J", "S", 40.0)] if spur else [])
     return netflow.Network(
-        title="junction", box=(1.0, 1.0, 1.0), grid=(1, 1, 1), lb=1.0, maxl=1.0, nodsegm=4,
-        segname=np.arange(len(segments)) + 1, segtyp=np.full(len(segments), 5),
+        title="junction",
+        box=(1.0, 1.0, 1.0),
+        grid=(1, 1, 1),
+        lb=1.0,
+        maxl=1.0,
+        nodsegm=4,
+        segname=np.arange(len(segments)) + 1,
+        segtyp=np.full(len(segments), 5),
         segnodname=np.array([[number[a], number[b]] for a, b, _ in segments]),
-        diam=np.array([d for *_, d in segments]), q=np.zeros(len(segments)), hd=np.full(len(segments), 0.45),
-        nodname=np.arange(len(order)) + 1, cnode=np.array([xyz[letter] for letter in order], dtype=float),
-        bcnodname=np.array([number[letter] for letter in "ABC"]), bctyp=np.zeros(3, dtype=int),
-        bcprfl=np.array([60.0, 20.0, 25.0]), bchd=np.full(3, 0.45),
+        diam=np.array([d for *_, d in segments]),
+        q=np.zeros(len(segments)),
+        hd=np.full(len(segments), 0.45),
+        nodname=np.arange(len(order)) + 1,
+        cnode=np.array([xyz[letter] for letter in order], dtype=float),
+        bcnodname=np.array([number[letter] for letter in "ABC"]),
+        bctyp=np.zeros(3, dtype=int),
+        bcprfl=np.array([60.0, 20.0, 25.0]),
+        bchd=np.full(3, 0.45),
     )
 
 
@@ -210,11 +229,13 @@ def _lattice_network(size: int, seed: int) -> netflow.Network:
     idx = np.arange(size**3).reshape(size, size, size)
     pts = np.stack(np.meshgrid(*[np.arange(size) * 80.0] * 3, indexing="ij"), -1).reshape(-1, 3)
     pts = pts + rng.normal(0, 10, (size**3, 3))
-    edges = np.concatenate([
-        np.stack([idx[:-1].ravel(), idx[1:].ravel()], 1),
-        np.stack([idx[:, :-1].ravel(), idx[:, 1:].ravel()], 1),
-        np.stack([idx[:, :, :-1].ravel(), idx[:, :, 1:].ravel()], 1),
-    ])
+    edges = np.concatenate(
+        [
+            np.stack([idx[:-1].ravel(), idx[1:].ravel()], 1),
+            np.stack([idx[:, :-1].ravel(), idx[:, 1:].ravel()], 1),
+            np.stack([idx[:, :, :-1].ravel(), idx[:, :, 1:].ravel()], 1),
+        ]
+    )
     edges = edges[rng.random(len(edges)) < 0.75]
     inlet, outlet = idx[0].ravel()[::3], idx[-1].ravel()[::3]
     stubs = np.concatenate([inlet, outlet])
@@ -223,11 +244,24 @@ def _lattice_network(size: int, seed: int) -> netflow.Network:
     pts = np.concatenate([pts, pts[stubs] + np.where(is_inlet[:, None], [-60.0, 0, 0], [60.0, 0, 0])])
     edges = np.concatenate([edges, np.stack([new, stubs], 1)])
     return netflow.Network(
-        title="lattice", box=(1.0, 1.0, 1.0), grid=(1, 1, 1), lb=1.0, maxl=1.0, nodsegm=7,
-        segname=np.arange(len(edges)) + 1, segtyp=np.full(len(edges), 5), segnodname=edges + 1,
-        diam=rng.uniform(5, 20, len(edges)), q=np.zeros(len(edges)), hd=np.full(len(edges), 0.4),
-        nodname=np.arange(len(pts)) + 1, cnode=pts, bcnodname=new + 1, bctyp=np.zeros(len(new), dtype=int),
-        bcprfl=np.where(is_inlet, 60.0, 20.0), bchd=np.full(len(new), 0.45),
+        title="lattice",
+        box=(1.0, 1.0, 1.0),
+        grid=(1, 1, 1),
+        lb=1.0,
+        maxl=1.0,
+        nodsegm=7,
+        segname=np.arange(len(edges)) + 1,
+        segtyp=np.full(len(edges), 5),
+        segnodname=edges + 1,
+        diam=rng.uniform(5, 20, len(edges)),
+        q=np.zeros(len(edges)),
+        hd=np.full(len(edges), 0.4),
+        nodname=np.arange(len(pts)) + 1,
+        cnode=pts,
+        bcnodname=new + 1,
+        bctyp=np.zeros(len(new), dtype=int),
+        bcprfl=np.where(is_inlet, 60.0, 20.0),
+        bchd=np.full(len(new), 0.45),
     )
 
 
@@ -244,11 +278,24 @@ def _blob_network(with_blob: bool) -> netflow.Network:
     nodes = 6 if with_blob else 3
     xyz = np.array([[0, 0, 0], [100, 0, 0], [200, 50, 0], [100, 100, 0], [150, 150, 0], [50, 150, 0]], float)
     return netflow.Network(
-        title="blob", box=(1.0, 1.0, 1.0), grid=(1, 1, 1), lb=1.0, maxl=1.0, nodsegm=3,
-        segname=np.arange(len(segs)) + 1, segtyp=np.full(len(segs), 5), segnodname=np.array(segs),
-        diam=np.full(len(segs), 12.0), q=np.zeros(len(segs)), hd=np.full(len(segs), 0.4),
-        nodname=np.arange(nodes) + 1, cnode=xyz[:nodes], bcnodname=np.array([1, 3]), bctyp=np.array([0, 0]),
-        bcprfl=np.array([60.0, 20.0]), bchd=np.array([0.45, 0.45]),
+        title="blob",
+        box=(1.0, 1.0, 1.0),
+        grid=(1, 1, 1),
+        lb=1.0,
+        maxl=1.0,
+        nodsegm=3,
+        segname=np.arange(len(segs)) + 1,
+        segtyp=np.full(len(segs), 5),
+        segnodname=np.array(segs),
+        diam=np.full(len(segs), 12.0),
+        q=np.zeros(len(segs)),
+        hd=np.full(len(segs), 0.4),
+        nodname=np.arange(nodes) + 1,
+        cnode=xyz[:nodes],
+        bcnodname=np.array([1, 3]),
+        bctyp=np.array([0, 0]),
+        bcprfl=np.array([60.0, 20.0]),
+        bchd=np.array([0.45, 0.45]),
     )
 
 
@@ -461,7 +508,10 @@ def test_dead_end_removal_is_repeated_and_leaves_boundary_branches_alone() -> No
     """A dead-end chain is removed from its tip inwards; a branch ending in a boundary node is kept."""
     network = _y_network()
     network.bcnodname, network.bctyp, network.bcprfl, network.bchd = (
-        network.bcnodname[:2], network.bctyp[:2], network.bcprfl[:2], network.bchd[:2]
+        network.bcnodname[:2],
+        network.bctyp[:2],
+        network.bcprfl[:2],
+        network.bchd[:2],
     )
     network.nodname = np.append(network.nodname, 5)
     network.cnode = np.vstack([network.cnode, [200.0, -160.0, 0.0]])
@@ -747,8 +797,14 @@ def test_derived_arrays_are_read_only_and_integer_arrays_reject_non_finite_value
     """set_array refuses arrays computed by analyzenet or putrank and non-finite integer input."""
     netflow.simulate(_y_network())
     n = nf.get_scalars()
-    for name, routine in (("ista", "analyzenet"), ("nodtyp", "analyzenet"), ("bcnod", "analyzenet"),
-                          ("nodrank", "putrank"), ("nk", "putrank"), ("nodseg", "analyzenet")):
+    for name, routine in (
+        ("ista", "analyzenet"),
+        ("nodtyp", "analyzenet"),
+        ("bcnod", "analyzenet"),
+        ("nodrank", "putrank"),
+        ("nk", "putrank"),
+        ("nodseg", "analyzenet"),
+    ):
         with pytest.raises(ValueError, match=routine):
             nf.set_array(name, np.zeros(n["nseg"]))
     with pytest.raises(ValueError, match="finite integer"):
@@ -922,11 +978,24 @@ def test_pipeline_routines_work_on_a_simulated_network(tmp_path: Path) -> None:
     nf.picturenetwork(np.arange(4.0), np.array([1.0, 2.0, 3.0]), "Current/pic.ps")
     nf.write_exnode_header("head.exnode")
     nf.write_exelem_header("head.exelem")
-    for name in ("hist.out", "hist.out.ps", "Current/network.exnode", "Current/network.exelem", "Current/pic.ps",
-                 "head.exnode", "head.exelem"):
+    for name in (
+        "hist.out",
+        "hist.out.ps",
+        "Current/network.exnode",
+        "Current/network.exelem",
+        "Current/pic.ps",
+        "head.exnode",
+        "head.exelem",
+    ):
         assert (tmp_path / name).stat().st_size > 0, name
-    assert nf.stage() == {"params": True, "contour_plane": True, "network": True, "arrays": True,
-                          "topology": True, "ranked": True}
+    assert nf.stage() == {
+        "params": True,
+        "contour_plane": True,
+        "network": True,
+        "arrays": True,
+        "topology": True,
+        "ranked": True,
+    }
     assert {"q", "nodpress", "ista", "segnodname", "cnode"} <= set(nf.array_names())
     with pytest.raises(ValueError, match="read-only"):
         nf.set_scalar("nseg", 5)
@@ -937,8 +1006,20 @@ def test_pipeline_routines_work_on_a_simulated_network(tmp_path: Path) -> None:
 def test_ordering_errors_raise_runtime_error() -> None:
     """Routines called before the state they need exists raise RuntimeError."""
     nf.reset()
-    for routine in (nf.solve, nf.putrank, nf.dishem, nf.dishem_generalized, nf.analyzeresults, nf.picturenetwork,
-                    nf.cmgui, nf.writeflow, nf.analyzenet, nf.flowtest, nf.setuparrays1, lambda: nf.viscor(10.0, 0.4)):
+    for routine in (
+        nf.solve,
+        nf.putrank,
+        nf.dishem,
+        nf.dishem_generalized,
+        nf.analyzeresults,
+        nf.picturenetwork,
+        nf.cmgui,
+        nf.writeflow,
+        nf.analyzenet,
+        nf.flowtest,
+        nf.setuparrays1,
+        lambda: nf.viscor(10.0, 0.4),
+    ):
         with pytest.raises(RuntimeError):
             routine()
     _load(_y_network())
@@ -1037,24 +1118,41 @@ def test_repeated_simulations_remove_the_same_marginal_segments() -> None:
     rungs = 25
     top, bottom = np.arange(1, rungs + 1), np.arange(rungs + 1, 2 * rungs + 1)
     stubs = np.array([2 * rungs + 1, 2 * rungs + 2])
-    segs = np.concatenate([
-        np.stack([top[:-1], top[1:]], 1),
-        np.stack([bottom[:-1], bottom[1:]], 1),
-        np.stack([top, bottom], 1),
-        [[stubs[0], top[0]], [stubs[1], bottom[-1]]],
-    ])
+    segs = np.concatenate(
+        [
+            np.stack([top[:-1], top[1:]], 1),
+            np.stack([bottom[:-1], bottom[1:]], 1),
+            np.stack([top, bottom], 1),
+            [[stubs[0], top[0]], [stubs[1], bottom[-1]]],
+        ]
+    )
     x = np.arange(rungs) * 100.0
-    coords = np.concatenate([
-        np.stack([x, np.zeros(rungs), np.zeros(rungs)], 1),
-        np.stack([x, np.full(rungs, 100.0), np.zeros(rungs)], 1),
-        [[-100.0, 0.0, 0.0], [x[-1] + 100.0, 100.0, 0.0]],
-    ])
+    coords = np.concatenate(
+        [
+            np.stack([x, np.zeros(rungs), np.zeros(rungs)], 1),
+            np.stack([x, np.full(rungs, 100.0), np.zeros(rungs)], 1),
+            [[-100.0, 0.0, 0.0], [x[-1] + 100.0, 100.0, 0.0]],
+        ]
+    )
     network = netflow.Network(
-        title="ladder", box=(1.0, 1.0, 1.0), grid=(1, 1, 1), lb=1.0, maxl=1.0, nodsegm=3,
-        segname=np.arange(len(segs)) + 1, segtyp=np.full(len(segs), 5), segnodname=segs,
-        diam=np.full(len(segs), 10.0), q=np.zeros(len(segs)), hd=np.full(len(segs), 0.4),
-        nodname=np.arange(len(coords)) + 1, cnode=coords, bcnodname=stubs, bctyp=np.zeros(2, dtype=int),
-        bcprfl=np.array([60.0, 20.0]), bchd=np.full(2, 0.45),
+        title="ladder",
+        box=(1.0, 1.0, 1.0),
+        grid=(1, 1, 1),
+        lb=1.0,
+        maxl=1.0,
+        nodsegm=3,
+        segname=np.arange(len(segs)) + 1,
+        segtyp=np.full(len(segs), 5),
+        segnodname=segs,
+        diam=np.full(len(segs), 10.0),
+        q=np.zeros(len(segs)),
+        hd=np.full(len(segs), 0.4),
+        nodname=np.arange(len(coords)) + 1,
+        cnode=coords,
+        bcnodname=stubs,
+        bctyp=np.zeros(2, dtype=int),
+        bcprfl=np.array([60.0, 20.0]),
+        bchd=np.full(2, 0.45),
     )
     results = [netflow.simulate(network) for _ in range(10)]
     for other in results[1:]:
@@ -1095,11 +1193,23 @@ def _long_chain(nodes: int, nodsegm: int) -> netflow.Network:
     """
     names = np.arange(1, nodes + 1)
     return netflow.Network(
-        title="long chain", box=(1.0, 1.0, 1.0), grid=(1, 1, 1), lb=1.0, maxl=1.0, nodsegm=nodsegm,
-        segname=names[:-1], segtyp=np.full(nodes - 1, 5), segnodname=np.stack([names[:-1], names[1:]], axis=1),
-        diam=np.full(nodes - 1, 10.0), q=np.zeros(nodes - 1), hd=np.full(nodes - 1, 0.4), nodname=names,
+        title="long chain",
+        box=(1.0, 1.0, 1.0),
+        grid=(1, 1, 1),
+        lb=1.0,
+        maxl=1.0,
+        nodsegm=nodsegm,
+        segname=names[:-1],
+        segtyp=np.full(nodes - 1, 5),
+        segnodname=np.stack([names[:-1], names[1:]], axis=1),
+        diam=np.full(nodes - 1, 10.0),
+        q=np.zeros(nodes - 1),
+        hd=np.full(nodes - 1, 0.4),
+        nodname=names,
         cnode=np.stack([names * 50.0, np.zeros(nodes), np.zeros(nodes)], axis=1),
-        bcnodname=np.array([1, nodes]), bctyp=np.zeros(2, dtype=int), bcprfl=np.array([60.0, 20.0]),
+        bcnodname=np.array([1, nodes]),
+        bctyp=np.zeros(2, dtype=int),
+        bcprfl=np.array([60.0, 20.0]),
         bchd=np.full(2, 0.4),
     )
 

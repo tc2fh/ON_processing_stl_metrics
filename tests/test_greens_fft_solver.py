@@ -213,9 +213,7 @@ def box_problem(size: float, spacing: float, factor: float = 0.1) -> tuple:
     return network, po2, params, resistance, GreensProblem(network, po2, params, resistance)
 
 
-@pytest.mark.parametrize(
-    ("inlets", "scale"), [((100.0, 100.0), 1.0), ((100.0, 60.0), 1.0), ((100.0, 60.0), 10.0)]
-)
+@pytest.mark.parametrize(("inlets", "scale"), [((100.0, 100.0), 1.0), ((100.0, 60.0), 1.0), ((100.0, 60.0), 10.0)])
 def test_problem_and_solver_reproduce_greens_simulate_on_a_branched_network(
     inlets: tuple[float, float], scale: float
 ) -> None:
@@ -382,9 +380,7 @@ def test_empty_or_out_of_lattice_tissue_is_a_value_error() -> None:
             GreensProblem(network, po2, params, resistance, bad)
 
 
-def diamond(
-    grid: tuple[int, int, int] = (8, 8, 4), flows: tuple[float, ...] = (1.0, 0.5, 0.5, 0.5, 0.5, 1.0)
-) -> tuple:
+def diamond(grid: tuple[int, int, int] = (8, 8, 4), flows: tuple[float, ...] = (1.0, 0.5, 0.5, 0.5, 0.5, 1.0)) -> tuple:
     """Build the six segment network of docs/greens_audit.md: one vessel that splits in two, which merge again.
 
     Args:
@@ -523,7 +519,9 @@ def test_an_empty_resistance_table_means_no_wall_resistance() -> None:
     params = dataclasses.replace(greens.SoluteParams(), errfac=1e-6)
     reference, solution, problem = assert_solver_matches_upstream(*diamond(), params, greens.Resistance((), ()))
     assert not problem.gamma.any() and not np.asarray(reference.gamma1).any()
-    assert reference.pmeant == pytest.approx(39.6871, abs=1e-3) and solution.pt.mean() == pytest.approx(39.6871, abs=2e-3)
+    assert reference.pmeant == pytest.approx(39.6871, abs=1e-3) and solution.pt.mean() == pytest.approx(
+        39.6871, abs=2e-3
+    )
 
 
 def test_every_tissue_sum_runs_on_the_requested_device_with_one_convolver(monkeypatch: pytest.MonkeyPatch) -> None:

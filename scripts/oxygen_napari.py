@@ -611,9 +611,7 @@ class OxygenPanel(QScrollArea):
         status.setToolTip("")
         status.setText(f"{what}... {seconds} s")
 
-    def finish(
-        self, status: TextLabel, outcome: object, error: str, tooltip: str, show: Callable[[Any], None]
-    ) -> None:
+    def finish(self, status: TextLabel, outcome: object, error: str, tooltip: str, show: Callable[[Any], None]) -> None:
         """Report how a solver run ended in its status line: show the outcome, the error or the cancellation.
 
         Args:

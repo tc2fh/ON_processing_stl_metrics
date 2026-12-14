@@ -438,7 +438,10 @@ def diamond() -> tuple:
     )
     segs = [[0, 1], [1, 2], [1, 3], [2, 4], [3, 4], [1, 5]]
     return make_vessels(
-        pts, segs, [14.0, 10.0, 8.0, 10.0, 8.0, 8.0], [3.0, 1.2, 1.0, 1.2, 1.0, 0.8],
+        pts,
+        segs,
+        [14.0, 10.0, 8.0, 10.0, 8.0, 8.0],
+        [3.0, 1.2, 1.0, 1.2, 1.0, 0.8],
         [1.18 / 3.0, 0.3, 0.5, 0.3, 0.5, 0.4],
     )
 
@@ -504,7 +507,9 @@ def test_a_tip_outside_the_grid_has_no_territory_does_not_block_convergence_and_
     assert r.tip_po2_venous[0] == r.tip_po2_in[0] and r.capillary_uptake == 0.0
     assert any("outside the grid" in w for w in r.warnings)
     net, fr = make_vessels(
-        [[0.0, 0.0, 0.0], [0.0, 0.0, 100.0], list(far), [60.0, 0.0, 120.0]], [[0, 1], [1, 2], [1, 3]], 8.0,
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 100.0], list(far), [60.0, 0.0, 120.0]],
+        [[0, 1], [1, 2], [1, 3]],
+        8.0,
         [1.0, 0.5, 0.5],
     )
     r = solve(net, fr, capillary=CapillaryParams(shape=shape, perfusion=14.0), **kw)
@@ -527,7 +532,11 @@ def piece_case(z: float, p_in: float, p_cell: float) -> tuple[BloodPass, np.ndar
     bp = BloodPass(blood, np.array([0]), np.array([1]), np.array([1.0e5]), np.array([0.45]), np.array([1]), 75.0)
     g = z * 1.0e5 * float(blood.slope(p_in, 0.45))
     sol = solve_ivp(
-        lambda _, p: -g * (p - p_cell) / (1.0e5 * blood.slope(p, 0.45)), [0.0, 1.0], [p_in], rtol=1e-11, atol=1e-12,
+        lambda _, p: -g * (p - p_cell) / (1.0e5 * blood.slope(p, 0.45)),
+        [0.0, 1.0],
+        [p_in],
+        rtol=1e-11,
+        atol=1e-12,
         method="LSODA",
     )
     return bp, np.array([g]), 1.0e5 * float(blood.content(p_in, 0.45) - blood.content(sol.y[0, -1], 0.45)), 1.0e5
@@ -584,7 +593,11 @@ def pair_setup(z: float, n_cells: int = 6) -> tuple:
             Uptake (U).
         """
         sol = solve_ivp(
-            lambda _, p: -g_c * (p - p_c) / (q_c * blood.slope(p, 0.4)), [0.0, 1.0], [p_tip], rtol=1e-11, atol=1e-12,
+            lambda _, p: -g_c * (p - p_c) / (q_c * blood.slope(p, 0.4)),
+            [0.0, 1.0],
+            [p_tip],
+            rtol=1e-11,
+            atol=1e-12,
             method="LSODA",
         )
         return q_c * float(blood.content(p_tip, 0.4) - blood.content(sol.y[0, -1], 0.4))
@@ -753,7 +766,12 @@ def test_territories_of_fewer_than_eight_cells_are_warned_about() -> None:
     counted)."""
     net, fr = make_vessels([[0.0, 0.0, 0.0], [0.0, 0.0, 100.0]], [[0, 1]], 8.0, 0.05)
     r = solve(
-        net, fr, NERVE, spacing=H, box=((-125.0,) * 2 + (-50.0,), (125.0,) * 2 + (150.0,)), device="cpu",
+        net,
+        fr,
+        NERVE,
+        spacing=H,
+        box=((-125.0,) * 2 + (-50.0,), (125.0,) * 2 + (150.0,)),
+        device="cpu",
         capillary=CapillaryParams(),
     )
     assert r.tip_cells.tolist() == [3] and any("fewer than 8 cells" in w for w in r.warnings)
@@ -916,9 +934,7 @@ def test_tips_are_matched_by_node_whatever_their_order_and_checked_by_position()
     inlet = reference_from(terr, node_pos)
     inlet.node = np.array([1, 2, 3, 4, 0])  # node 0 is the inlet of the star
     bp4, pos4 = star(pos[:4], terr.flow[:4] / FLOW_TO_UM3_PER_S)
-    _, idle, messages = cap.given_territories(
-        inlet, CapillaryParams(), bp4, pos4, nolumen, np.zeros(3), SHAPE, H
-    )
+    _, idle, messages = cap.given_territories(inlet, CapillaryParams(), bp4, pos4, nolumen, np.zeros(3), SHAPE, H)
     assert len(idle) == terr.held[4] and any("[0] are inlets" in m for m in messages)
     balls = build(CapillaryParams(shape="balls"), pos, wanted, np.zeros(SHAPE, bool), SHAPE)
     assert (np.bincount(balls.owner[balls.owner >= 0], minlength=5) != balls.held).any()

@@ -116,13 +116,9 @@ class GreensProblem:
         first = np.concatenate([[0], np.cumsum(npoint)])
         self.seg = np.repeat(np.arange(len(npoint)), npoint)
         k = np.arange(first[-1]) - first[self.seg]
-        self.ax = (
-            start[self.seg] + scos[self.seg] * (self.ds[self.seg] * (k + 0.5))[:, None]
-        )
+        self.ax = start[self.seg] + scos[self.seg] * (self.ds[self.seg] * (k + 0.5))[:, None]
         self.first = first
-        self.by_segment = sparse.csr_matrix(
-            (np.ones(len(self.seg)), (self.seg, np.arange(len(self.seg))))
-        )
+        self.by_segment = sparse.csr_matrix((np.ones(len(self.seg)), (self.seg, np.arange(len(self.seg)))))
         self.q, self.qq = q, np.abs(q)
         self.hd, self.diam = (
             np.asarray(network.hd, dtype=np.float64)[self.flowing],
@@ -148,34 +144,20 @@ class GreensProblem:
         )
         # Tissue lattice.
         box, grid = network.box, network.grid
-        self.axes = tuple(
-            (np.arange(1, m + 1) - 0.5) * (a / m) for a, m in zip(box, grid)
-        )
-        self.axes = tuple(
-            np.asarray(a, dtype=np.float32).astype(np.float64) for a in self.axes
-        )
+        self.axes = tuple((np.arange(1, m + 1) - 0.5) * (a / m) for a, m in zip(box, grid))
+        self.axes = tuple(np.asarray(a, dtype=np.float32).astype(np.float64) for a in self.axes)
         self.vol = float(np.prod(box)) / float(np.prod(grid))
-        self.req = float(
-            f32(np.power(f32(self.vol) * f32(0.75) / f32(np.pi), f32(0.333333)))
-        )
+        self.req = float(f32(np.power(f32(self.vol) * f32(0.75) / f32(np.pi), f32(0.333333))))
         self.shape = tuple(grid)
         self._convolvers: dict[tuple[str, str], TissueConvolver] = {}
-        self.tisspoints = (
-            self._hull(network, start, end)
-            if tisspoints is None
-            else np.asarray(tisspoints)
-        )
+        self.tisspoints = self._hull(network, start, end) if tisspoints is None else np.asarray(tisspoints)
         if self.tisspoints.ndim != 2 or len(self.tisspoints) == 0 or self.tisspoints.shape[1] != 3:
             raise ValueError("the tissue domain is empty (tisspoints must be an (n, 3) index array with n >= 1)")
         if (self.tisspoints < 0).any() or (self.tisspoints >= self.shape).any():
             raise ValueError("tisspoints has an index outside the lattice")
         flat = np.ravel_multi_index(self.tisspoints.T, self.shape)
-        self.full_box = len(flat) == int(np.prod(self.shape)) and bool(
-            (flat == np.arange(len(flat))).all()
-        )
-        self.tissue_xyz = np.column_stack(
-            [self.axes[a][self.tisspoints[:, a]] for a in range(3)]
-        )
+        self.full_box = len(flat) == int(np.prod(self.shape)) and bool((flat == np.arange(len(flat))).all())
+        self.tissue_xyz = np.column_stack([self.axes[a][self.tisspoints[:, a]] for a in range(3)])
         # Vessel-vessel matrix (dense, upstream form).
         r = self.diam / 2.0
         ds_i, r_i = self.ds[self.seg], r[self.seg]
@@ -184,21 +166,12 @@ class GreensProblem:
         for lo in range(0, nnv, 1024):  # row blocks keep the temporaries small
             rows = slice(lo, lo + 1024)
             d = np.sqrt(((self.ax[rows, None, :] - self.ax[None, :, :]) ** 2).sum(2))
-            near = d < np.maximum(
-                np.sqrt(ds_i[rows] * r_i[rows])[:, None], np.sqrt(ds_i * r_i)[None, :]
-            )
+            near = d < np.maximum(np.sqrt(ds_i[rows] * r_i[rows])[:, None], np.sqrt(ds_i * r_i)[None, :])
             dsmax = np.maximum(ds_i[rows, None], ds_i[None, :])
             rmax = np.maximum(r_i[rows, None], r_i[None, :])
             dd = np.where(self.seg[rows, None] != self.seg[None, :], rmax, d)
             gvar = 0.6 * np.exp(-0.45 * dsmax / rmax)
-            near_value = (
-                (
-                    1.298 / (1.0 + 0.297 * dsmax**0.838 / rmax**0.838)
-                    - gvar * (dd / rmax) ** 2
-                )
-                * FAC
-                / rmax
-            )
+            near_value = (1.298 / (1.0 + 0.297 * dsmax**0.838 / rmax**0.838) - gvar * (dd / rmax) ** 2) * FAC / rmax
             d[d == 0.0] = 1.0
             self.gvv[rows] = np.where(near, near_value, FAC / d)
 
@@ -231,9 +204,7 @@ class GreensProblem:
         is_inflow = outdeg[bcnod] == 1
         self.inflow_node = bcnod[is_inflow]
         self.node_po2 = np.zeros(nnod)
-        self.node_po2[self.inflow_node] = np.asarray(boundary_po2, dtype=np.float64)[
-            is_inflow
-        ]
+        self.node_po2[self.inflow_node] = np.asarray(boundary_po2, dtype=np.float64)[is_inflow]
         remaining = np.bincount(down, minlength=nnod)
         frontier, levels = self.inflow_node, []
         while len(frontier):
@@ -250,9 +221,7 @@ class GreensProblem:
             nxt = np.unique(down[outs])
             frontier = nxt[remaining[nxt] == 0]
         if sum(len(lv[0]) for lv in levels) != len(up):
-            raise ValueError(
-                "the flow network has a closed loop or a segment that no inflow reaches"
-            )
+            raise ValueError("the flow network has a closed loop or a segment that no inflow reaches")
         self.levels = levels
 
     def _hull(self, network, start: np.ndarray, end: np.ndarray) -> np.ndarray:
@@ -317,9 +286,7 @@ class GreensProblem:
             return a.reshape(-1, *[1] * (v.ndim - 1))
 
         vectors = [qv] if dqv is None else [qv, dqv]
-        slots = [
-            v[self.point_of_slot] for v in vectors
-        ]  # source strengths in flow order, contiguous per segment
+        slots = [v[self.point_of_slot] for v in vectors]  # source strengths in flow order, contiguous per segment
         segsum = [self.by_segment @ v for v in slots]
         c_in = [np.zeros((len(flux), *v.shape[1:])) for v in vectors]
         c_out = [np.zeros_like(c) for c in c_in]
@@ -332,14 +299,10 @@ class GreensProblem:
                 pb = blood.po2(mixed[0] / n_in, h_in / n_in)
                 p_up = pb[up_row]
                 if dqv is not None:
-                    dpb = (
-                        mixed[1] / wide(n_in * blood.slope(pb, h_in / n_in), vectors[1])
-                    )[up_row]
+                    dpb = (mixed[1] / wide(n_in * blood.slope(pb, h_in / n_in), vectors[1]))[up_row]
             c_in[0][outs] = blood.content(p_up, self.hd[outs]) * flux[outs]
             if dqv is not None and depth:
-                c_in[1][outs] = dpb * wide(
-                    blood.slope(p_up, self.hd[outs]) * flux[outs], vectors[1]
-                )
+                c_in[1][outs] = dpb * wide(blood.slope(p_up, self.hd[outs]) * flux[outs], vectors[1])
             for c, o, sm in zip(c_in, c_out, segsum):
                 o[outs] = c[outs] - sm[outs]
         result = []
@@ -359,9 +322,7 @@ class GreensProblem:
             fraction: Factor on the target maximum consumption; 1.0 restores the target.
         """
         m0, *rest = self.target_params.tissparam
-        self.params = dataclasses.replace(
-            self.target_params, tissparam=(m0 * fraction, *rest)
-        )
+        self.params = dataclasses.replace(self.target_params, tissparam=(m0 * fraction, *rest))
 
     def slopes(self, pt: np.ndarray) -> np.ndarray:
         """Reaction slope vol * |dM/dp| per tissue point (flux unit per mmHg), zero where p < 0.
@@ -373,9 +334,7 @@ class GreensProblem:
             Slopes, same shape as pt.
         """
         m0, pcr = self.params.tissparam[0], self.params.tissparam[1]
-        return np.where(
-            pt >= 0.0, self.vol * m0 * pcr / (np.maximum(pt, 0.0) + pcr) ** 2, 0.0
-        )
+        return np.where(pt >= 0.0, self.vol * m0 * pcr / (np.maximum(pt, 0.0) + pcr) ** 2, 0.0)
 
     def consumption(self, p: np.ndarray) -> np.ndarray:
         """Tissue source strength vol * M(p) with upstream's Michaelis-Menten rate (zero for p < 0).
@@ -389,9 +348,7 @@ class GreensProblem:
         m0, pcr = self.params.tissparam[0], self.params.tissparam[1]
         return np.where(p >= 0.0, -m0 * self.vol * p / (np.maximum(p, 0.0) + pcr), 0.0)
 
-    def tissue_potential(
-        self, qt: np.ndarray, dtype: str = "float64", device: str = "cpu"
-    ) -> np.ndarray:
+    def tissue_potential(self, qt: np.ndarray, dtype: str = "float64", device: str = "cpu") -> np.ndarray:
         """Tissue-tissue sum (before division by diff) at the tissue points, by the padded FFT.
 
         Args:
@@ -445,9 +402,7 @@ class GreensProblem:
             for x in (self.ax[low] - half, self.ax[low] + half)
         ]
 
-    def residual(
-        self, qv: np.ndarray, qt: np.ndarray, g0: float, device: str = "cpu"
-    ) -> dict[str, np.ndarray]:
+    def residual(self, qv: np.ndarray, qt: np.ndarray, g0: float, device: str = "cpu") -> dict[str, np.ndarray]:
         """Residual of upstream's equations at (qv, qt, g0).
 
         Args:
@@ -462,14 +417,9 @@ class GreensProblem:
             both ends of low-flow points).
         """
         diff, blood, seg = self.params.diff * 1e8, self.blood, self.seg
-        pvt = (
-            point_source_potential(self.ax, self.tissue_xyz, qt, self.req, device)
-            / diff
-        )
+        pvt = point_source_potential(self.ax, self.tissue_xyz, qt, self.req, device) / diff
         pv = blood.po2(self.march(qv), self.hd[seg])
-        vessel = (
-            pv - g0 - pvt - self.gvv @ qv / diff - self.gamma[seg] / self.ds[seg] * qv
-        )
+        vessel = pv - g0 - pvt - self.gvv @ qv / diff - self.gamma[seg] / self.ds[seg] * qv
         low = self.lowflow[seg]
         ends = [g0 + f for f in self._ends(qt, qv, device)]
         if low.any():
@@ -515,9 +465,7 @@ class GreensProblem:
         jvv[nnv, nnv] = 0.0
         return scipy.linalg.lu_factor(jvv)
 
-    def linearize(
-        self, qv: np.ndarray, qt: np.ndarray, g0: float, device: str = "cpu", lu=None
-    ) -> dict:
+    def linearize(self, qv: np.ndarray, qt: np.ndarray, g0: float, device: str = "cpu", lu=None) -> dict:
         """State, exact Jacobian ingredients and block preconditioner at (qv, qt, g0).
 
         The preconditioner pieces are the dense LU of the vessel block bordered by the g0 row and column (low-flow
@@ -543,11 +491,7 @@ class GreensProblem:
         # lambda^2 = D alpha / |M'|.
         slope = (kt[kt > 0].mean() / self.vol) if (kt > 0).any() else 0.0
         decay = np.sqrt(self.params.diff / slope) * 1e4 if slope > 0 else None
-        screen = (
-            None
-            if decay is None
-            else TissueConvolver(self.axes, self.req, "float64", device, decay)
-        )
+        screen = None if decay is None else TissueConvolver(self.axes, self.req, "float64", device, decay)
         return {
             "res": res,
             "kt": kt,
@@ -580,8 +524,7 @@ class GreensProblem:
         vessel = (
             dpv
             - dg0
-            - point_source_potential(self.ax, self.tissue_xyz, dqt, self.req, device)
-            / diff
+            - point_source_potential(self.ax, self.tissue_xyz, dqt, self.req, device) / diff
             - self.gvv @ dqv / diff
             - self.gamma[seg] / self.ds[seg] * dqv
         )
@@ -626,10 +569,7 @@ class GreensProblem:
 
         sol = vessel_solve(rv, rg)
         dqv, dg0 = sol[:nnv], sol[nnv]
-        dptv = (
-            point_source_potential(self.tissue_xyz, self.ax, dqv, self.req, device)
-            / diff
-        )
+        dptv = point_source_potential(self.tissue_xyz, self.ax, dqv, self.req, device) / diff
         rest = rt - lin["kt"] * (dg0 + dptv)
         kt, screen = lin["kt"], lin["screen"]
         size = len(rest)
@@ -664,10 +604,7 @@ class GreensProblem:
             restart=20,
             maxiter=1,
         )
-        back = (
-            point_source_potential(self.ax, self.tissue_xyz, dqt, self.req, device)
-            / diff
-        )
+        back = point_source_potential(self.ax, self.tissue_xyz, dqt, self.req, device) / diff
         low = self.lowflow[self.seg]
         sol = vessel_solve(rv + np.where(low, 0.0, back), rg - dqt.sum())
         return sol[:nnv], dqt, sol[nnv]

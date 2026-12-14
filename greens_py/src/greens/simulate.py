@@ -197,9 +197,7 @@ def _validate(a: dict, boundary_po2: np.ndarray) -> None:
         raise ValueError("boundary_po2 must not be negative")
 
 
-def _expected(
-    a: dict, params: SoluteParams, nresis: int, use_gpu: int, contour: dict, vary: dict, post: dict
-) -> dict:
+def _expected(a: dict, params: SoluteParams, nresis: int, use_gpu: int, contour: dict, vary: dict, post: dict) -> dict:
     """List the numbers the extension must find again in what upstream's input() read.
 
     Args:

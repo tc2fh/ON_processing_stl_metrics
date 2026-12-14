@@ -215,7 +215,9 @@ def test_capillary_run_saves_the_tip_arrays_and_the_split_statistics(runs: dict[
     assert abs(extraction - (s["inflow"] - s["outflow"]) / s["inflow"]) > 1e-3
 
 
-def test_advected_run_saves_the_blood_tension_and_its_statistics(runs: dict[str, Path], tree: Path, tmp_path: Path) -> None:
+def test_advected_run_saves_the_blood_tension_and_its_statistics(
+    runs: dict[str, Path], tree: Path, tmp_path: Path
+) -> None:
     """With --capillary --advected the run saves `capillary_po2` (finite exactly in the territory cells), records
     advected in the capillary parameters and writes "capillary_blood": the statistics of that field over its finite
     cells, "capillary_flow": the quality of the flow solve, and the "capillary" timing; the run without --advected has
@@ -239,7 +241,9 @@ def test_advected_run_saves_the_blood_tension_and_its_statistics(runs: dict[str,
     assert abs(s["mass_balance_error"]) < 2e-3 and s["capillary_uptake"] > 0
     quality = s["capillary_flow"]
     assert set(quality) == {"residual", "deviation", "unfed", "levels"} and quality["residual"] <= 1e-12
-    assert quality["deviation"] < 1e-6 and quality["unfed"] >= 0 and quality["levels"] > 1 and "capillary" in s["timings"]
+    assert (
+        quality["deviation"] < 1e-6 and quality["unfed"] >= 0 and quality["levels"] > 1 and "capillary" in s["timings"]
+    )
     plain = owt.load(runs["cap"])
     assert "capillary_po2" not in plain and "capillary_blood" not in plain["summary"]
     assert "capillary_flow" not in plain["summary"] and "capillary" not in plain["summary"]["timings"]
@@ -487,8 +491,12 @@ def test_compare_with_no_common_consuming_cell_reports_zero_cells(
     cells = owt.compare(runs["h"], empty)["cells"]
     assert cells == {"kind": "same", "count": 0, "mean_abs": None, "rms": None, "max_abs": None, "mean_signed": None}
     assert "0 common consuming cells" in capsys.readouterr().out
-    assert owt.compare(runs["h"], fabricate(runs["h2"], tmp_path / "e2.npz", tissue=np.zeros_like(
-        owt.load(runs["h2"])["tissue"])))["cells"]["count"] == 0  # blocks with no fine consuming cell
+    assert (
+        owt.compare(
+            runs["h"], fabricate(runs["h2"], tmp_path / "e2.npz", tissue=np.zeros_like(owt.load(runs["h2"])["tissue"]))
+        )["cells"]["count"]
+        == 0
+    )  # blocks with no fine consuming cell
 
 
 def test_compare_same_grid_with_and_without_capillaries(runs: dict[str, Path]) -> None:
@@ -552,9 +560,7 @@ def test_compare_of_different_grids_skips_the_cells(runs: dict[str, Path], tree:
     assert r["cells"] is None and r["segments"]["count"] == 7
 
 
-def test_compare_rejects_unusable_pairs(
-    runs: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture
-) -> None:
+def test_compare_rejects_unusable_pairs(runs: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
     """Different trees, no common flowing segment, a finer A, a missing file and solve options next to --compare are
     reported as clear errors.
 
@@ -804,9 +810,7 @@ def test_the_territory_statistic_follows_the_reference_cells_that_are_tissue(
     assert run["summary"]["territories_from"]["not_tissue"] == 5
 
 
-def test_the_recomputed_conductance_follows_density_diffusion_and_empty_tips(
-    tree: Path, tmp_path: Path
-) -> None:
+def test_the_recomputed_conductance_follows_density_diffusion_and_empty_tips(tree: Path, tmp_path: Path) -> None:
     """A reference file without `tip_conductance` gets k_L rho_L V_i from its own JSON: for a run with another length
     density, maximum consumption and Michaelis constant it equals the stored value; with another tissue diffusion in the
     JSON it equals the independent computation with that diffusion; a tip without cells gets 0.

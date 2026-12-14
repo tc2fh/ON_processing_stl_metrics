@@ -176,7 +176,9 @@ def main() -> None:
     parser.add_argument("--clip-normal", type=parse_vector, default=(1.0, 0.0, 0.0))
     parser.add_argument("--clip-origin", type=parse_vector)
     parser.add_argument("--invert-clip", action="store_true")
-    parser.add_argument("--max-tets", type=int, default=80000, help="Maximum tets to render after clipping; 0 disables sampling.")
+    parser.add_argument(
+        "--max-tets", type=int, default=80000, help="Maximum tets to render after clipping; 0 disables sampling."
+    )
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--wall-opacity", type=float, default=0.18)
     parser.add_argument("--tet-opacity", type=float, default=0.32)

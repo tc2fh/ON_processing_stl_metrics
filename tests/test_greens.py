@@ -268,6 +268,7 @@ def test_defaults_equal_the_shipped_files() -> None:
 def _as_float32(obj: object) -> object:
     """Return a copy of a dataclass with every float (also inside tuples) rounded to float32, which is what the
     files hold and upstream reads."""
+
     def round32(value):
         if isinstance(value, tuple):
             return tuple(round32(v) for v in value)

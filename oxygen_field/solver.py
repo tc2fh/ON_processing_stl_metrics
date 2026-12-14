@@ -417,9 +417,7 @@ def solve(
 
     d_alpha = params.diff * DIFF_TO_UNIT  # U / (um mmHg)
     cp = wall_resistance(resistance, diam)
-    cpl = build_exchange(
-        start, end, diam, cp, node_from, node_to, origin, shape, h, switch_factor, max_length, d_alpha
-    )
+    cpl = build_exchange(start, end, diam, cp, node_from, node_to, origin, shape, h, switch_factor, max_length, d_alpha)
     npiece = len(cpl.piece_segment)
     blood = Blood(params)
     bp = BloodPass(blood, node_from, node_to, flow, hd, cpl.segment_pieces, inlet_po2)

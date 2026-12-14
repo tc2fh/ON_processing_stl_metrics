@@ -740,7 +740,10 @@ def test_the_estimate_follows_the_device_combo(make_viewer, monkeypatch) -> None
         oxygen_napari, "estimate_seconds", lambda start, end, points, device: devices.append(device) or 1.0
     )
     for index in range(panel.device.count()):
-        panel.device.setCurrentIndex(index)
+        if index == panel.device.currentIndex():
+            panel.update_region()  # choosing the chosen device changes nothing (the only case without a GPU)
+        else:
+            panel.device.setCurrentIndex(index)
         assert devices[-1] == panel.device.currentText()
         assert f"on the {panel.device.currentText()}" in panel.region.text()
     assert "cpu" in devices

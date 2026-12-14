@@ -252,8 +252,7 @@ def territories(
         """
         axes = [np.arange(lo[a], hi[a] + 1) for a in range(3)]
         d2 = sum(
-            (((origin[a] + (axes[a] + 0.5) * h - pos[i, a]) ** 2).reshape(np.roll([-1, 1, 1], a)))
-            for a in range(3)
+            (((origin[a] + (axes[a] + 0.5) * h - pos[i, a]) ** 2).reshape(np.roll([-1, 1, 1], a))) for a in range(3)
         )
         in_grid = [(axes[a] >= 0) & (axes[a] <= last[a]) for a in range(3)]
         ok = in_grid[0][:, None, None] & in_grid[1][None, :, None] & in_grid[2][None, None, :]
@@ -315,8 +314,18 @@ def territories(
     owner[cell[::-1]] = tip[::-1]  # the lowest tip index is written last
     g = params.conductance(resistance, d_alpha) * rho * volume
     return Territories(
-        node, flow, hd, count, volume, wanted, held, np.where(held > 0, g, 0.0), tip, cell,
-        owner.reshape(shape), inside,
+        node,
+        flow,
+        hd,
+        count,
+        volume,
+        wanted,
+        held,
+        np.where(held > 0, g, 0.0),
+        tip,
+        cell,
+        owner.reshape(shape),
+        inside,
     )
 
 

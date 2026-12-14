@@ -76,8 +76,7 @@ def main() -> None:
     else:
         target_reduction = 1.0 - (args.target_faces / mesh.n_cells)
         print(
-            f"Decimating to about {args.target_faces:,} faces "
-            f"({target_reduction:.4%} reduction)...",
+            f"Decimating to about {args.target_faces:,} faces ({target_reduction:.4%} reduction)...",
             flush=True,
         )
         reduced = mesh.decimate(

@@ -127,7 +127,11 @@ def tissue_stats(po2: np.ndarray, mask: np.ndarray, spacing: float) -> dict:
 
 
 def region_statistics(
-    result: FieldResult, labels: np.ndarray, scales: np.ndarray, m0: float, d_alpha: float,
+    result: FieldResult,
+    labels: np.ndarray,
+    scales: np.ndarray,
+    m0: float,
+    d_alpha: float,
     rim: np.ndarray | None = None,
 ) -> dict:
     """Per-region statistics of a solve with nerve regions (see the module docstring).
@@ -403,8 +407,11 @@ def run(args: argparse.Namespace) -> dict:
             has_rim = "rim_excluded" in file.files
             source = {k: str(file[k]) for k in file.files if k.startswith("sha256_")}
         source |= {
-            "file": Path(args.regions).resolve(), "sha256": hashlib.sha256(Path(args.regions).read_bytes()).hexdigest(),
-            "nerve_low": low + args.margin, "nerve_high": high - args.margin, "box_widened": widened,
+            "file": Path(args.regions).resolve(),
+            "sha256": hashlib.sha256(Path(args.regions).read_bytes()).hexdigest(),
+            "nerve_low": low + args.margin,
+            "nerve_high": high - args.margin,
+            "box_widened": widened,
         }
         scale = scales[labels]
         args.territory_block = args.territory_block or "nerve"
@@ -700,12 +707,16 @@ def main(argv: list[str] | None = None) -> dict:
         parser.error("give either OUT.npz to solve or --compare A.npz B.npz")
     if args.compare and any(t.startswith("-") and t != "--compare" for t in tokens):
         parser.error("--compare takes no other options")
-    if not args.compare and args.regions is None and any(
-        v is not None for v in (args.sheath_scale, args.gap_scale, args.territory_block)
+    if (
+        not args.compare
+        and args.regions is None
+        and any(v is not None for v in (args.sheath_scale, args.gap_scale, args.territory_block))
     ):
         parser.error("--sheath-scale, --gap-scale and --territory-block need --regions")
-    if not args.compare and not args.capillary and (
-        args.advected or args.territories_from or any(getattr(args, k) is not None for k in CAPILLARY_OPTIONS)
+    if (
+        not args.compare
+        and not args.capillary
+        and (args.advected or args.territories_from or any(getattr(args, k) is not None for k in CAPILLARY_OPTIONS))
     ):
         parser.error(
             "--perfusion, --length-density, --shape, --sizing, --advected and --territories-from need --capillary"
