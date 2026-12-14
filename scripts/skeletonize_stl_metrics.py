@@ -24,12 +24,14 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection
 import numpy as np
 import pandas as pd
 import pyvista as pv
-import skeletor as sk
 import trimesh
+from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection
+from skeletor.post.radiusextraction import get_radius_knn, get_radius_ray
+
+import skeletor as sk
 
 _PYVISTA_SCREENSHOT_AVAILABLE: bool | None = None
 DISTANCE_UNIT = "um"
@@ -45,15 +47,16 @@ def default_output_path(input_path: Path, suffix: str) -> Path:
 
 
 def load_trimesh(path: Path) -> trimesh.Trimesh:
-    loaded = trimesh.load_mesh(path, process=True)
-    if isinstance(loaded, trimesh.Scene):
-        meshes = [geom for geom in loaded.geometry.values() if isinstance(geom, trimesh.Trimesh)]
-        if not meshes:
-            raise ValueError(f"No triangle meshes found in {path}")
-        loaded = trimesh.util.concatenate(meshes)
-    if not isinstance(loaded, trimesh.Trimesh):
-        raise TypeError(f"Expected a Trimesh from {path}, got {type(loaded).__name__}")
-    return loaded
+    """Read and merge an STL with VTK, then wrap its indexed arrays for Skeletor."""
+    loaded = pv.read(path, progress_bar=True)
+    surface = loaded if isinstance(loaded, pv.PolyData) else loaded.extract_surface()
+    if not surface.is_all_triangles:
+        surface = surface.triangulate(progress_bar=True)
+    return trimesh.Trimesh(
+        vertices=np.asarray(surface.points),
+        faces=np.asarray(surface.regular_faces),
+        process=False,
+    )
 
 
 def pyvista_mesh(mesh: trimesh.Trimesh) -> pv.PolyData:
@@ -72,16 +75,22 @@ def skeletonize_mesh(
     radius_method: str,
     n_rays: int,
     cleanup: bool,
+    mesh_fix: bool,
 ) -> sk.skeletonize.base.Skeleton:
-    fixed = sk.pre.fix_mesh(mesh, remove_disconnected=False, inplace=False)
+    fixed = (
+        sk.pre.fix_mesh(mesh, remove_disconnected=False, inplace=False)
+        if mesh_fix
+        else mesh
+    )
     skel = sk.skeletonize.by_wavefront(fixed, waves=waves, step_size=step_size)
     if cleanup:
         skel = sk.post.clean_up(skel, mesh=fixed, inplace=False)
 
     if radius_method == "ray":
-        sk.post.radii(skel, mesh=mesh, method="ray", n_rays=n_rays, fallback="knn")
+        radius = get_radius_ray(skel.swc, mesh=fixed, n_rays=n_rays, fallback="knn")
     else:
-        sk.post.radii(skel, mesh=mesh, method="knn")
+        radius = get_radius_knn(skel.vertices, mesh=fixed)
+    skel.swc["radius"] = radius
 
     return skel
 
@@ -734,11 +743,13 @@ def save_summary_figure(
             linewidth=1.2,
             linestyle="--",
             alpha=0.85,
-            label="1.2 x axis mean",
+            label="1.2 × corresponding-axis mean",
             zorder=3,
         )
         ax.set_title(f"Median Local Tortuosity at {plane_names[axis]} Planes")
         ax.set_xlabel(f"distance along {axis} ({DISTANCE_UNIT})")
+    shared_tortuosity_upper = max(high_tortuosity_thresholds.values())
+    ax_tortuosity_x.set_ylim(1.0, shared_tortuosity_upper)
     ax_tortuosity_x.set_ylabel("local tortuosity")
     ax_tortuosity_y.legend(loc="upper right", frameon=False, fontsize=8)
 
@@ -753,10 +764,94 @@ def save_summary_figure(
         for axis in ("x", "y", "z")
     )
     ax_high_tortuosity.set_title(
-        "High-Tortuosity Interval Boxes: median > 1.2 x corresponding axis mean\n"
+        "High-Tortuosity Interval Boxes: median > 1.2 × corresponding-axis mean\n"
         f"Thresholds: {threshold_text}; {high_tortuosity_box_count} boxes"
     )
     ax_high_tortuosity.set_axis_off()
+
+    figure_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(figure_path, dpi=180)
+    plt.close(fig)
+
+
+def save_metrics_only_figure(
+    metrics_by_axis: dict[str, pd.DataFrame],
+    high_tortuosity_thresholds: dict[str, float],
+    figure_path: Path,
+) -> None:
+    """Save the five quantitative plots without any 3D mesh renders."""
+    metrics = metrics_by_axis["x"]
+    fig = plt.figure(figsize=(15, 8.5), constrained_layout=True)
+    grid = fig.add_gridspec(2, 6, height_ratios=(1.0, 1.0))
+    ax_branches = fig.add_subplot(grid[0, :3])
+    ax_area = fig.add_subplot(grid[0, 3:])
+    ax_tortuosity_x = fig.add_subplot(grid[1, :2])
+    ax_tortuosity_y = fig.add_subplot(grid[1, 2:4], sharey=ax_tortuosity_x)
+    ax_tortuosity_z = fig.add_subplot(grid[1, 4:], sharey=ax_tortuosity_x)
+
+    ax_branches.plot(
+        metrics["x_position_um"],
+        metrics["branch_crossings"],
+        color="#2f6f9f",
+        linewidth=1.8,
+    )
+    ax_branches.set_title("Skeleton Crossings at YZ Planes")
+    ax_branches.set_ylabel("crossings")
+
+    ax_area.plot(
+        metrics["x_position_um"],
+        metrics["summed_lumen_area_um2"],
+        color="#7b4ea3",
+        linewidth=1.8,
+    )
+    ax_area.set_title("Summed Circular Lumen Area at YZ Planes")
+    ax_area.set_ylabel(f"summed lumen area ({AREA_UNIT})")
+
+    plane_names = {"x": "YZ", "y": "XZ", "z": "XY"}
+    colors = {"x": "#b3541e", "y": "#34865f", "z": "#4169a1"}
+    tortuosity_axes = {
+        "x": ax_tortuosity_x,
+        "y": ax_tortuosity_y,
+        "z": ax_tortuosity_z,
+    }
+    for axis, ax in tortuosity_axes.items():
+        axis_metrics = metrics_by_axis[axis]
+        position_column = f"{axis}_position_um"
+        ax.fill_between(
+            axis_metrics[position_column],
+            axis_metrics["tortuosity_q25"],
+            axis_metrics["tortuosity_q75"],
+            color=colors[axis],
+            alpha=0.2,
+            linewidth=0,
+            label="25th-75th percentile",
+        )
+        ax.plot(
+            axis_metrics[position_column],
+            axis_metrics["median_local_tortuosity"],
+            color="#252525",
+            linewidth=2.2,
+            solid_capstyle="round",
+            label="median",
+        )
+        ax.axhline(
+            high_tortuosity_thresholds[axis],
+            color=colors[axis],
+            linewidth=1.2,
+            linestyle="--",
+            alpha=0.85,
+            label="1.2 × corresponding-axis mean",
+        )
+        ax.set_title(f"Median Local Tortuosity at {plane_names[axis]} Planes")
+        ax.set_xlabel(f"distance along {axis} ({DISTANCE_UNIT})")
+
+    ax_tortuosity_x.set_ylim(1.0, max(high_tortuosity_thresholds.values()))
+    ax_tortuosity_x.set_ylabel("local tortuosity")
+    ax_tortuosity_y.legend(loc="upper right", frameon=False, fontsize=8)
+    for ax in (ax_branches, ax_area, *tortuosity_axes.values()):
+        ax.grid(True, color="#dddddd", linewidth=0.6)
+    for ax in (ax_branches, ax_area):
+        ax.set_xlabel(f"distance along x ({DISTANCE_UNIT})")
 
     figure_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(figure_path, dpi=180)
@@ -801,6 +896,16 @@ def parse_args() -> argparse.Namespace:
         help="Degree-2 skeleton nodes to include on each side of a crossing edge for local tortuosity.",
     )
     parser.add_argument("--show-viewer", action="store_true")
+    parser.add_argument(
+        "--plots-only",
+        action="store_true",
+        help="save only quantitative plots, without mesh or skeleton render panels",
+    )
+    parser.add_argument(
+        "--no-mesh-fix",
+        action="store_true",
+        help="skip redundant Trimesh repair when the VTK-loaded STL is already clean",
+    )
     parser.add_argument("--no-cleanup", action="store_true", help="Skip skeletor post-processing cleanup.")
     return parser.parse_args()
 
@@ -820,7 +925,8 @@ def main() -> None:
         raise ValueError("--tortuosity-window-nodes must be at least 0")
 
     input_path = args.input
-    figure_path = args.figure or default_output_path(input_path, ".skeleton_metrics.png")
+    figure_suffix = ".skeleton_metrics.plots_only.png" if args.plots_only else ".skeleton_metrics.png"
+    figure_path = args.figure or default_output_path(input_path, figure_suffix)
     csv_path = args.csv or default_output_path(input_path, ".skeleton_metrics.csv")
 
     mesh = load_trimesh(input_path)
@@ -833,6 +939,7 @@ def main() -> None:
         radius_method=args.radius_method,
         n_rays=args.n_rays,
         cleanup=not args.no_cleanup,
+        mesh_fix=not args.no_mesh_fix,
     )
     print(f"Skeleton: {len(skel.vertices):,} nodes, {len(skel.edges):,} edges")
 
@@ -845,10 +952,6 @@ def main() -> None:
         metrics_by_axis,
         mesh_bounds=np.asarray(mesh.bounds, dtype=float),
     )
-    tortuosity_points_by_axis = {
-        axis: plane_tortuosity_points(samples, metrics=metrics_by_axis[axis], axis=axis)
-        for axis in ("x", "y", "z")
-    }
     metrics = metrics_by_axis["x"]
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     metrics[
@@ -862,36 +965,52 @@ def main() -> None:
     ].to_csv(csv_path, index=False)
     print(f"Wrote metrics CSV: {csv_path}")
 
-    use_pyvista_screenshots = pyvista_screenshot_available()
-    if not use_pyvista_screenshots:
-        print("PyVista off-screen screenshots are unavailable; using Matplotlib reference renders.")
-
-    mesh_image = reference_screenshot(mesh, skel=None, edge_to_branch=edge_to_branch, use_pyvista=use_pyvista_screenshots)
-    overlay_image = reference_screenshot(mesh, skel=skel, edge_to_branch=edge_to_branch, use_pyvista=use_pyvista_screenshots)
-    high_tortuosity_image = reference_screenshot(
-        mesh,
-        skel=skel,
-        edge_to_branch=edge_to_branch,
-        use_pyvista=use_pyvista_screenshots,
-        window_size=(1500, 520),
-        highlight_boxes=highlight_boxes,
-    )
     interval_counts = ", ".join(f"{axis}={len(intervals_by_axis[axis])}" for axis in ("x", "y", "z"))
     threshold_summary = ", ".join(
         f"{axis} mean={tortuosity_means[axis]:.4f}, threshold={tortuosity_thresholds[axis]:.4f}"
         for axis in ("x", "y", "z")
     )
     print(f"High-tortuosity {threshold_summary}; intervals: {interval_counts}; boxes: {len(highlight_boxes)}")
-    save_summary_figure(
-        metrics_by_axis,
-        tortuosity_points_by_axis,
-        mesh_image,
-        overlay_image,
-        high_tortuosity_image,
-        tortuosity_thresholds,
-        len(highlight_boxes),
-        figure_path,
-    )
+    if args.plots_only:
+        save_metrics_only_figure(metrics_by_axis, tortuosity_thresholds, figure_path)
+    else:
+        tortuosity_points_by_axis = {
+            axis: plane_tortuosity_points(samples, metrics=metrics_by_axis[axis], axis=axis)
+            for axis in ("x", "y", "z")
+        }
+        use_pyvista_screenshots = pyvista_screenshot_available()
+        if not use_pyvista_screenshots:
+            print("PyVista off-screen screenshots are unavailable; using Matplotlib reference renders.")
+        mesh_image = reference_screenshot(
+            mesh,
+            skel=None,
+            edge_to_branch=edge_to_branch,
+            use_pyvista=use_pyvista_screenshots,
+        )
+        overlay_image = reference_screenshot(
+            mesh,
+            skel=skel,
+            edge_to_branch=edge_to_branch,
+            use_pyvista=use_pyvista_screenshots,
+        )
+        high_tortuosity_image = reference_screenshot(
+            mesh,
+            skel=skel,
+            edge_to_branch=edge_to_branch,
+            use_pyvista=use_pyvista_screenshots,
+            window_size=(1500, 520),
+            highlight_boxes=highlight_boxes,
+        )
+        save_summary_figure(
+            metrics_by_axis,
+            tortuosity_points_by_axis,
+            mesh_image,
+            overlay_image,
+            high_tortuosity_image,
+            tortuosity_thresholds,
+            len(highlight_boxes),
+            figure_path,
+        )
     print(f"Wrote summary figure: {figure_path}")
 
     if args.show_viewer:

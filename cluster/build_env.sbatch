@@ -4,16 +4,16 @@
 # synced sources. Records every version in the log. Safe to repeat (the environment is recreated).
 # Runs on a gpu-mig slice by the owner's rule although the build needs no GPU (that QOS allows at most 4 CPUs and 68 GB per job).
 # Usage: bash cluster/remote.sh sbatch cluster/build_env.sbatch
-#SBATCH -A bii_dsc_community
+# Account and log file: cluster/remote.sh passes them to sbatch from cluster/config.sh. Submitted another way, the
+# job is charged to your default account and its log (slurm-<job id>.out) lands in the snapshot folder.
 #SBATCH -p gpu-mig
 #SBATCH --gres=gpu:1g.24gb:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --time=01:00:00
 #SBATCH -J o2_build_env
-#SBATCH --output=/scratch/tc2fh/LivingEyeSSH/oxygen_solvers/logs/%x-%j.out
 set -euxo pipefail
-CLUSTER_SKIP_VENV=1 source /scratch/tc2fh/LivingEyeSSH/oxygen_solvers/repo/cluster/common.sh
+CLUSTER_SKIP_VENV=1 source "$SLURM_SUBMIT_DIR/cluster/common.sh"
 
 # GPU architectures of the two target GPUs (B200 = 100, RTX Pro 6000 Blackwell = 120); greens' own default list
 # ends at 120 and has no sm_100 code.

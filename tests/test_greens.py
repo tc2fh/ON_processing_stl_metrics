@@ -122,7 +122,7 @@ def _same(left: greens.OxygenResult, right: greens.OxygenResult) -> bool:
     return True
 
 
-def _run_original(exe: Path, case: Path, timeout: int = 600, env: dict | None = None) -> None:
+def _run_original(exe: Path, case: Path, timeout: int = 600, env: dict | None = None) -> str:
     """Run an executable built from upstream's own files in a case folder.
 
     The Windows branch of upstream main() does not create Current/; its Linux branch needs BCparams.dat (which the
@@ -133,12 +133,16 @@ def _run_original(exe: Path, case: Path, timeout: int = 600, env: dict | None = 
         case: Folder holding the input files (also the working directory).
         timeout: Seconds to wait.
         env: Environment of the process, or None for the current one.
+
+    Returns:
+        What the program printed (its warnings are printed, not written to GreensLog.txt).
     """
     (case / "Current").mkdir(exist_ok=True)
     if sys.platform == "linux":
         (case / "BCparams.dat").touch()
-    subprocess.run([str(exe)], cwd=case, check=True, timeout=timeout, capture_output=True, env=env)
+    done = subprocess.run([str(exe)], cwd=case, check=True, timeout=timeout, capture_output=True, env=env)
     (case / "Current" / "BCparams.dat").unlink(missing_ok=True)
+    return done.stdout.decode(errors="replace")
 
 
 @pytest.fixture(scope="module")
@@ -1022,8 +1026,15 @@ def test_run_main_matches_the_original_on_more_cases(reference_exe: Path, tmp_pa
     ref = cases["ref"]
     if variant.endswith("hand_written"):
         (ref / "network.dat").rename(ref / "Network.dat")  # the original program reads only Network.dat
-    _run_original(reference_exe, ref)
+    printed = _run_original(reference_exe, ref)
     result = greens.run_main(cases["py"], echo=False)
+    if variant == "lu_and_g0method2" and result.converged and "levels not converged" in printed:
+        pytest.skip(
+            "the original program does not converge with g0method 2 under this compiler: greens.cpp line 728 uses "
+            "the FMIN macro twice in one expression, which is undefined (seen with GCC 14 on Linux; the package "
+            "replaces the macros, see src/cpp/shim.h, and test_g0method_2_reaches_the_solution_of_g0method_1 "
+            "checks its result)"
+        )
     expected = {p.name for p in (ref / "Current").iterdir() if p.name != "GreensLog.txt"}
     assert {p.name for p in (cases["py"] / "Current").iterdir() if p.name != "GreensLog.txt"} == expected
     assert len(expected) > 10 and result.log
@@ -1090,6 +1101,35 @@ def test_gpu_agrees_with_cpu_to_solver_tolerance() -> None:
     assert np.abs(gpu.pv - cpu.pv).max() < 0.2
     assert gpu.qvsum == pytest.approx(-gpu.qtsum, rel=5e-3)
     assert gpu.pmeant == pytest.approx(cpu.pmeant, abs=0.05)
+
+
+def test_g0method_2_reaches_the_solution_of_g0method_1() -> None:
+    """The two ways of updating g0 solve the same equations, so on the CPU they converge to the same field (measured:
+    g0 7.6e-5 mmHg apart, tissue 5.8e-4, blood 8.8e-5). Upstream's g0method 2 uses the FMIN macro twice in one
+    expression (greens.cpp line 728), which is undefined: built with GCC it ended at g0 = 3.3 instead of 34.7 mmHg
+    without converging, until src/cpp/shim.h replaced the macros by functions. This guards that replacement."""
+    net, po2 = _network()
+    one = greens.simulate(net, po2, greens.SoluteParams(g0method=1, linmethod=2, errfac=1e-6))
+    two = greens.simulate(net, po2, greens.SoluteParams(g0method=2, linmethod=2, errfac=1e-6))
+    assert one.converged and two.converged
+    assert abs(two.g0 - one.g0) < 5e-3
+    assert np.abs(two.pt - one.pt).max() < 5e-3 and np.abs(two.pv - one.pv).max() < 5e-3
+
+
+@needs_gpu
+def test_gpu_bicgstab_with_g0method_2_solves_the_system_lu_solves() -> None:
+    """With g0method 2 upstream hands the GPU BiCGSTAB nnv + 1 unknowns for a system of nnv (greens.cpp lines 490
+    and 500). Row and column nnv + 1 are inside the allocations and zero here (the runtime zero-fills them; upstream
+    leaves them uninitialized), so the extra unknown stays 0 and the solution is that of the nnv system: the same as
+    the LU solve of the same GPU run to float32 rounding (measured 7.6e-6 mmHg). This guards that zero filling."""
+    net, po2 = _network()
+    params = greens.SoluteParams(g0method=2, errfac=1e-6)
+    lu = greens.simulate(net, po2, dataclasses.replace(params, linmethod=2), device="gpu")
+    bicgstab = greens.simulate(net, po2, dataclasses.replace(params, linmethod=3), device="gpu")
+    assert lu.converged and bicgstab.converged and bicgstab.iterations == lu.iterations
+    assert not any("BICGSTB" in warning for warning in bicgstab.warnings)
+    assert np.abs(bicgstab.pt - lu.pt).max() < 1e-4 and np.abs(bicgstab.pv - lu.pv).max() < 1e-4
+    assert abs(bicgstab.g0 - lu.g0) < 1e-4
 
 
 @needs_gpu
@@ -1384,6 +1424,17 @@ def test_repeated_gpu_runs_release_device_memory() -> None:
         pytest.skip("nvidia-smi is not available to read the GPU memory")
 
     def used_mib() -> int:
+        """GPU memory in use (MiB): this process's own where the driver lists it, else the whole device's."""
+        apps = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            check=False,  # a driver without this query falls through to the device figure
+        ).stdout
+        for line in apps.splitlines():
+            pid, _, used = line.partition(",")
+            if pid.strip() == str(os.getpid()) and used.strip().isdigit():
+                return int(used)
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
             capture_output=True,
@@ -1401,8 +1452,9 @@ def test_repeated_gpu_runs_release_device_memory() -> None:
         greens.simulate(net, po2, device="gpu")
         with pytest.raises(ValueError):
             greens.simulate(dataclasses.replace(net, cnode=net.cnode + 5000.0), po2, device="gpu")
-    # a leaked run would add about 530 MiB (4 runs: 2 GiB); other programs on a shared GPU add a few hundred MiB of
-    # noise
+    # a leaked run would add about 530 MiB (4 runs: 2 GiB). The device-wide figure (Windows does not report one per
+    # process) includes other programs: a few hundred MiB of noise on a workstation, and gigabytes on a cluster card
+    # shared with other jobs, which is why the process's own figure is used where it exists
     assert used_mib() - before < 1000
 
 

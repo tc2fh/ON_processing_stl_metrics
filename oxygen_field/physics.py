@@ -136,13 +136,16 @@ class Blood:
 
 def wall_resistance(resistance: Resistance, diameter: np.ndarray) -> np.ndarray:
     """Intravascular resistance K of each vessel (upstream gamma1): linear interpolation in diameter, held at the
-    first and last table values outside the table.
+    first and last table values outside the table. An empty table means no wall resistance, as upstream's
+    nresis = 0 does (greens.cpp: gamma1 stays 0).
 
     Args:
-        resistance: The table (diameters in um, K in mmHg um s / um3 O2); it must have at least one entry.
+        resistance: The table (diameters in um, K in mmHg um s / um3 O2), possibly empty.
         diameter: Vessel diameters (um).
 
     Returns:
-        K per vessel in mmHg um s / um3 O2 (U per um per mmHg is 1/K).
+        K per vessel in mmHg um s / um3 O2 (U per um per mmHg is 1/K); zeros for an empty table.
     """
+    if len(resistance.diameter) == 0:
+        return np.zeros(np.shape(diameter))
     return np.interp(diameter, resistance.diameter, resistance.resistance)

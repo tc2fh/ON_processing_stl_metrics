@@ -123,3 +123,41 @@ No optic nerve capillary density or capillary length was found in the literature
 Capillary coupling: per-cell blood balance now (Model items 4 and 5), and a short spec for an advected capillary field
 (capillary blood oxygen carried cell to cell by a Darcy flow from the tips) to decide on later:
 `docs/capillary_advected_field_spec.md`.
+
+## Territories from a reference run (2026-12-14)
+Territories are sized by the tip flow, so two runs of one tree with different flows (another inlet pressure, regulated
+diameters) supply different tissue volumes and their tensions cannot be compared (docs/autoregulation_spec.md, 7.6).
+For such comparisons every run takes the territories of one reference run (the control state):
+- `solve(..., reference_territories=ReferenceTerritories(...))` and the runner option `--territories-from REF.npz`
+  (needs `--capillary`; the grid is the reference's grid, as with `--box-like`). The building step (7 minutes at 50 um,
+  2 hours at 25 um on the two-body network) is skipped.
+- Tips are matched by node. Every tip keeps the cells and the conductance G_i = k_L rho_L V_i of the reference; the
+  flow, the hematocrit and the entering tension are the run's own. `tip_volume` and `tip_conductance` are the
+  reference's, `tip_flow` and `tip_capillaries` the run's. The runner takes the capillary parameters and the shape from
+  the reference's .json (`--perfusion`, `--length-density`, `--shape` and `--sizing` are refused with
+  `--territories-from`, since they would have no effect).
+- The reference saves `tip_position`. A run checks that its tips lie where the reference's tips of the same nodes lie
+  (within a hundredth of a cell), else the node order differs and the run stops; a reference without positions (runs
+  before 2026-12-14) is accepted with a warning that the order could not be checked.
+- Reference cells that are lumen (or blocked) in the run drop out of their territory; the weights of the remaining cells
+  are renormalised (1 / held), G_i stays, and the warning counts the cells.
+- A tip of the run that the reference does not have is an error naming the nodes; so is a reference tip through which
+  blood flows in the run (it is no tip there). A reference tip with no flow in the run (closed vessel), or one that is
+  an inlet there, has no compartment: its non-lumen cells still consume oxygen, get no capillary blood, and a warning
+  names the tip and which of the two it is.
+- Another grid (origin, shape, spacing) than the reference's is an error. The reference must have the shape "grown":
+  the runner refuses a "balls" run, and `solve` refuses territories whose cell counts show an overlap.
+- A run made with `--territories-from` cannot be a reference (its closed tips are not in its territories): the runner
+  refuses it and names its own reference. The output file may not be the reference file.
+- Statistics: with a reference, `tissue.territory` in the run's .json is taken over the reference's territory cells that
+  are tissue in the run (so the cells of closed tips count and the dropped lumen cells do not), `tissue.band` over the
+  other tissue cells; `territories_from.cells` is the number counted and `territories_from.not_tissue` the number of
+  reference cells that are not tissue in the run.
+- The reference file stores `territory`, `tip_node`, `tip_volume`, `tip_cells` and, from 2026-12-14 on,
+  `tip_conductance` and `tip_position`. Older files get G_i recomputed from their .json as k_L rho_L V_i (the same
+  formula, equal to about one unit in the last place; 0 for a tip without cells); the run's .json records the
+  reference file, its SHA-256 and which way was used. Only the needed arrays of the reference are read.
+- Memory of `given_territories`: 89 bytes per pair, measured with tracemalloc on 7.9 million pairs (3.0 s) and scaled
+  up: about 9 GB for the 102 million pairs of the 25 um run, plus the per-cell arrays.
+- A warning (stderr and the run's .json `warnings`) names both values when `--tissue-distance` differs from the
+  reference's or only one of the two runs used `--regions`: the fields stay valid, but the consuming cells differ.

@@ -91,6 +91,20 @@ def test_wall_resistance_interpolates_and_holds_ends() -> None:
     assert np.allclose(k, [2.45, 2.45, 1.59, 0.73, 0.73])
 
 
+def test_wall_resistance_of_an_empty_table_is_zero() -> None:
+    """An empty table is upstream's nresis = 0: no wall resistance, for any shape of the diameters."""
+    for diameter in (np.array([4.0, 800.0]), np.array([]), np.array([[6.0], [8.0]])):
+        k = wall_resistance(Resistance((), ()), diameter)
+        assert k.shape == diameter.shape and k.dtype == np.float64 and not k.any()
+
+
+def test_the_grid_solver_still_refuses_an_empty_resistance_table() -> None:
+    """solve() needs a wall resistance (its wall faces divide by it), so the empty table stays an error there."""
+    net, fr = make_vessels([[0, 0, 0], [0, 0, 100]], [[0, 1]], 8.0, 10.0)
+    with pytest.raises(ValueError, match="resistance table must not be empty"):
+        solve(net, fr, resistance=Resistance((), ()), spacing=10.0, margin=30.0, device="cpu")
+
+
 def make_vessels(
     points: list | np.ndarray,
     segments: list | np.ndarray,

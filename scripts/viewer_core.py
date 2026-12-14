@@ -57,7 +57,9 @@ INFLOW_COLOR, OUTFLOW_COLOR, NO_FLOW_COLOR = "#2ecc71", "#e74c3c", "#95a5a6"
 TREE_FOLDER = "whole_tree_results"  # next to the tree's Network.dat
 TREE_MARGIN = 100.0  # um of tissue around the vessels in a whole-tree run (the runner's default, passed explicitly)
 # Options of a whole-tree run that the viewers never set: the runner's value when absent (None, or False for a switch).
-TREE_UNSET = ("m0", "km", "box_like", "perfusion", "length_density", "shape", "sizing")
+TREE_UNSET = (
+    "regions", "m0", "km", "box_like", "perfusion", "length_density", "shape", "sizing", "territories_from",
+)  # fmt: skip
 # Whole tree at 50 um on the CPU, measured once (capillaries, band 150 um, 4 threads on a shared 32-core machine):
 # 1055 s, 13 iterations, of which 1016 s in the tissue solves. The same run on the RTX 5090 takes about 51 s.
 CPU_TIME = "about 18 minutes at 50 um (the GPU needs about a minute)"
@@ -365,8 +367,8 @@ def check_tree(data: dict, network: netflow.Network) -> None:
     """Refuse a whole-tree result that is incomplete or does not belong to the network.
 
     The file must hold the arrays of TREE_ARRAYS (and TIP_ARRAYS with territories), the segment count and diameters
-    must equal the network's, and every blood piece must lie on its segment within a quarter of the cell size (a
-    shifted or moved copy of the tree is refused).
+    must equal the network's, the region labels (if any) must have the field's shape, and every blood piece must lie
+    on its segment within a quarter of the cell size (a shifted or moved copy of the tree is refused).
 
     Args:
         data: Result of scripts.oxygen_whole_tree.load.
@@ -562,7 +564,7 @@ def saved_tree_result(tree: Path, spacing: float, band: float, capillary: bool) 
         return None, "older"
     wanted = {
         "spacing": spacing, "tissue_distance": band, "capillary": capillary, "margin": TREE_MARGIN,
-        "inlet_po2": INLET_PO2, "float32": False, **dict.fromkeys(TREE_UNSET),
+        "inlet_po2": INLET_PO2, "float32": False, "advected": False, **dict.fromkeys(TREE_UNSET),
     }  # fmt: skip
     parameters = json.loads(json.dumps(dataclasses.asdict(NERVE_PARAMS)))
     capillary_wanted = json.loads(json.dumps(dataclasses.asdict(CAPILLARY_PARAMS))) if capillary else None

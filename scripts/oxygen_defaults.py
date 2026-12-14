@@ -26,3 +26,7 @@ CONSUMPTION_RANGE = (2.25e-4, 7.5e-4)
 # ml/100 ml/min) as non-overlapping grown regions; the capillary length 0.5 mm only matters with sizing "anatomy" (a
 # placeholder without source).
 CAPILLARY_PARAMS = CapillaryParams()
+
+# Nerve regions of the whole-tree solve (docs/nerve_regions_spec.md, owner decisions of 2026-11-22): consumption of
+# the core, the gap and the sheath as multiples of the nerve rate (the nerve rate is NERVE_PARAMS, 2.5e-4 actual).
+CORE_SCALE, GAP_SCALE, SHEATH_SCALE = 1.0, 1.0, 0.1

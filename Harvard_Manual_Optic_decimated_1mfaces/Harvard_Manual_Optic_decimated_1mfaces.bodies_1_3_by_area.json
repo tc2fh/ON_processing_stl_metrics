@@ -1,0 +1,21 @@
+{
+  "input": "Harvard_Manual_Optic_decimated_1mfaces.stl",
+  "output": "Harvard_Manual_Optic_decimated_1mfaces.bodies_1_3_by_area.html",
+  "stl": "Harvard_Manual_Optic_decimated_1mfaces.bodies_1_3_by_area.stl",
+  "ranking": "descending connected-component surface area, rank 1 = largest",
+  "bodies": [
+    {
+      "rank": 1,
+      "faces": 116730,
+      "surface_area": 208236730.84448123
+    },
+    {
+      "rank": 3,
+      "faces": 39002,
+      "surface_area": 93013774.86103208
+    }
+  ],
+  "total_body_count": 14623,
+  "total_surface_area": 1523920173.3058584,
+  "selected_surface_area_percent": 19.768128999303617
+}

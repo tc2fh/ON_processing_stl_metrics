@@ -649,7 +649,10 @@ def main() -> None:
     parser.add_argument("--skeleton", type=Path, action="append", default=[], help="SWC skeleton (repeatable)")
     parser.add_argument("--network", type=Path, help="NetFlow Network.dat")
     parser.add_argument("--params", type=Path, help="NetFlow RheolParams.dat")
-    parser.add_argument("--solver", choices=("sor", "direct"), default="sor")
+    parser.add_argument(
+        "--solver", choices=("sor", "direct"), default="direct",
+        help="flow solver (default direct: sor does not converge on the largest tree, 101 iterations in 70 s)",
+    )  # fmt: skip
     parser.add_argument("--screenshot", type=Path, help="save a PNG and exit without opening the event loop")
     args = parser.parse_args()
     if sys.__stderr__ is not None:  # a native crash (OpenGL, Qt, NetFlow extension) then prints the Python stack

@@ -11,7 +11,7 @@ memory. You build the tooling for that and prove it works with a first job.
 ## Cluster facts (seen 2026-11-17; verify)
 - Connect non-interactively with `ssh -o BatchMode=yes rivanna-raw '<command>'` (the alias `rivanna` has a
   RemoteCommand and refuses a command argument). ssh prints a post-quantum warning on stderr; ignore it.
-- Work folder (exists, empty): `/scratch/tc2fh/LivingEyeSSH/oxygen_solvers`. Put everything there: code copy,
+- Work folder (exists, empty): `<work>` (`CLUSTER_WORK` of `cluster/config.sh`). Put everything there: code copy,
   environment, job scripts, logs, results. Check the scratch purge policy and say what it is.
 - Login node: Python 3.6.8, git, no uv. Modules (`module avail`): `gcc/11.4.0`, `gcc/14.2.0` (default), `gcc/16.2.0`,
   `cuda/12.8.0` (default), `cuda/13.0.2`, `cmake/4.2.2`, `ninja/1.13.1`, `miniforge/26.9.4`, `apptainer`.
@@ -74,7 +74,7 @@ propose, and anything about the cluster the lead should know (purge policy, queu
 A previous agent was cut off by a usage limit a few minutes in. It left files in the local `cluster/` folder
 (`common.sh`, `sync.sh`, `remote.sh`, `fetch.sh`, `build_env.sbatch`, `run_pytest.sbatch`, `run_script.sbatch`,
 `smoke.sbatch`), written but never run or checked, and no `docs/cluster.md`. Nothing was synced or submitted as far as
-the lead knows: check the work folder and `squeue -u tc2fh` on the cluster first. Review those files critically, fix
+the lead knows: check the work folder and `squeue --me` on the cluster first. Review those files critically, fix
 or replace them, then continue with the brief. The installed local `greens` package is temporarily broken (another
 agent is repairing it); that does not affect cluster work. Usage is limited: work economically and report briefly.
 

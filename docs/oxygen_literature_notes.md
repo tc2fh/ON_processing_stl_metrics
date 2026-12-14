@@ -386,3 +386,47 @@ mmHg" (Ahmed, Linsenmeier, Dunn 1994, doi:10.1006/exer.1994.1131). Measured capi
 read: Diaz et al. 2010, doi:10.1167/iovs.09-3667 (rat); Balaratnasingam et al. 2014, doi:10.1016/j.exer.2014.02.008
 (human and four species). Not found: optic nerve oxygen extraction or venous tension; any validation of a per-territory
 lumped compartment against resolved capillaries for oxygen.
+
+## 12. Nerve, gap and sheath: what they are and what they consume (search of 2026-11-20, requested by the owner)
+
+Headline: still no measured oxygen consumption per volume for optic nerve, for its sheath or for any dura. All values
+are proxies. Abstracts of Niesporek, Le, Chhabra, Freeman, Hayashi and Kinaci were re-read by the lead in PubMed; the
+rest is as reported by the search agent (full texts through a summarising fetch tool).
+
+What the regions are:
+- The sheath is dura mater ("the human optic nerve sheath, also known as the optic nerve dura mater"), dense collagen
+  with elastin, bilaminar in adults (Le et al. 2020, Curr Eye Res 45:864, doi:10.1080/02713683.2020.1739314 [V
+  abstract]); adult thickness 504 +/- 44 um [V full text by the agent, not in the abstract]. Cranial dura: human 564,
+  horse 313, cow 311, pig 304 um, always with a fibrovascular layer of collagen, fibroblasts and blood vessels
+  (Kinaci et al. 2020, Comp Med 70:170, doi:10.30802/AALAS-CM-19-000022 [V abstract]).
+- Between dura and nerve: arachnoid, subarachnoid space with cerebrospinal fluid, trabeculae and septa (Killer et al.
+  2003, doi:10.1136/bjo.87.6.777 [V abstract]; Durouchoux et al. 2022, doi:10.1007/s00276-022-02948-1 [V abstract]:
+  trabeculae of dense collagen), and the pia on the nerve surface, about 0.09 +/- 0.03 mm (Pache and Meyer 2006,
+  doi:10.1159/000095867 [V abstract]; same paper: nerve diameter 3.3 +/- 0.5 mm). The space is widest just behind the
+  globe (Hayreh 1984, doi:10.1159/000309386 [V abstract]). The central retinal artery crosses the sheath with a
+  collagen sleeve from dura and pia (Cho et al. 2022, doi:10.1002/ar.24925 [V abstract]).
+- [E] The bright ring of the specimen is therefore dura; the band between core and ring is most likely pia plus
+  subarachnoid space, possibly changed by fixation. No paper showing dura in cleared lightsheet tissue was found.
+  Not found: sheath thickness or subarachnoid width of the optic nerve in pig, sheep or cow.
+
+Consumption:
+- White matter: human, 17O MRI, 0.69 +/- 0.04 umol/g/min against 2.31 +/- 0.1 in grey matter (Niesporek et al. 2018,
+  doi:10.1002/mrm.26952 [V abstract]); converted 2.68e-4 cm3 O2/cm3/s (1 umol/g/min = 3.883e-4). Rat spinal cord,
+  microelectrodes: consumption and flow 3 to 1 between grey and white (Hayashi et al. 1983,
+  doi:10.3171/jns.1983.58.4.0516 [V abstract]). Rat white matter 35% of grey matter glucose use, optic nerve energy
+  budget 45% of grey (Harris and Attwell 2012 [V full text in part]). The project value 2.5e-4 stands.
+- Dense collagen proxies: human whole cornea, model fit, maximum 1.05e-4 mL/cm3/s with a Monod constant of 2.2 mmHg
+  (Chhabra, Prausnitz, Radke 2009, doi:10.1002/jbm.b.31274 [V abstract]); rabbit cornea: stroma uses 39% of the total,
+  epithelium per volume about ten times the stroma (Freeman 1972, doi:10.1113/jphysiol.1972.sp009927 [V abstract]).
+  [E] Combined: stroma about 0.43 times the whole-cornea mean, 4.6e-5 cm3 O2/cm3/s, 0.17 times white matter (rabbit
+  ratio on a human rate). Ligament and tendon cells respire about 7.5 times less than skeletal muscle (Vailas et al.
+  1978, doi:10.1152/jappl.1978.44.4.542 [V abstract]; cell suspensions, not per tissue volume). A tendon figure
+  attributed to Peacock 1959 was seen only as a search excerpt [S]; do not cite.
+- Cerebrospinal fluid is acellular and consumes nothing [E].
+
+Diffusion (D alpha, cm3 O2/cm/s/mmHg): corneal stroma 2.95e-10, tear film 9.0e-10 (Leung, Bonanno, Radke 2011,
+doi:10.1016/j.preteyeres.2011.07.001 [V full text by the agent, table read by the tool]); neural tissue 6e-10 (model
+convention). Nothing measured for dura or cerebrospinal fluid.
+
+Proposal [E]: core as now; sheath actual uptake 2.5e-5 (0 to 5e-5), 0.1 times the nerve; gap at the nerve rate is the
+owner's assumption and an upper bound, the anatomical alternative is zero consumption with water-like diffusion.

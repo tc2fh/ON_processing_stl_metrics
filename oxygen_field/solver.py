@@ -36,6 +36,11 @@ Deliberate differences from the Green's function method (GreensV4_GPU):
      U_c = U0_c - A_c (P_c - P0_c), which puts A_c on the diagonal and U0_c + A_c P0_c into the right-hand side (no
      coupling between cells, the matrix stays symmetric positive definite). The fixed point is the model of
      capillary.py; the change of the venous tension of the tips that hold cells counts as a blood change.
+     With `reference_territories` the territories (cells and conductances) are those of a reference run instead of
+     being built from this run's flows (capillary.py, spec: "Territories from a reference run").
+     With `CapillaryParams.advected` the capillary blood instead flows from cell to cell on a fixed Darcy flow, built
+     once after the territories, and `advect` (advection.py) replaces `exchange` in every outer iteration; the change
+     of the blood tension in the cells also counts as a blood change, and `FieldResult.capillary_po2` is filled.
 Segments with q = 0 or that are not flowing carry no oxygen and exchange none.
 """
 
@@ -48,8 +53,16 @@ import numpy as np
 from greens import Resistance, SoluteParams
 from netflow import FlowResult, Network
 
+from .advection import FLOW_RTOL, advect, fixed_flow
 from .blood import BloodPass
-from .capillary import MIN_TERRITORY_CELLS, CapillaryParams, exchange, territories
+from .capillary import (
+    MIN_TERRITORY_CELLS,
+    CapillaryParams,
+    ReferenceTerritories,
+    exchange,
+    given_territories,
+    territories,
+)
 from .coupling import LAMBDA_OVER_H, build_exchange, tissue_mask
 from .multigrid import Multigrid
 from .physics import (
@@ -66,6 +79,10 @@ MAX_HD_MISMATCH = 0.01
 # A warning is issued when the hypoxic decay length sqrt(D alpha Km / M0) is below this many cells (Michaelis-Menten
 # consumption): there the one-rate wall conductance of resolved and thin vessels reads a few percent high (message).
 MIN_HYPOXIC_DECAY_CELLS = 0.5
+# Smallest M0 multiple that the exchange groups see (consumption_scale): the conductance of a vessel group has a finite
+# limit for a vanishing tissue rate (screening length to infinity); at this floor it differs from the limit by about
+# 1e-9 to 5e-9 relative (face and line groups of the test vessels), and the floor keeps the rate away from 0.
+MIN_GROUP_RATE = 1.0e-12
 # A warning is issued when a tissue cell lies more than this many mmHg above the highest blood tension.
 MAX_OVERSHOOT = 1.0
 # A warning is issued when more than this fraction of the resolved wall area belongs to chains whose true wall area
@@ -121,7 +138,8 @@ class FieldResult:
         linear_iterations: CG iterations of every outer iteration.
         linear_residuals: Final relative residual of the CG solve of every outer iteration.
         history: Per outer iteration: max tissue change, max blood change (mmHg) and mass balance error.
-        timings: Seconds spent in setup, tissue solves, blood passes and in total.
+        timings: Seconds spent in setup, tissue solves, blood passes and in total; with `capillary.advected` also in
+            the capillary sweeps ("capillary").
         gpu_memory: Bytes held by the CuPy memory pool at the end (0 on the CPU).
         wall_factor: For each resolved chain (wide segments joined at nodes of degree two), its true wall area divided
             by the area of its voxel wall faces under the face rule (the staircase correction applied to the face
@@ -139,6 +157,10 @@ class FieldResult:
         tip_flow: Blood flow into the tip (nl/min).
         tip_capillaries: Number of capillaries N_i = flow / capillary flow.
         tip_volume: Territory volume V_i (um3).
+        tip_position: Coordinates of every tip (um), shape (ntip, 3); `reference_territories` of a later run compare
+            them to check that the nodes mean the same tips.
+        tip_conductance: Exchange conductance G_i of the compartment (U/mmHg), 0 where it holds no cell; a run with
+            `reference_territories` takes it from the reference.
         tip_cells: Number of cells the territory holds (fewer than round(V_i / h^3) where the grid clips it).
         tip_po2_in: Blood tension entering the compartment (mmHg).
         tip_po2_venous: Venous tension of the compartment, the tension of the content mix of its cells' outflows
@@ -149,6 +171,13 @@ class FieldResult:
         capillary_source: Oxygen the capillary blood gives to every cell (cm3 O2 / s per cell, summed over the
             territories of a cell where balls overlap; negative where the cell loads its blood, 0 outside the
             territories), shape of po2; None without `capillary`. Its sum is `capillary_uptake`.
+        capillary_po2: Tension of the capillary blood leaving every territory cell (mmHg, float64, shape of po2), NaN
+            outside the territories and in cells that get no blood; None unless `capillary.advected`.
+        capillary_flow: Quality of the capillary (Darcy) flow solve: "residual" (relative residual), "deviation"
+            (largest |effective - balanced sink| / balanced sink), "unfed" (territory cells without blood) and
+            "levels" (length of the sweep order); None unless `capillary.advected`.
+        cell_consumption: Oxygen consumed in every cell (cm3 O2 / s, float64, shape of po2); None without
+            `consumption_scale`. Its sum is `consumption`.
     """
 
     po2: np.ndarray
@@ -188,12 +217,58 @@ class FieldResult:
     tip_flow: np.ndarray = field(default_factory=lambda: np.zeros(0))
     tip_capillaries: np.ndarray = field(default_factory=lambda: np.zeros(0))
     tip_volume: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    tip_conductance: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    tip_position: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))
     tip_cells: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
     tip_po2_in: np.ndarray = field(default_factory=lambda: np.zeros(0))
     tip_po2_venous: np.ndarray = field(default_factory=lambda: np.zeros(0))
     tip_uptake: np.ndarray = field(default_factory=lambda: np.zeros(0))
     territory: np.ndarray | None = None
     capillary_source: np.ndarray | None = None
+    cell_consumption: np.ndarray | None = None
+    capillary_po2: np.ndarray | None = None
+    capillary_flow: dict[str, float] | None = None
+
+
+def solve_grid(
+    network: Network,
+    flow_result: FlowResult,
+    spacing: float = 50.0,
+    margin: float | tuple[float, float, float] = 100.0,
+    box: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+) -> tuple[np.ndarray, tuple[int, int, int]]:
+    """Origin and shape of the grid that `solve` builds, so that per-cell inputs (`consumption_scale`,
+    `territory_block`) can be prepared before the solve.
+
+    Args:
+        network: Network with node coordinates (um) and segment diameters (um).
+        flow_result: Flow solution of the network (the flowing segments set the bounding box).
+        spacing: Cell size (um).
+        margin: Tissue added around the vessels on every side (um); one value or one per axis.
+        box: Low and high corner of the tissue box (um), used instead of the bounding box plus margin when given.
+
+    Returns:
+        (origin, shape): low corner of cell (0, 0, 0) (um) and the number of cells per axis (x, y, z).
+
+    Raises:
+        ValueError: If the network has no flowing segment.
+    """
+    q_all = flow_result.network.q
+    ids = np.flatnonzero(flow_result.flowing & np.isfinite(q_all) & (q_all != 0.0))
+    if len(ids) == 0:
+        raise ValueError("the network has no flowing segment")
+    forward = q_all[ids] > 0.0
+    start = network.cnode[np.where(forward, flow_result.ista[ids], flow_result.iend[ids])]
+    end = network.cnode[np.where(forward, flow_result.iend[ids], flow_result.ista[ids])]
+    radius = network.diam[ids].astype(float).max() / 2.0
+    if box is None:
+        lo = np.minimum(start, end).min(0) - radius - np.asarray(margin, float)
+        hi = np.maximum(start, end).max(0) + radius + np.asarray(margin, float)
+    else:
+        lo, hi = np.asarray(box[0], float), np.asarray(box[1], float)
+    h = float(spacing)
+    shape = tuple(int(n) for n in np.ceil((hi - lo) / h - 1.0e-9))
+    return lo - (np.array(shape) * h - (hi - lo)) / 2.0, shape
 
 
 def solve(
@@ -217,6 +292,9 @@ def solve(
     relax: float = 1.0,
     multigrid: dict | None = None,
     capillary: CapillaryParams | None = None,
+    consumption_scale: np.ndarray | None = None,
+    territory_block: np.ndarray | None = None,
+    reference_territories: ReferenceTerritories | None = None,
 ) -> FieldResult:
     """Solve for the oxygen field of a flowing vessel network (see the module docstring).
 
@@ -259,14 +337,38 @@ def solve(
         capillary: None (default): no capillary compartments, the result is exactly the one without this argument.
             Parameters: a lumped capillary compartment at every outflow tip of the flow graph with a territory of
             cells that consumes oxygen as well (module docstring and capillary.py); the consuming tissue is then the
-            union of the near-vessel band (`tissue_distance`) and the territories.
+            union of the near-vessel band (`tissue_distance`) and the territories. With `capillary.advected` the
+            capillary blood flows from cell to cell (advection.py) instead of every cell having its own balance;
+            `FieldResult.capillary_po2` is then filled.
+        consumption_scale: None (default): one rate M0 for every consuming cell, the result is exactly the one without
+            this argument. Otherwise an array of the grid shape (see `solve_grid`) of multiples of M0: a number
+            >= 0 gives the cell (if it is not lumen) that rate regardless of the band and the territories (0: it does
+            not consume, even inside a territory), NaN leaves it to the band and territory rule at the rate M0 (NaN
+            everywhere reproduces the result of None bit for bit). The array multiplies `tissue` (the diagonal, the
+            reported consumption and the balance use that one array) and sets the consumption rate that the exchange
+            groups see: the screening length of the conductance of a vessel group uses M0 times the mean over the
+            cells the group exchanges with (weights of the group) of the scale (1 for NaN cells), so it is continuous
+            in the scale: the conductance has a finite limit for a vanishing rate (scale 0 behaves as the limit of
+            small scales; the group multiple is floored at MIN_GROUP_RATE).
+            `FieldResult.cell_consumption` is filled.
+        territory_block: None (default): no restriction. Otherwise a boolean array of the grid shape: True cells
+            are never claimed by a capillary territory (treated like lumen cells by `territories`, so a tip whose
+            surroundings are blocked takes its full number of nearest free cells instead and is displaced, not
+            shrunk; only the grid edge clips a territory). Needs `capillary`.
+        reference_territories: None (default): the territories are built from the tip flows. Otherwise the ready
+            territories of a reference run (`capillary.given_territories`): every tip keeps the cells and the
+            conductance of the same node in the reference and only its flow and hematocrit are this run's, so runs
+            with different flows share their territories; the building step is skipped, `tip_volume` and
+            `tip_cells` describe the territories used. Needs `capillary` and the grid of the reference.
 
     Returns:
         The FieldResult.
 
     Raises:
-        ValueError: If the network has no flowing segment, the resistance table is empty, the device is unknown or
-            `tissue_distance` is negative.
+        ValueError: If the network has no flowing segment, the resistance table is empty, the device is unknown,
+            `tissue_distance` is negative, `consumption_scale` or `territory_block` does not have the grid shape or
+            the scale is negative, `territory_block` or `reference_territories` is given without `capillary`, or the
+            reference territories do not fit (another grid, tips that do not match).
         ImportError: If device is "gpu" and CuPy is not installed.
     """
     t_start = time.perf_counter()
@@ -300,15 +402,18 @@ def solve(
     flow = np.abs(q_all[seg_ids]) * FLOW_TO_UM3_PER_S
 
     # grid: bounding box of the vessels (with their radius) plus the margin, centered in whole cells
-    radius = diam.max() / 2.0
-    if box is None:
-        lo = np.minimum(start, end).min(0) - radius - np.asarray(margin, float)
-        hi = np.maximum(start, end).max(0) + radius + np.asarray(margin, float)
-    else:
-        lo, hi = np.asarray(box[0], float), np.asarray(box[1], float)
-    shape = tuple(int(n) for n in np.ceil((hi - lo) / h - 1.0e-9))
-    origin = lo - (np.array(shape) * h - (hi - lo)) / 2.0
+    origin, shape = solve_grid(network, flow_result, h, margin, box)
     ncell = int(np.prod(shape))
+    for name, array in (("consumption_scale", consumption_scale), ("territory_block", territory_block)):
+        if array is not None and np.shape(array) != shape:
+            raise ValueError(f"{name} must have the grid shape {shape}, not {np.shape(array)}")
+    given_scale = None if consumption_scale is None else np.asarray(consumption_scale, dtype=float)
+    if given_scale is not None and not ((given_scale >= 0.0) | np.isnan(given_scale)).all():
+        raise ValueError("consumption_scale must be at least 0 or NaN everywhere")
+    if territory_block is not None and capillary is None:
+        raise ValueError("territory_block needs capillary")
+    if reference_territories is not None and capillary is None:
+        raise ValueError("reference_territories needs capillary")
 
     d_alpha = params.diff * DIFF_TO_UNIT  # U / (um mmHg)
     cp = wall_resistance(resistance, diam)
@@ -330,12 +435,30 @@ def solve(
     consuming = cpl.owner < 0
     if tissue_distance is not None:
         consuming &= tissue_mask(start, end, diam, origin, shape, h, tissue_distance, exclude_lumen=False)
-    terr = None
+    terr = adv = None
     if capillary is not None:
         lumen_flat = (cpl.owner >= 0).ravel()
-        terr = territories(capillary, bp, network.cnode, resistance, d_alpha, lumen_flat, origin, shape, h)
+        if territory_block is not None:
+            lumen_flat = lumen_flat | np.asarray(territory_block, dtype=bool).ravel()  # blocked cells are never claimed
+        given_messages = []
+        if reference_territories is None:
+            terr = territories(capillary, bp, network.cnode, resistance, d_alpha, lumen_flat, origin, shape, h)
+        else:
+            terr, idle, given_messages = given_territories(
+                reference_territories, capillary, bp, network.cnode, lumen_flat, origin, shape, h
+            )
+            consuming[np.unravel_index(idle, shape)] = True  # cells of closed reference tips still consume
         consuming |= terr.owner >= 0
+        if capillary.advected:
+            adv = fixed_flow(terr, shape, xp, multigrid)
     tissue = xp.asarray(cpl.volume) / h**3 * xp.asarray(consuming)  # fraction of each cell that consumes oxygen
+    rate = None  # multiple of M0 that the exchange groups see per cell (the scale where given, else 1)
+    if given_scale is not None:
+        given = ~np.isnan(given_scale)  # own rate (0: none); NaN: band and territory rule
+        tissue = xp.asarray(cpl.volume) / h**3 * xp.asarray(np.where(given, given_scale, consuming))
+        consuming = np.where(given, (given_scale > 0.0) & (cpl.owner < 0), consuming)
+        if given.any():
+            rate = xp.asarray(np.where(given, given_scale, 1.0))
     p_e = xp.asarray(cpl.group_piece)
     w_mat = sparse.csr_matrix(
         (xp.asarray(cpl.w_value), (xp.asarray(cpl.w_group), xp.asarray(cpl.w_cell))),
@@ -355,6 +478,7 @@ def solve(
         p0_c = np.full(len(terr.cell), float(inlet_po2))
         u0_c, slope_c = np.zeros(len(terr.cell)), terr.conductance[terr.tip] / terr.held[terr.tip]
         tip_out_old = np.full(ntip, float(inlet_po2))
+        p_blood_old, t_capillary = np.full(len(terr.cell), float(inlet_po2)), 0.0
 
     def extra(v: xp.ndarray) -> xp.ndarray:
         """Coupling operator minus its lumped diagonal, applied to a grid array v.
@@ -372,6 +496,8 @@ def solve(
     cell_volume = h**3
     t_setup = time.perf_counter() - t_start
 
+    # M0 multiple of every exchange group (weights sum to 1), at least MIN_GROUP_RATE
+    mult = None if rate is None else xp.maximum(w_mat @ rate.reshape(-1), MIN_GROUP_RATE)
     p = xp.where(active, inlet_po2, 0.0)
     pe = np.full(npiece, float(inlet_po2))
     history, linear_its, linear_res = [], [], []
@@ -382,6 +508,8 @@ def solve(
         t0 = time.perf_counter()
         seen = w_mat @ p.reshape(-1)  # tissue tension seen by every exchange group
         k_group = m0 / (xp.maximum(seen, 0.0) + km)
+        if mult is not None:
+            k_group = k_group * mult
         g_host = cpl.conductance(k_group.get() if device == "gpu" else k_group)
         g_e = xp.asarray(g_host)
         g_piece = np.bincount(cpl.group_piece, weights=g_host, minlength=npiece)
@@ -408,7 +536,15 @@ def solve(
         if terr is not None:
             p_c = p_new.reshape(-1)[c_cell]
             p_host = np.asarray(p_c.get() if device == "gpu" else p_c)
-            tip_in, tip_out, tip_u, u_c, slope_new = exchange(terr, bp, f_out, p_host)
+            t3 = time.perf_counter()
+            if adv is None:
+                tip_in, tip_out, tip_u, u_c, slope_new = exchange(terr, bp, f_out, p_host)
+            else:
+                tip_in, tip_out, tip_u, u_c, slope_new, p_blood = advect(adv, terr, bp, f_out, p_host)
+                if adv.fed.any():  # the blood tension of the cells that get blood counts as a blood change
+                    d_blood = max(d_blood, float(np.abs(p_blood - p_blood_old)[adv.fed].max()))
+                p_blood_old = p_blood
+            t_capillary += time.perf_counter() - t3
             cap_uptake = float(tip_u.sum())
             has_cells = terr.held > 0  # a compartment without cells exchanges nothing and does not enter the test
             if has_cells.any():
@@ -477,7 +613,7 @@ def solve(
             f"{cpl.outside} of {npiece} blood pieces lie partly or fully outside the box and exchange only through the "
             "part inside (their blood keeps flowing)"
         )
-    lam_hypoxic = np.sqrt(d_alpha * km / m0)
+    lam_hypoxic = np.sqrt(d_alpha * km / (m0 * (1.0 if rate is None else max(1.0, float(rate.max())))))
     if km < inlet_po2 and lam_hypoxic < MIN_HYPOXIC_DECAY_CELLS * h:
         messages.append(
             f"the hypoxic decay length sqrt(D alpha Km / M0) = {lam_hypoxic:.3g} um is below "
@@ -490,9 +626,8 @@ def solve(
             f"{lam_hypoxic / MIN_HYPOXIC_DECAY_CELLS:.3g} um for accurate vessels"
         )
     decay_cells = np.sqrt(d_alpha / np.maximum(k_group.get() if device == "gpu" else k_group, 1.0e-300)) / h
-    outside_table = (
-        ~cpl.group_face & cpl.group_valid & ((decay_cells < LAMBDA_OVER_H[0]) | (decay_cells > LAMBDA_OVER_H[-1]))
-    )
+    too_long = (decay_cells > LAMBDA_OVER_H[-1]) & (rate is None)  # with a scale a long decay length is a limit
+    outside_table = ~cpl.group_face & cpl.group_valid & ((decay_cells < LAMBDA_OVER_H[0]) | too_long)
     if outside_table.any():
         messages.append(
             f"{int(outside_table.sum())} line-source group(s) see a tissue decay length outside the ring table range "
@@ -524,6 +659,7 @@ def solve(
             "gives the size on the real tree); the exact solution has none"
         )
     if terr is not None:
+        messages += given_messages
         lost, small = terr.wanted - terr.held, (terr.held < MIN_TERRITORY_CELLS) & terr.inside
         if lost.any():
             messages.append(
@@ -543,6 +679,33 @@ def solve(
                 f"{int((tip_out < 1.0).sum())} venous tensions are below 1 mmHg: the blood reaching those tips has "
                 "almost no oxygen left, or the territories use up what it brings"
             )
+        if adv is not None:
+            if adv.unfed:
+                messages.append(
+                    f"{adv.unfed} of {len(terr.cell)} territory cells get no capillary blood (parts of a territory cut "
+                    "off from every source cell of the tips, e.g. by lumen or blocked cells, or cells left without "
+                    "inflow by the flow solve): no capillary exchange there, they still consume oxygen"
+                )
+            if adv.residual > FLOW_RTOL:
+                messages.append(
+                    f"the capillary flow (Darcy) solve stopped at the relative residual {adv.residual:.3g}; the "
+                    f"effective sinks differ from the balanced ones by up to {adv.deviation:.3g} (relative)"
+                )
+    advected = {}  # the FieldResult fields of the advected field only
+    if adv is not None:
+        cap_po2 = np.full(ncell, np.nan)
+        cap_po2[terr.cell] = p_blood
+        advected = {
+            "capillary_po2": cap_po2.reshape(shape),
+            "capillary_flow": {
+                "residual": adv.residual, "deviation": adv.deviation, "unfed": adv.unfed,
+                "levels": len(adv.cell_cuts) - 1,
+            },
+        }  # fmt: skip
+    cell_consumption = None
+    if consumption_scale is not None:
+        per_cell = tissue * m0 * p / (p + km) * cell_volume * UNIT_TO_CM3_PER_S
+        cell_consumption = np.asarray(per_cell.get() if device == "gpu" else per_cell, dtype=float)
     mempool = xp.get_default_memory_pool() if device == "gpu" else None
     return FieldResult(
         po2=po2,
@@ -576,12 +739,14 @@ def solve(
             "tissue": t_tissue,
             "blood": t_blood,
             "total": time.perf_counter() - t_start,
-        },
+        }
+        | ({} if adv is None else {"capillary": t_capillary}),
         gpu_memory=int(mempool.total_bytes()) if mempool else 0,
         wall_factor=cpl.wall_factor,
         wall_area=cpl.wall_area,
         warnings=messages,
         venous_outflow=(outflow - cap_uptake) * UNIT_TO_CM3_PER_S,
+        cell_consumption=cell_consumption,
         **(
             {}
             if terr is None
@@ -591,6 +756,8 @@ def solve(
                 "tip_flow": terr.flow / FLOW_TO_UM3_PER_S,
                 "tip_capillaries": terr.count,
                 "tip_volume": terr.volume,
+                "tip_conductance": terr.conductance,
+                "tip_position": network.cnode[terr.node],
                 "tip_cells": terr.held,
                 "tip_po2_in": tip_in,
                 "tip_po2_venous": tip_out,
@@ -601,4 +768,5 @@ def solve(
                 ),
             }
         ),
+        **advected,
     )

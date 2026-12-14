@@ -382,6 +382,150 @@ def test_empty_or_out_of_lattice_tissue_is_a_value_error() -> None:
             GreensProblem(network, po2, params, resistance, bad)
 
 
+def diamond(
+    grid: tuple[int, int, int] = (8, 8, 4), flows: tuple[float, ...] = (1.0, 0.5, 0.5, 0.5, 0.5, 1.0)
+) -> tuple:
+    """Build the six segment network of docs/greens_audit.md: one vessel that splits in two, which merge again.
+
+    Args:
+        grid: Tissue points along x, y, z of the 200 x 200 x 100 um box.
+        flows: Flow of each segment (nl/min).
+
+    Returns:
+        (network with flows and hematocrit 0.4 on 8 um vessels, boundary PO2 with the inlet at 60 mmHg).
+    """
+    netflow = pytest.importorskip("netflow")
+    network = netflow.Network(
+        title="diamond",
+        box=(200.0, 200.0, 100.0),
+        grid=grid,
+        lb=30.0,
+        maxl=40.0,
+        nodsegm=3,
+        segname=np.arange(1, 7),
+        segtyp=np.full(6, 5),
+        segnodname=np.array([[1, 2], [2, 3], [2, 4], [3, 5], [4, 5], [5, 6]]),
+        diam=np.full(6, 8.0),
+        q=np.array(flows),
+        hd=np.full(6, 0.4),
+        nodname=np.arange(1, 7),
+        cnode=np.array(
+            [[10, 100, 50], [60, 100, 50], [100, 70, 50], [100, 130, 50], [140, 100, 50], [190, 100, 50]], float
+        ),
+        bcnodname=np.array([1, 6]),
+        bctyp=np.array([5, 5]),
+        bcprfl=np.array([1.0, 1.0]),
+        bchd=np.array([0.4, 0.4]),
+    )
+    return network, np.array([60.0, 0.0])
+
+
+def assert_solver_matches_upstream(network, po2: np.ndarray, params, resistance) -> tuple:
+    """Solve with greens.simulate (CPU) and with greens_fft and require the agreement of the audit's table.
+
+    Args:
+        network: The netflow.Network. po2: (nbc,) boundary PO2 (mmHg).
+        params: greens.SoluteParams (errfac 1e-6). resistance: greens.Resistance.
+
+    Returns:
+        (upstream OxygenResult, greens_fft Solution, GreensProblem), after asserting that both converged with the
+        same tissue points and low-flow segments, tissue and blood PO2 within 5e-3 mmHg and g0 within 2e-3 mmHg.
+    """
+    greens = pytest.importorskip("greens")
+    reference = greens.simulate(network, po2, params, resistance, device="cpu")
+    problem = GreensProblem(network, po2, params, resistance)
+    solution = solve(problem, tol=1e-6)
+    assert reference.converged and solution.converged
+    assert (problem.tisspoints == reference.tisspoints).all()
+    assert np.array_equal(problem.lowflow, np.asarray(reference.lowflow)[problem.flowing] == 1.0)
+    assert np.abs(solution.pt - reference.pt).max() < 5e-3
+    assert np.abs(solution.pv - reference.pv).max() < 5e-3
+    assert abs(solution.g0 - reference.g0) < 2e-3
+    return reference, solution, problem
+
+
+@pytest.mark.parametrize(("q0fac", "pmeant"), [(0.5, 27.6815), (2.0, 41.8104)])
+def test_flows_are_scaled_by_q0fac_as_upstream(q0fac: float, pmeant: float) -> None:
+    """params.q0fac multiplies every flow (upstream greens.cpp: q = qdata * q0fac); it was ignored before.
+
+    The mean tissue PO2 values are upstream's from docs/greens_audit.md (36.3055 at q0fac 1; the solver stayed there
+    and was off by up to 9.7 mmHg in the tissue).
+    """
+    greens = pytest.importorskip("greens")
+    params = dataclasses.replace(greens.SoluteParams(), errfac=1e-6, q0fac=q0fac)
+    reference, solution, problem = assert_solver_matches_upstream(*diamond(), params, greens.Resistance())
+    assert reference.pmeant == pytest.approx(pmeant, abs=1e-3)
+    assert solution.pt.mean() == pytest.approx(pmeant, abs=2e-3)
+    assert np.allclose(problem.qq, q0fac * np.array([1.0, 0.5, 0.5, 0.5, 0.5, 1.0]))
+
+
+def test_the_low_flow_criterion_uses_the_scaled_flows() -> None:
+    """Upstream tests |q| q0fac (hd + 0.01) < lowflowcrit m0: the low-flow branch of the branched network (0.1 nl/min)
+    is an ordinary segment at q0fac 3, in upstream and here, and the two solutions agree."""
+    network, po2, params, resistance, unscaled = branched_problem()
+    assert unscaled.lowflow.tolist() == [False, False, False, False, True]
+    scaled = dataclasses.replace(params, q0fac=3.0)
+    reference, _, problem = assert_solver_matches_upstream(network, po2, scaled, resistance)
+    assert not problem.lowflow.any() and not np.asarray(reference.lowflow).any()
+
+
+def test_a_two_dimensional_grid_is_refused() -> None:
+    """One point along z is upstream's 2D case (logarithmic kernels), which the 3D kernels solved wrongly before."""
+    greens = pytest.importorskip("greens")
+    network, po2 = diamond(grid=(8, 8, 1))
+    with pytest.raises(ValueError, match="three-dimensional"):
+        GreensProblem(network, po2, greens.SoluteParams(), greens.Resistance())
+
+
+def test_a_flowing_segment_without_flow_is_refused() -> None:
+    """A segment of type 4 or 5 with q = 0 (or NaN) would divide by zero in the convective march."""
+    greens = pytest.importorskip("greens")
+    for flow in (0.0, np.nan):
+        network, po2 = diamond(flows=(1.0, 1.0, flow, 1.0, flow, 1.0))
+        with pytest.raises(ValueError, match=r"finite nonzero flow.*\[3, 5\]"):
+            GreensProblem(network, po2, greens.SoluteParams(), greens.Resistance())
+
+
+def test_a_non_positive_flow_scale_is_refused() -> None:
+    """q0fac of zero or below is refused as upstream's reader does (it gave a meaningless field before)."""
+    greens = pytest.importorskip("greens")
+    for q0fac in (0.0, -1.0):
+        network, po2 = diamond()
+        params = dataclasses.replace(greens.SoluteParams(), q0fac=q0fac)
+        with pytest.raises(ValueError, match="q0fac must be positive"):
+            GreensProblem(network, po2, params, greens.Resistance())
+
+
+@pytest.mark.parametrize("empty_table", [False, True])
+def test_without_consumption_the_field_is_the_inlet_tension(empty_table: bool) -> None:
+    """m0 = 0 (the solver returned NaN before): no tissue sources, blood and tissue at the 60 mmHg of the inlet.
+
+    Upstream reaches 60.0008 mmHg mean tissue PO2 at errfac 1e-6 (59.9615 at its default 1e-4, the number in the
+    first version of docs/greens_audit.md); also with an empty resistance table.
+    """
+    greens = pytest.importorskip("greens")
+    params = dataclasses.replace(greens.SoluteParams(), errfac=1e-6, tissparam=(0.0, 10.5, 0.0))
+    resistance = greens.Resistance((), ()) if empty_table else greens.Resistance()
+    reference, solution, problem = assert_solver_matches_upstream(*diamond(), params, resistance)
+    assert reference.pmeant == pytest.approx(60.0008, abs=1e-3)
+    assert not solution.qt.any() and np.abs(solution.qv).max() < 1e-9
+    assert np.abs(solution.pt - 60.0).max() < 1e-9 and np.abs(solution.pv - 60.0).max() < 1e-9
+    assert abs(solution.g0 - 60.0) < 1e-9 and not problem.lowflow.any()
+
+
+def test_an_empty_resistance_table_means_no_wall_resistance() -> None:
+    """Resistance((), ()) is upstream's nresis = 0 (gamma1 = 0); GreensProblem raised on it before.
+
+    Upstream's mean tissue PO2 is 39.6871 mmHg at errfac 1e-6 (39.6703 at 1e-4, the number in docs/greens_audit.md),
+    against 36.3055 with the default table.
+    """
+    greens = pytest.importorskip("greens")
+    params = dataclasses.replace(greens.SoluteParams(), errfac=1e-6)
+    reference, solution, problem = assert_solver_matches_upstream(*diamond(), params, greens.Resistance((), ()))
+    assert not problem.gamma.any() and not np.asarray(reference.gamma1).any()
+    assert reference.pmeant == pytest.approx(39.6871, abs=1e-3) and solution.pt.mean() == pytest.approx(39.6871, abs=2e-3)
+
+
 def test_every_tissue_sum_runs_on_the_requested_device_with_one_convolver(monkeypatch: pytest.MonkeyPatch) -> None:
     """Residual, Jacobian and preconditioner all pass the device on, and the tissue convolver is built once.
 

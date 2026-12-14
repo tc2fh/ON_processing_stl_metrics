@@ -425,6 +425,19 @@ def run_main(workdir: str | Path, *, device: str | None = None, echo: bool = Tru
     50000 contour plane points). Upstream's error messages ("*** Error: ...") do not stop this function; they are
     returned in the `errors` field of the result.
 
+    Two VaryParams.dat parameters behave differently from the same parameter in SoluteParams.dat, in upstream
+    (main.cpp) and, for parity, here:
+      - diff[1] is used as written, in upstream's internal unit, which is 1e8 times the cm3 O2/cm/s/mmHg of
+        SoluteParams.dat (input.cpp multiplies the SoluteParams.dat value by 1e8, main.cpp does not): write
+        9.3749e-2 to get the 9.3749e-10 of SoluteParams.dat. The file value gives a meaningless field (measured on
+        a six segment network: mean tissue PO2 -2510 mmHg, not converged).
+      - p50 replaces the half-saturation PO2 in the Hill curve but not the limits and constants of its linear
+        continuations (input.cpp sets them once from the p50 of SoluteParams.dat: below 0.1 p50, above 5 p50). The
+        blood content then jumps at those two stale limits, and the run differs from one with the same p50 in
+        SoluteParams.dat wherever blood PO2 is outside the Hill range of either value (measured with inlet blood at
+        190 mmHg and p50 26.7 over a SoluteParams.dat p50 of 40.2: blood PO2 differs by up to 4.1 mmHg; no
+        difference while blood stays between 4.02 and 133.5 mmHg).
+
     Args:
         workdir: Directory holding the input files.
         device: "cpu" or "gpu" to override the useGPU number in SoluteParams.dat, or None to follow the file

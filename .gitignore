@@ -10,11 +10,19 @@ __pycache__/
 # Exceeds GitHub's 100MB file size limit
 /Result.to-labelfield-8_bits0000.surf.stl
 
-# Local data, cluster output and solver logs
-/Harvard_Manual_Optic_decimated_1mfaces/
+# Local data, cluster output and solver logs. Of the data folder only the small shared files are kept
+# (see README.md): the two-body network with its skeleton, the mesh of the two bodies, the nerve region labels.
+/Harvard_Manual_Optic_decimated_1mfaces/*
+!/Harvard_Manual_Optic_decimated_1mfaces/netflow_two_bodies_radii2_ends/
+!/Harvard_Manual_Optic_decimated_1mfaces/two_bodies_end_labels.csv
+!/Harvard_Manual_Optic_decimated_1mfaces/nerve_regions.npz
+!/Harvard_Manual_Optic_decimated_1mfaces/*.bodies_1_3_by_area.*
 /Harvard_Manual_Optic_full_33mfaces/
 /cluster_results/
 /p.out
 
 # Screenshots written by the web viewer tests for human review
 /tests/artifacts/
+
+# Each user's own cluster settings (written from cluster/config.example.sh)
+/cluster/config.sh

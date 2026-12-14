@@ -1,0 +1,152 @@
+{
+ "input_folder": "../netflow_two_bodies_radii2",
+ "labels_file": "../two_bodies_end_labels.csv",
+ "inlet_pressure_mmhg": 62.0,
+ "venous_pressure_mmhg": 6.0,
+ "inlet_velocity_cm_s": 3.4,
+ "c": 6.605362182653873e-05,
+ "c_found": true,
+ "target_inflow_nl_min": 189875.2617994659,
+ "limit_inflow_nl_min": 5286229.876355751,
+ "rounding_pressure_change_mmhg": 8.96956935392268e-08,
+ "trees": [
+  {
+   "tree": 2,
+   "inlets": [
+    {
+     "node": 4348,
+     "inflow_nl_min": 189875.26179946694,
+     "first_segment_velocity_mm_s": 34.00000000000019
+    }
+   ],
+   "total_outflow_nl_min": 189875.26179946662,
+   "outlets": 344,
+   "capped_outlets": 0
+  },
+  {
+   "tree": 1,
+   "inlets": [
+    {
+     "node": 1518,
+     "inflow_nl_min": 42204.33084059137,
+     "first_segment_velocity_mm_s": 4.839814927228815
+    }
+   ],
+   "total_outflow_nl_min": 42204.33084059139,
+   "outlets": 61,
+   "capped_outlets": 0
+  }
+ ],
+ "labels": [
+  {
+   "x_um": 19195.1,
+   "y_um": 4560.4,
+   "z_um": 952.1,
+   "label": "inlet",
+   "note": "dark blue trunk end, posterior ciliary artery (owner and clinical collaborator, 2026-12-13); calibration inlet",
+   "node": 4348,
+   "node_numbering": "output",
+   "distance_um": 0.05007863815976148
+  },
+  {
+   "x_um": 19895.6,
+   "y_um": 7426.6,
+   "z_um": 7020.8,
+   "label": "inlet",
+   "note": "orange trunk end after removal of its end fork, posterior ciliary artery (owner, 2026-12-13)",
+   "node": 1518,
+   "node_numbering": "output",
+   "distance_um": 0.04472080052818334
+  },
+  {
+   "x_um": 20182.9,
+   "y_um": 7273.0,
+   "z_um": 6692.6,
+   "label": "closed",
+   "note": "spur of the orange end fork (owner's decision on the page .lavish/two-body-network.html, 2026-12-13)",
+   "node": 1579,
+   "node_numbering": "input",
+   "distance_um": 0.04815070092937795
+  },
+  {
+   "x_um": 20055.9,
+   "y_um": 7785.6,
+   "z_um": 7262.0,
+   "label": "closed",
+   "note": "spur of the orange end fork (owner's decision on the page .lavish/two-body-network.html, 2026-12-13)",
+   "node": 1565,
+   "node_numbering": "input",
+   "distance_um": 0.04252916646388459
+  },
+  {
+   "x_um": 8346.5,
+   "y_um": 7943.0,
+   "z_um": 5313.9,
+   "label": "closed",
+   "note": "end 1: skeleton spur inside a wide vessel; owner's label on the page .lavish/end-labels.html, 2026-12-13",
+   "node": 840,
+   "node_numbering": "input",
+   "distance_um": 0.057894732056969975
+  },
+  {
+   "x_um": 4975.3,
+   "y_um": 4692.0,
+   "z_um": 1202.3,
+   "label": "closed",
+   "note": "end 4: side pocket of a wide vessel; owner's label on the page .lavish/end-labels.html, 2026-12-13",
+   "node": 2141,
+   "node_numbering": "input",
+   "distance_um": 0.047693710276757416
+  },
+  {
+   "x_um": 5937.2,
+   "y_um": 5195.7,
+   "z_um": 966.4,
+   "label": "closed",
+   "note": "end 5: the vessel goes on, a ring broken by the tree skeleton; owner's label on the page .lavish/end-labels.html, 2026-12-13",
+   "node": 2397,
+   "node_numbering": "input",
+   "distance_um": 0.045507471913929544
+  },
+  {
+   "x_um": 4569.6,
+   "y_um": 4527.3,
+   "z_um": 869.9,
+   "label": "closed",
+   "note": "end 7: thin vessel read too wide; owner's label on the page .lavish/end-labels.html, 2026-12-13",
+   "node": 2119,
+   "node_numbering": "input",
+   "distance_um": 0.08096054594682135
+  },
+  {
+   "x_um": 4328.2,
+   "y_um": 5236.8,
+   "z_um": 863.3,
+   "label": "closed",
+   "note": "end 8: thin vessel read too wide; owner's label on the page .lavish/end-labels.html, 2026-12-13",
+   "node": 2369,
+   "node_numbering": "input",
+   "distance_um": 0.05567692520222548
+  },
+  {
+   "x_um": 13024.4,
+   "y_um": 5720.7,
+   "z_um": 935.2,
+   "label": "closed",
+   "note": "end 10: skeleton spur inside the trunk (rule); owner's label on the page .lavish/end-labels.html, 2026-12-13",
+   "node": 3287,
+   "node_numbering": "input",
+   "distance_um": 0.062234556317507725
+  },
+  {
+   "x_um": 6449.5,
+   "y_um": 6481.5,
+   "z_um": 1902.4,
+   "label": "closed",
+   "note": "end 11: skeleton spur inside its vessel (rule); owner's label on the page .lavish/end-labels.html, 2026-12-13",
+   "node": 3028,
+   "node_numbering": "input",
+   "distance_um": 0.041121770389898296
+  }
+ ]
+}

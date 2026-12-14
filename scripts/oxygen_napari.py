@@ -30,6 +30,9 @@ replaced as a whole by the next result:
   territories (hidden): Labels, tip index + 1, 0 outside every territory.
   capillary source (hidden): Image of the oxygen the capillary blood gives to each cell, NaN outside territories.
   tips (hidden): Points colored by venous PO2, sized by tip flow, with the values of the tip as features.
+  nerve regions (hidden, only for a result of a run with --regions, kept apart from the layers above): Labels of
+    the regions, 3 core, 2 gap, 1 sheath, 0 surroundings, on a view of the saved array; replaced as a whole by the next
+    result, and the summary then lists the statistics of each region.
 
 Convergence: the layer names of a result that did not converge end in NOT CONVERGED, and the viewer's corner text then
 carries the line OXYGEN NOT CONVERGED (the layers' metadata flag "not_converged"; Labels cannot carry it). Colorbars:
@@ -105,6 +108,7 @@ RED = "color: #e74c3c"
 ORANGE = "color: #e67e22"
 TREE_PREFIX = "whole tree "
 TREE_LAYERS = (TISSUE, VESSEL, "territories", "capillary source", "tips")  # in this order
+REGION_LAYER = "nerve regions"  # layer of the region labels (not one of TREE_LAYERS: it exists only with regions)
 SOURCE_BAR = "capillary source [cm3 O2/s per cell]"
 
 
@@ -302,6 +306,24 @@ def whole_tree_layers(data: dict, network: netflow.Network) -> tuple[list[napari
     return layers, names[: len(layers)]
 
 
+def regions_layer(data: dict) -> napari.layers.Labels | None:
+    """Build the hidden Labels layer of the nerve regions of a whole-tree result (a view of its array, no copy).
+
+    Args:
+        data: Result of scripts.oxygen_whole_tree.load that passed check_tree.
+
+    Returns:
+        The layer, or None for a result without the `regions` array (a run without --regions).
+    """
+    if "regions" not in data:
+        return None
+    h, ok = data["spacing"], data["summary"]["converged"]
+    return napari.layers.Labels(
+        data["regions"].transpose(2, 1, 0), name=TREE_PREFIX + REGION_LAYER + ("" if ok else NOT_CONVERGED),
+        scale=(h, h, h), translate=data["origin"][::-1] + h / 2, units=("um",) * 3, opacity=0.5, visible=False,
+    )  # fmt: skip
+
+
 class OxygenPanel(QScrollArea):
     """Dock panel that solves tissue oxygen in the 2D view's box and shows it as layers.
 
@@ -340,6 +362,7 @@ class OxygenPanel(QScrollArea):
         self.region, self.status, self.summary, self.note = TextLabel(), TextLabel(), TextLabel(), TextLabel()
         self.tree_note, self.tree_status, self.tree_summary = TextLabel(), TextLabel(), TextLabel()
         self.tree_layers: list[napari.layers.Layer] = []  # the layers of the displayed whole-tree result
+        self.region_layer: napari.layers.Labels | None = None  # its nerve regions layer, if it has regions
         self.tree_base, self.tree_converged = "", True  # its summary text and convergence
         self.tree_flow, self.tree_used = flow_panel.result, None  # the first flow; the flow shown with the result
         self.staging: Path | None = None  # the folder the running whole-tree solver writes into
@@ -841,7 +864,7 @@ class OxygenPanel(QScrollArea):
         wanted = {
             "spacing": self.tree_spacing.value(), "tissue_distance": self.band.value(),
             "capillary": self.capillaries.isChecked(), "margin": TREE_MARGIN, "inlet_po2": INLET_PO2,
-            "float32": False, **dict.fromkeys(TREE_UNSET),
+            "float32": False, "advected": False, **dict.fromkeys(TREE_UNSET),
         }  # fmt: skip
         parameters = json.loads(json.dumps(dataclasses.asdict(NERVE_PARAMS)))
         capillary_wanted = json.loads(json.dumps(dataclasses.asdict(CAPILLARY_PARAMS))) if wanted["capillary"] else None
@@ -1009,6 +1032,7 @@ class OxygenPanel(QScrollArea):
             data = load(path)
             check_tree(data, self.flow.network)
             layers, names = whole_tree_layers(data, self.flow.network)
+            region = regions_layer(data)
             text = f"{path.name}\n{tree_summary(data)}"
             point = self.viewer.dims.point[0]
             self.swapping = True
@@ -1016,13 +1040,22 @@ class OxygenPanel(QScrollArea):
                 swap_layers(self.viewer.layers, old, layers, names)
             finally:
                 self.swapping = False
+            before = self.region_layer if self.region_layer in self.viewer.layers else None
+            if region is not None:
+                name, place = region.name, len(self.viewer.layers)
+                self.viewer.layers.insert(self.viewer.layers.index(before) if before else place, region)
+            if before is not None:
+                self.viewer.layers.remove(before)
+            if region is not None:
+                region.name = name  # napari renamed it while the old layer held the name
         except Exception as error:  # noqa: BLE001 - whatever fails, the panel must keep its previous state
             reason = f"the file lacks the entry {error}" if isinstance(error, KeyError) else str(error)
             self.fail(self.tree_status, f"{path.name} cannot be shown: {reason}", type(error).__name__)
             self.refresh()
             return
-        for layer in self.tree_layers:
+        for layer in (*self.tree_layers, *([self.region_layer] if self.region_layer else [])):
             empty_layer(layer)
+        self.region_layer = region
         self.tree_layers, self.tree_base, self.tree_converged = layers, text, data["summary"]["converged"]
         self.tree_used = self.flow.result
         for layer in (*layers[:2], *layers[4:]):
