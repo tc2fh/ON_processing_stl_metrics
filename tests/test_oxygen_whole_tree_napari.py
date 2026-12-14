@@ -1178,8 +1178,10 @@ def test_a_saved_result_is_shown_without_a_run_and_recompute_runs(make_panel, co
 
 
 @pytest.mark.parametrize(
-    "change", ["band", "margin", "inlet", "m0", "float32", "tree_params", "capillary_params", "capillary_flag"]
-)
+    "change",
+    ["band", "margin", "inlet", "m0", "float32", "advected", "territories_from", "tree_params", "capillary_params",
+     "capillary_flag"],
+)  # fmt: skip
 def test_a_saved_result_with_other_options_or_parameters_is_not_reused(make_panel, copy_of_ran, change) -> None:
     """Any difference of the options or parameters in the JSON makes the button say Run and the note say why.
 
@@ -1199,6 +1201,8 @@ def test_a_saved_result_with_other_options_or_parameters_is_not_reused(make_pane
         "inlet": lambda: summary["options"].update(inlet_po2=80.0),
         "m0": lambda: summary["options"].update(m0=0.1),
         "float32": lambda: summary["options"].update(float32=True),
+        "advected": lambda: summary["options"].update(advected=True),
+        "territories_from": lambda: summary["options"].update(territories_from="reference.npz"),
         "tree_params": lambda: summary["solute_params"].update(p50=40.0),
         "capillary_params": lambda: summary["capillary_params"].update(perfusion=7.0),
         "capillary_flag": lambda: summary.update(capillary_params=None),

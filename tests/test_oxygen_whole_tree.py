@@ -11,12 +11,16 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import netflow
 import numpy as np
 import pytest
+from greens import Resistance
 
+from oxygen_field import CapillaryParams
+from oxygen_field.physics import DIFF_TO_UNIT
 from scripts import oxygen_whole_tree as owt
 from scripts.oxygen_defaults import CAPILLARY_PARAMS
 from tests.test_oxygen_field import make_vessels
@@ -29,18 +33,17 @@ BASE = ["--device", "cpu", "--margin", "40"]
 OPTIONS = [*BASE, "--tissue-distance", "80"]
 
 
-@pytest.fixture(scope="module")
-def tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Folder with Network.dat and RheolParams.dat of the synthetic tree (inflow 2.4 nl/min, outlets at 20 mmHg).
+def write_tree(folder: Path, points: list = POINTS) -> Path:
+    """Write Network.dat and RheolParams.dat of the synthetic tree (inflow 2.4 nl/min, outlets at 20 mmHg).
 
     Args:
-        tmp_path_factory: Pytest factory of temporary folders.
+        folder: The (existing) folder.
+        points: Node coordinates (um), default POINTS.
 
     Returns:
         The folder.
     """
-    folder = tmp_path_factory.mktemp("tree")
-    net, _ = make_vessels(POINTS, SEGMENTS, DIAMETERS, [2.4, 1.4, 1.0, 0.7, 0.7, 0.5, 0.5, 0.0])
+    net, _ = make_vessels(points, SEGMENTS, DIAMETERS, [2.4, 1.4, 1.0, 0.7, 0.7, 0.5, 0.5, 0.0])
     net = dataclasses.replace(
         net, bcnodname=np.array([1, 5, 6, 7, 8]), bctyp=np.array([2, 0, 0, 0, 0]),
         bcprfl=np.array([2.4, 20, 20, 20, 20.0]), bchd=np.full(5, 0.4),
@@ -48,6 +51,19 @@ def tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
     net.to_file(folder / "Network.dat")
     netflow.RheolParams(consthd=0.4, phaseseparation=False).to_file(folder / "RheolParams.dat")
     return folder
+
+
+@pytest.fixture(scope="module")
+def tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Folder with the synthetic tree.
+
+    Args:
+        tmp_path_factory: Pytest factory of temporary folders.
+
+    Returns:
+        The folder.
+    """
+    return write_tree(tmp_path_factory.mktemp("tree"))
 
 
 @pytest.fixture(scope="module")
@@ -715,3 +731,269 @@ def test_territory_block_sheath_keeps_territories_out_of_the_sheath_too(tree: Pa
     assert owt.load(tmp_path / "nerve.npz")["summary"]["options"]["territory_block"] == "nerve"
     default = cli(tree, tmp_path / "d.npz", *options)["summary"]["options"]["territory_block"]
     assert default == "nerve"
+
+
+CAP = ["--capillary", "--tissue-distance", "80"]
+
+
+def reference_run(tree: Path, out: Path, *extra: str) -> dict:
+    """A saved run with capillaries at 50 um (the usual reference).
+
+    Args:
+        tree: The tree folder.
+        out: OUT.npz path.
+        *extra: Further command line arguments.
+
+    Returns:
+        What `load` returns for the run.
+    """
+    return cli(tree, out, *CAP, *extra)
+
+
+def test_territories_from_a_reference_reproduce_it_with_its_parameters_and_statistics(
+    runs: dict[str, Path], tree: Path, tmp_path: Path
+) -> None:
+    """With --territories-from the run takes the grid, the cells, the volumes, the conductances and the capillary
+    parameters of the reference (its perfusion 30, not the default), the same options reproduce the reference field, the
+    tip positions are saved, and the JSON records the file, its SHA-256, the stored conductance and the cells counted in
+    the territory statistic.
+
+    Args:
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+    """
+    ref = owt.load(runs["cap"])
+    same = cli(tree, tmp_path / "same.npz", *CAP, "--territories-from", str(runs["cap"]))
+    assert np.array_equal(same["po2"], ref["po2"]) and np.array_equal(same["territory"], ref["territory"])
+    assert same["summary"]["capillary_params"] == ref["summary"]["capillary_params"]
+    assert same["summary"]["capillary_params"]["perfusion"] == 30.0
+    info = same["summary"]["territories_from"]
+    assert info["conductance"] == "stored" and info["file"] == str(runs["cap"].resolve())
+    assert info["sha256"] == hashlib.sha256(runs["cap"].read_bytes()).hexdigest() and "tip_conductance" in ref
+    assert info["cells"] == same["summary"]["tissue"]["territory"]["count"] > 0 and info["not_tissue"] == 0
+    assert ref["summary"]["territories_from"] is None
+    assert np.array_equal(ref["tip_position"], np.array(POINTS, float)[ref["tip_node"]])
+
+
+def test_the_territory_statistic_follows_the_reference_cells_that_are_tissue(
+    runs: dict[str, Path], tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a reference the statistic "territory" covers the reference's territory cells that are tissue in the run,
+    whatever the run's own territory array says (cells of a closed tip count), lumen cells that dropped out do not, and
+    the JSON counts the cells counted and those that are not tissue now.
+
+    Args:
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    ref = owt.load(runs["cap"])
+    owned = np.flatnonzero(ref["territory"].ravel() >= 0)
+    tissue = ref["tissue"].copy()
+    tissue.flat[owned[:5]] = False  # five reference cells are lumen now
+    territory = np.where(ref["territory"] == 0, -1, ref["territory"])  # the run's own array lost tip 0 (closed)
+    patch_solve(monkeypatch, tissue=tissue, territory=territory)
+    run = cli(tree, tmp_path / "r.npz", *CAP, "--territories-from", str(runs["cap"]))
+    mask = (ref["territory"] >= 0) & tissue
+    stats = run["summary"]["tissue"]
+    assert stats["territory"] == owt.tissue_stats(run["po2"], mask, 50.0)
+    assert stats["band"] == owt.tissue_stats(run["po2"], tissue & ~(ref["territory"] >= 0), 50.0)
+    assert run["summary"]["territories_from"]["cells"] == int(mask.sum()) and mask.sum() == len(owned) - 5
+    assert run["summary"]["territories_from"]["not_tissue"] == 5
+
+
+def test_the_recomputed_conductance_follows_density_diffusion_and_empty_tips(
+    tree: Path, tmp_path: Path
+) -> None:
+    """A reference file without `tip_conductance` gets k_L rho_L V_i from its own JSON: for a run with another length
+    density, maximum consumption and Michaelis constant it equals the stored value; with another tissue diffusion in the
+    JSON it equals the independent computation with that diffusion; a tip without cells gets 0.
+
+    Args:
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+    """
+    ref = reference_run(tree, tmp_path / "dense.npz", "--length-density", "400", "--m0", "2e-4", "--km", "5")
+    data, summary = dict(ref), ref["summary"]
+    del data["summary"], data["tip_conductance"]
+    data["spacing"] = np.float64(data["spacing"])
+    old = tmp_path / "old.npz"
+    np.savez_compressed(old, **data)
+    old.with_suffix(".json").write_text(json.dumps(summary), encoding="utf-8")
+    loaded, _, info = owt.load_reference(old)
+    assert info["conductance"] == "recomputed" and summary["capillary_params"]["length_density"] == 400.0
+    assert np.allclose(loaded.conductance, ref["tip_conductance"], rtol=1e-12, atol=0.0)
+    summary["solute_params"]["diff"] = 9e-10
+    data["tip_cells"] = np.array([0, *data["tip_cells"][1:]])
+    odd = tmp_path / "odd.npz"
+    np.savez_compressed(odd, **data)
+    odd.with_suffix(".json").write_text(json.dumps(summary), encoding="utf-8")
+    loaded, _, _ = owt.load_reference(odd)
+    k_l = CapillaryParams(**summary["capillary_params"]).conductance(Resistance(), 9e-10 * DIFF_TO_UNIT)
+    expected = k_l * 400.0e-6 * data["tip_volume"]
+    assert loaded.conductance[0] == 0.0 and np.allclose(loaded.conductance[1:], expected[1:], rtol=1e-12, atol=0.0)
+    assert not np.allclose(loaded.conductance[1:], ref["tip_conductance"][1:], rtol=1e-3)
+
+
+def test_the_box_of_the_reference_is_taken_without_box_like(tree: Path, tmp_path: Path) -> None:
+    """Without --box-like the grid is the reference's even where the run's own box (margin 40) would differ.
+
+    Args:
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+    """
+    wide = reference_run(tree, tmp_path / "wide.npz", "--margin", "80")
+    own = cli(tree, tmp_path / "own.npz", *CAP)
+    assert own["po2"].shape != wide["po2"].shape
+    run = cli(tree, tmp_path / "run.npz", *CAP, "--territories-from", str(tmp_path / "wide.npz"))
+    assert run["po2"].shape == wide["po2"].shape and np.array_equal(run["origin"], wide["origin"])
+    assert np.array_equal(run["territory"], wide["territory"])
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--territories-from", "RUN"], "need --capillary"),
+        (["--capillary", "--territories-from", "NOTHING"], "needs the saved run"),
+        (["--capillary", "--territories-from", "RUN"], "has no capillaries"),
+        (["--capillary", "--territories-from", "BOGUS"], "no usable parameters"),
+        (["--capillary", "--spacing", "25", "--territories-from", "CAP"], "another grid"),
+        (["--capillary", "--box-like", "WIDE", "--territories-from", "CAP"], "different grids"),
+        (["--capillary", "--territories-from", "BALLS"], "overlap"),
+        (["--capillary", "--territories-from", "CHAIN"], "use its reference"),
+        (["--capillary", "--perfusion", "60", "--territories-from", "CAP"], "no effect with --territories-from"),
+        (["--capillary", "--sizing", "anatomy", "--territories-from", "CAP"], "no effect with --territories-from"),
+    ],
+)
+def test_bad_territories_from_gives_a_one_line_error_and_writes_nothing(
+    extra: list[str], message: str, runs: dict[str, Path], tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """No --capillary, a missing reference, a reference without capillary parameters or with an unknown key in them,
+    another spacing, a --box-like box that is not the reference's, a reference with overlapping territories, a chained
+    reference and ignored sizing options each exit with code 2 and a message, and nothing is written.
+
+    Args:
+        extra: The arguments (NOTHING, RUN, CAP, WIDE, BALLS, BOGUS and CHAIN are replaced by paths).
+        message: Text the error must contain.
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+        capsys: Pytest capture fixture.
+    """
+    reference_run(tree, tmp_path / "balls.npz", "--shape", "balls")
+    cli(tree, tmp_path / "wide.npz", "--margin", "80", "--tissue-distance", "80")
+    cli(tree, tmp_path / "chain.npz", *CAP, "--territories-from", str(runs["cap"]))
+    shutil.copy(runs["cap"], tmp_path / "bogus.npz")
+    summary = json.loads(runs["cap"].with_suffix(".json").read_text(encoding="utf-8"))
+    summary["capillary_params"]["bogus"] = 1
+    (tmp_path / "bogus.json").write_text(json.dumps(summary), encoding="utf-8")
+    names = {
+        "NOTHING": tmp_path / "nothing", "RUN": runs["h"], "CAP": runs["cap"], "WIDE": tmp_path / "wide.npz",
+        "BALLS": tmp_path / "balls.npz", "BOGUS": tmp_path / "bogus.npz", "CHAIN": tmp_path / "chain.npz",
+    }  # fmt: skip
+    extra = [str(names.get(a, a)) for a in extra]
+    with pytest.raises(SystemExit) as stop:
+        owt.main([str(tmp_path / "x.npz"), "--tree", str(tree), *BASE, "--tissue-distance", "80", *extra])
+    assert stop.value.code == 2 and message in capsys.readouterr().err
+    assert not (tmp_path / "x.npz").exists()
+
+
+def test_the_output_may_not_be_the_reference_and_a_wrong_spacing_fails_before_the_flow_solve(
+    runs: dict[str, Path], tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Writing over the reference file is refused and leaves it unchanged; a spacing other than the reference's is
+    refused before the flow is solved.
+
+    Args:
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+        monkeypatch: Pytest monkeypatch fixture.
+        capsys: Pytest capture fixture.
+    """
+    own = str(shutil.copy(runs["cap"], tmp_path / "self.npz"))
+    shutil.copy(runs["cap"].with_suffix(".json"), tmp_path / "self.json")
+    before = Path(own).read_bytes()
+    with pytest.raises(SystemExit):
+        owt.main([own, "--tree", str(tree), "--spacing", "50", *BASE, *CAP, "--territories-from", own])
+    assert "must not be the reference" in capsys.readouterr().err and Path(own).read_bytes() == before
+    monkeypatch.setattr(owt.netflow, "simulate", lambda *a, **k: pytest.fail("the flow was solved"))
+    with pytest.raises(SystemExit):
+        owt.main([str(tmp_path / "x.npz"), "--tree", str(tree), "--spacing", "25", *BASE, *CAP,
+                  "--territories-from", str(runs["cap"])])  # fmt: skip
+    assert "another grid" in capsys.readouterr().err
+
+
+def test_the_runner_hands_the_tip_positions_to_the_solver(
+    runs: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """On a tree whose two open tips (nodes 4 and 5) swapped places the same nodes mean other tips: the run stops with a
+    one-line error naming them, exit code 2, and writes nothing.
+
+    Args:
+        runs: The saved runs.
+        tmp_path: Temporary folder.
+        capsys: Pytest capture fixture.
+    """
+    points = list(POINTS)
+    points[4], points[5] = points[5], points[4]
+    (tmp_path / "swapped_tree").mkdir()
+    swapped = write_tree(tmp_path / "swapped_tree", points)
+    with pytest.raises(SystemExit) as stop:
+        owt.main([str(tmp_path / "x.npz"), "--tree", str(swapped), "--spacing", "50", *BASE, *CAP,
+                  "--territories-from", str(runs["cap"])])  # fmt: skip
+    err = capsys.readouterr().err
+    assert stop.value.code == 2 and "tips [4, 5] of this run lie elsewhere" in err and not (tmp_path / "x.npz").exists()
+
+
+@pytest.mark.parametrize("reference_advected", [False, True])
+def test_a_run_keeps_its_own_advected_choice(
+    reference_advected: bool, runs: dict[str, Path], tree: Path, tmp_path: Path
+) -> None:
+    """Whether the capillary blood is advected is the run's own option, not the reference's: the JSON records it, the
+    capillary blood tension is saved only for an advected run, and the field differs from the reference's.
+
+    Args:
+        reference_advected: Whether the reference run is advected.
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+    """
+    path = tmp_path / "ref.npz" if reference_advected else runs["cap"]
+    ref = reference_run(tree, path, "--advected") if reference_advected else owt.load(path)
+    run_flag = [] if reference_advected else ["--advected"]
+    run = cli(tree, tmp_path / "run.npz", *CAP, *run_flag, "--territories-from", str(path))
+    assert run["summary"]["capillary_params"]["advected"] is (not reference_advected)
+    assert ref["summary"]["capillary_params"]["advected"] is reference_advected
+    assert ("capillary_po2" in run) is (not reference_advected) and np.array_equal(run["territory"], ref["territory"])
+    assert np.abs(run["po2"] - ref["po2"]).max() > 1e-4
+
+
+def test_a_different_tissue_definition_is_warned_about(
+    runs: dict[str, Path], tree: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """Another --tissue-distance, or --regions in only one of the two runs, gives one warning line on stderr and in the
+    JSON warnings that names both values; the run still completes. The same definition gives no such warning.
+
+    Args:
+        runs: The saved runs.
+        tree: The tree folder.
+        tmp_path: Temporary folder.
+        capsys: Pytest capture fixture.
+    """
+    same = cli(tree, tmp_path / "same.npz", *CAP, "--territories-from", str(runs["cap"]))
+    assert not any("tissue definition" in w for w in same["summary"]["warnings"])
+    capsys.readouterr()
+    other = cli(tree, tmp_path / "other.npz", "--capillary", "--tissue-distance", "120", "--territories-from",
+                str(runs["cap"]))  # fmt: skip
+    note = [w for w in other["summary"]["warnings"] if "tissue definition" in w]
+    assert len(note) == 1 and "--tissue-distance 120.0 here, 80.0 in the reference" in note[0]
+    assert note[0] in capsys.readouterr().err and other["summary"]["converged"]
+    shutil.copy(runs["cap"], tmp_path / "with_regions.npz")
+    summary = json.loads(runs["cap"].with_suffix(".json").read_text(encoding="utf-8"))
+    summary["options"]["regions"] = "nerve_regions.npz"
+    (tmp_path / "with_regions.json").write_text(json.dumps(summary), encoding="utf-8")
+    run = cli(tree, tmp_path / "r.npz", *CAP, "--territories-from", str(tmp_path / "with_regions.npz"))
+    assert any("--regions None here, 'nerve_regions.npz' in the reference" in w for w in run["summary"]["warnings"])

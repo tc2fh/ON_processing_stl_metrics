@@ -2,6 +2,18 @@
 
 Run:      python -m scripts.oxygen_whole_tree OUT.npz [--tree DIR] [--spacing 50] [--capillary] [options]
 Compare:  python -m scripts.oxygen_whole_tree --compare A.npz B.npz
+Fixed territories: add --territories-from REFERENCE.npz (needs --capillary): every tip uses the territory cells and the
+          exchange conductance of the same node in the reference run (a saved run with --capillary and the shape
+          "grown"), only its flow, hematocrit and entering tension are the run's own, so runs with different flows
+          (another inlet pressure, regulated diameters) can be compared; the grid is the reference's grid (as with
+          --box-like) and the slow territory building is skipped. The conductance is `tip_conductance` of the
+          reference where it is stored and else recomputed from the reference's .json (k_L rho_L V_i); the
+          capillary parameters and the shape are the reference's, so --perfusion, --length-density, --shape and
+          --sizing are refused; a run made with --territories-from cannot be a reference (use its own reference).
+          Tips are matched by node and, where the reference stored `tip_position`, checked by position.
+          OUT.json records "territories_from": the file, its SHA-256, which conductance was used, and the cells of
+          the reference's territories that are tissue in this run ("cells") and those that are not ("not_tissue");
+          "tissue.territory" is taken over the former (the cells of closed tips count, the dropped ones do not).
 Advected: add --advected (needs --capillary): the capillary blood flows from cell to cell (oxygen_field/advection.py)
 Regions:  add --regions nerve_regions.npz [--sheath-scale 0.1] [--gap-scale 1]
           [--territory-block nerve|sheath] (file of scripts/nerve_regions.py)
@@ -55,9 +67,18 @@ from pathlib import Path
 
 import netflow
 import numpy as np
+from greens import Resistance
 from scipy import ndimage
 
-from oxygen_field import FieldResult, region_extent, region_labels, solve, solve_grid
+from oxygen_field import (
+    CapillaryParams,
+    FieldResult,
+    ReferenceTerritories,
+    region_extent,
+    region_labels,
+    solve,
+    solve_grid,
+)
 from oxygen_field.physics import DIFF_TO_UNIT, UNIT_TO_CM3_PER_S
 from scripts.oxygen_defaults import (
     CAPILLARY_PARAMS,
@@ -221,13 +242,74 @@ def _strict(value: object) -> object:
     return None if isinstance(value, float) and not math.isfinite(value) else value
 
 
+def load_reference(path: str | Path) -> tuple[ReferenceTerritories, CapillaryParams, dict]:
+    """Read the territories of a saved run for --territories-from.
+
+    The conductance G_i of every tip is `tip_conductance` of the file when it has it (runs made after 2026-12-14);
+    otherwise it is recomputed as k_L rho_L V_i from the capillary and solute parameters in the run's .json (the
+    default wall resistance table, as every run of this runner uses), 0 for a tip that holds no cell. Only the arrays
+    that are needed are read.
+
+    Args:
+        path: OUT.npz of the reference run (its .json must be next to it).
+
+    Returns:
+        (the ReferenceTerritories, the reference's CapillaryParams, {"file": absolute path, "sha256": of the .npz,
+        "conductance": "stored" or "recomputed", "options": the reference's
+        --tissue-distance and --regions}).
+
+    Raises:
+        ValueError: If a file is missing, the .json lacks usable capillary or solute parameters, the run had no
+            capillaries, the shape "balls" (overlapping territories), or was itself made with --territories-from.
+    """
+    path = Path(path).with_suffix(".npz")
+    if not (path.is_file() and path.with_suffix(".json").is_file()):
+        raise ValueError(f"--territories-from needs the saved run {str(path)!r} and its .json next to it")
+    summary = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    if summary.get("territories_from") is not None:
+        raise ValueError(
+            f"--territories-from: the run {str(path)!r} was itself made with --territories-from (its closed tips "
+            f"are not in its territories): use its reference {summary['territories_from']['file']!r} instead"
+        )
+    if summary.get("capillary_params") is None:
+        raise ValueError(f"--territories-from: the run {str(path)!r} has no capillaries")
+    try:
+        params = CapillaryParams(**summary["capillary_params"])
+        diff = summary["solute_params"]["diff"]
+    except (KeyError, TypeError) as err:
+        raise ValueError(f"--territories-from: the .json of {str(path)!r} has no usable parameters ({err!r})") from err
+    if params.shape != "grown":
+        raise ValueError(f"--territories-from: the territories of {str(path)!r} overlap (shape 'balls')")
+    names = ("territory", "tip_node", "tip_volume", "tip_cells", "origin", "spacing", "tip_conductance", "tip_position")
+    with np.load(path) as file:
+        data = {name: file[name] for name in names if name in file.files}
+    missing = {"territory", "tip_node", "tip_volume", "tip_cells", "origin", "spacing"} - data.keys()
+    if missing:
+        raise ValueError(f"--territories-from: {str(path)!r} lacks {sorted(missing)} (not a run with capillaries)")
+    if "tip_conductance" in data:
+        conductance, how = data["tip_conductance"], "stored"
+    else:
+        k_l = params.conductance(Resistance(), diff * DIFF_TO_UNIT)
+        conductance = np.where(data["tip_cells"] > 0, k_l * params.length_density * 1.0e-6 * data["tip_volume"], 0.0)
+        how = "recomputed"
+    reference = ReferenceTerritories(
+        data["tip_node"], data["territory"], conductance, data["tip_volume"], data["tip_cells"], data["origin"],
+        float(data["spacing"]), data.get("tip_position"),
+    )  # fmt: skip
+    with path.open("rb") as stream:
+        sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    options = {key: summary.get("options", {}).get(key) for key in ("tissue_distance", "regions")}
+    return reference, params, {"file": path.resolve(), "sha256": sha256, "conductance": how, "options": options}
+
+
 def run(args: argparse.Namespace) -> dict:
     """Solve the flow and the oxygen field of a tree folder and write OUT.npz and OUT.json.
 
     Args:
         args: Parsed options (see `main`): out (must end in .npz; its folder is created), tree, spacing, margin,
             box_like, tissue_distance (number or None), device, float32, inlet_po2, m0, km, capillary, perfusion,
-            length_density, shape, sizing, advected, regions (file or None), sheath_scale, gap_scale.
+            length_density, shape, sizing, advected, regions (file or None), sheath_scale, gap_scale,
+            territories_from (file or None).
 
     Returns:
         The JSON summary that was written.
@@ -235,7 +317,9 @@ def run(args: argparse.Namespace) -> dict:
     Raises:
         ValueError: For an output path that does not end in .npz, a spacing that is not positive, a negative or
             non-finite margin or tissue distance, a tree folder without its two files, a missing --box-like run, or a
-            spacing that does not divide the --box-like box into whole cells.
+            spacing that does not divide the --box-like box into whole cells, a --territories-from run that cannot be
+            used (`load_reference`), is the output file, or whose grid is not the grid of this run or whose tips do
+            not match the tree's.
     """
     out, tree = Path(args.out), Path(args.tree)
     if out.suffix != ".npz":
@@ -256,21 +340,37 @@ def run(args: argparse.Namespace) -> dict:
     missing = [name for name in ("Network.dat", "RheolParams.dat") if not (tree / name).is_file()]
     if missing:
         raise ValueError(f"the tree folder {str(tree)!r} has no {' and no '.join(missing)}")
-    box = None
-    if args.box_like is not None:
-        like = Path(args.box_like).with_suffix(".npz")
+    box = reference = reference_info = reference_params = None
+    if args.territories_from is not None:
+        reference, reference_params, reference_info = load_reference(args.territories_from)
+        if out.resolve() == reference_info["file"]:
+            raise ValueError("the output file must not be the reference file of --territories-from")
+        if abs(reference.spacing - args.spacing) > 1e-9 * args.spacing:
+            raise ValueError(
+                f"the reference territories are on another grid (spacing {reference.spacing:g} um) than --spacing "
+                f"{args.spacing:g}"
+            )
+    for name, option in (("--box-like", args.box_like), ("--territories-from", args.territories_from)):
+        if option is None:
+            continue
+        like = Path(option).with_suffix(".npz")
         if not (like.is_file() and like.with_suffix(".json").is_file()):
-            raise ValueError(f"--box-like needs the saved run {str(like)!r} and its .json next to it")
+            raise ValueError(f"{name} needs the saved run {str(like)!r} and its .json next to it")
         with np.load(like) as file:
             low, cell = file["origin"], float(file["spacing"])
         shape = json.loads(like.with_suffix(".json").read_text(encoding="utf-8"))["grid_shape"]
-        box = (low, low + np.array(shape) * cell)
-        cells = (box[1] - box[0]) / args.spacing
+        like_box = (low, low + np.array(shape) * cell)
+        cells = (like_box[1] - like_box[0]) / args.spacing
         if not np.allclose(cells, np.round(cells), rtol=0, atol=1e-9):
             raise ValueError(
-                f"--spacing {args.spacing:g} does not divide the box of {str(like)!r} ({box[1] - box[0]} um) "
+                f"--spacing {args.spacing:g} does not divide the box of {str(like)!r} ({like_box[1] - like_box[0]} um) "
                 "into whole cells"
             )
+        if box is not None and not all(
+            np.allclose(a, b, rtol=0, atol=1e-6) for a, b in zip(box, like_box, strict=True)
+        ):
+            raise ValueError("--box-like and --territories-from name runs with different grids")
+        box = like_box
     out.parent.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
     network = netflow.Network.from_file(tree / "Network.dat")
@@ -281,9 +381,8 @@ def run(args: argparse.Namespace) -> dict:
         NERVE_PARAMS, tissparam=(m0 if args.m0 is None else args.m0, km if args.km is None else args.km, third)
     )
     overrides = {k: v for k in CAPILLARY_OPTIONS if (v := getattr(args, k)) is not None}
-    capillary = (
-        dataclasses.replace(CAPILLARY_PARAMS, advected=args.advected, **overrides) if args.capillary else None
-    )
+    base = CAPILLARY_PARAMS if reference_params is None else reference_params  # the reference's own parameters
+    capillary = dataclasses.replace(base, advected=args.advected, **overrides) if args.capillary else None
     labels = scale = block = source = scales = None
     has_rim = False
     if args.regions is not None:
@@ -315,9 +414,21 @@ def run(args: argparse.Namespace) -> dict:
         network, flow, params, spacing=args.spacing, inlet_po2=args.inlet_po2, margin=args.margin, box=box,
         tissue_distance=distance, device=args.device, capillary=capillary,
         multigrid={"dtype": np.float32} if args.float32 else None,
-        consumption_scale=scale, territory_block=block,
+        consumption_scale=scale, territory_block=block, reference_territories=reference,
     )  # fmt: skip
 
+    if reference is not None:  # the tissue definition decides which cells consume: say when it is not the reference's
+        asked = {"tissue_distance": distance, "regions": args.regions}
+        differ = [
+            f"--{key.replace('_', '-')} {asked[key]!r} here, {reference_info['options'][key]!r} in the reference"
+            for key in asked
+            if (asked[key] is None) != (reference_info["options"][key] is None)
+            or (key == "tissue_distance" and asked[key] != reference_info["options"][key])
+        ]
+        if differ:
+            note = "the tissue definition differs from the reference's (" + "; ".join(differ) + ")"
+            result.warnings.append(note)
+            print(f"warning: {note}", file=sys.stderr)
     arrays = {
         f.name: v for f in dataclasses.fields(result)
         if f.name != "cell_consumption" and isinstance(v := getattr(result, f.name), np.ndarray)
@@ -334,6 +445,12 @@ def run(args: argparse.Namespace) -> dict:
     stats = {"all": tissue_stats(arrays["po2"], outside, result.spacing)}
     if capillary is not None:
         in_territory = result.territory >= 0
+        if reference is not None:  # the reference's cells that are tissue here (closed tips count, lumen cells do not)
+            in_territory = reference.owner >= 0
+            reference_info |= {
+                "cells": int((outside & in_territory).sum()),
+                "not_tissue": int((in_territory & ~result.tissue).sum()),
+            }
         stats["territory"] = tissue_stats(arrays["po2"], outside & in_territory, result.spacing)
         stats["band"] = tissue_stats(arrays["po2"], outside & ~in_territory, result.spacing)
     blood = None
@@ -374,6 +491,7 @@ def run(args: argparse.Namespace) -> dict:
         **({} if blood is None else {"capillary_blood": blood, "capillary_flow": result.capillary_flow}),
         "regions": regions,
         "regions_source": source,
+        "territories_from": reference_info,
     })  # fmt: skip
     out.with_suffix(".json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
     if not summary["converged"]:
@@ -566,6 +684,11 @@ def main(argv: list[str] | None = None) -> dict:
         "--territory-block", choices=("nerve", "sheath"),
         help="regions with --capillary: territories may not claim gap and core (nerve, default) or also not the sheath",
     )  # fmt: skip
+    parser.add_argument(
+        "--territories-from", type=Path, metavar="REFERENCE.npz",
+        help="capillary: use the territories (cells and conductances) of this saved run, with its grid (see the "
+        "module docstring)",
+    )  # fmt: skip
     parser.add_argument("--advected", action="store_true", help="capillary: blood flows from cell to cell")
     parser.add_argument("--perfusion", type=float, help="capillary: perfusion (ml/100 ml/min)")
     parser.add_argument("--length-density", type=float, help="capillary: length density (mm/mm3)")
@@ -582,9 +705,16 @@ def main(argv: list[str] | None = None) -> dict:
     ):
         parser.error("--sheath-scale, --gap-scale and --territory-block need --regions")
     if not args.compare and not args.capillary and (
-        args.advected or any(getattr(args, k) is not None for k in CAPILLARY_OPTIONS)
+        args.advected or args.territories_from or any(getattr(args, k) is not None for k in CAPILLARY_OPTIONS)
     ):
-        parser.error("--perfusion, --length-density, --shape, --sizing and --advected need --capillary")
+        parser.error(
+            "--perfusion, --length-density, --shape, --sizing, --advected and --territories-from need --capillary"
+        )
+    if args.territories_from and any(getattr(args, k) is not None for k in CAPILLARY_OPTIONS):
+        parser.error(
+            "--perfusion, --length-density, --shape and --sizing have no effect with --territories-from "
+            "(the reference's parameters are used)"
+        )
     try:
         if args.compare:
             return compare(*args.compare)

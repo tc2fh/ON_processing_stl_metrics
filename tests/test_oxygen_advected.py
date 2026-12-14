@@ -29,6 +29,7 @@ from tests.test_oxygen_capillary import (
     diamond,
     direct_uptake,
     pair_setup,
+    reference_of,
     star,
 )
 from tests.test_oxygen_field import make_vessels
@@ -629,3 +630,19 @@ def test_gpu_matches_cpu() -> None:
     assert np.allclose(cpu.po2, gpu.po2, rtol=1e-4, atol=1e-4, equal_nan=True)
     assert np.allclose(cpu.capillary_po2, gpu.capillary_po2, rtol=1e-4, atol=1e-3, equal_nan=True)
     assert gpu.capillary_uptake == pytest.approx(cpu.capillary_uptake, rel=1e-4)
+
+
+def test_advected_run_with_territories_of_a_reference_keeps_the_cells_and_conserves_oxygen() -> None:
+    """The advected solver on the territories of a reference run: the same flows reproduce the field, doubled flows keep
+    the cells, the volumes and the conductances, every territory cell has blood and oxygen is conserved."""
+    params = CapillaryParams(perfusion=40.0, advected=True)
+    kw = {**BOX, **TIGHT, "tissue_distance": 60.0, "capillary": params}
+    ref = solve(*branching_tree(0), **kw)
+    reference = reference_of(ref)
+    same = solve(*branching_tree(0), reference_territories=reference, **kw)
+    assert np.allclose(same.po2, ref.po2, rtol=1e-9, atol=1e-9, equal_nan=True)
+    assert np.allclose(same.capillary_po2, ref.capillary_po2, rtol=1e-9, atol=1e-9, equal_nan=True)
+    more = solve(*branching_tree(0, 2.0), reference_territories=reference, **kw)
+    conserve(more, 4)
+    assert np.array_equal(more.territory, ref.territory) and np.array_equal(more.tip_volume, ref.tip_volume)
+    assert np.array_equal(more.tip_conductance, ref.tip_conductance) and more.capillary_flow["unfed"] == 0

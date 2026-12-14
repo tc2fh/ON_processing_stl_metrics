@@ -119,7 +119,9 @@ TREE_FOLDER = "whole_tree_results"  # next to the tree's Network.dat
 SOURCE_BAR = "capillary source [cm3 O2/s per cell]"
 TREE_MARGIN = 100.0  # um of tissue around the vessels in a whole-tree run (the runner's default, passed explicitly)
 # Options of a whole-tree run that the panel never sets: the runner's value when absent (None, or False for a switch).
-TREE_UNSET = ("regions", "m0", "km", "box_like", "perfusion", "length_density", "shape", "sizing")
+TREE_UNSET = (
+    "regions", "m0", "km", "box_like", "perfusion", "length_density", "shape", "sizing", "territories_from",
+)  # fmt: skip
 # Arrays a whole-tree file must hold, and the ones a file with capillary territories holds besides.
 TREE_ARRAYS = ("po2", "origin", "spacing", "tissue", "lumen", "piece_segment", "piece_position", "piece_po2",
                "segment_diameter", "summary")  # fmt: skip
@@ -1120,7 +1122,7 @@ class OxygenPanel(QScrollArea):
         wanted = {
             "spacing": self.tree_spacing.value(), "tissue_distance": self.band.value(),
             "capillary": self.capillaries.isChecked(), "margin": TREE_MARGIN, "inlet_po2": INLET_PO2,
-            "float32": False, **dict.fromkeys(TREE_UNSET),
+            "float32": False, "advected": False, **dict.fromkeys(TREE_UNSET),
         }  # fmt: skip
         parameters = json.loads(json.dumps(dataclasses.asdict(NERVE_PARAMS)))
         capillary_wanted = json.loads(json.dumps(dataclasses.asdict(CAPILLARY_PARAMS))) if wanted["capillary"] else None

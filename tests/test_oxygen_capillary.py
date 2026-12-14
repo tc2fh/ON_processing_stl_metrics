@@ -8,6 +8,9 @@ docs/capillary_territories_spec.md).
     the ball rule, that the bounded search radius does not change the result (forced to very small and very large
     starting radii), no overlap of grown regions, lumen cells excluded, overlap of balls, anatomy sizing, clipping
     by the grid edge;
+  - territories from a reference run (`given_territories`, `solve(reference_territories=...)`): the same run
+    reproduces the field with the building step skipped, scaled flows keep cells and volumes and move the tensions,
+    lumen cells drop out, a closed tip keeps consuming, mismatching tips and grids raise;
   - the compartment in the solver: one compartment in a closed box with uniform tissue against the 1-D capillary
     equation integrated with scipy (ladder item 2, equilibrated and short of equilibrium), oxygen conservation on a
     random branching network for both shapes, a network with different hematocrits and a tip fed by two segments with
@@ -17,6 +20,8 @@ docs/capillary_territories_spec.md).
 """
 
 from __future__ import annotations
+
+import dataclasses
 
 import numpy as np
 import pytest
@@ -357,12 +362,13 @@ def test_one_compartment_in_a_closed_box_matches_the_one_dimensional_capillary_e
     assert r.venous_outflow == pytest.approx(r.outflow - r.capillary_uptake)
 
 
-def branching_tree(seed: int) -> tuple:
+def branching_tree(seed: int, flow_scale: float = 1.0) -> tuple:
     """Binary tree with four tips: random node positions in a 400 um box, thin and resolved segments, flows that
     split at the nodes, one hematocrit.
 
     Args:
         seed: Random seed of the node positions.
+        flow_scale: Factor on every flow.
 
     Returns:
         (Network, FlowResult).
@@ -370,7 +376,7 @@ def branching_tree(seed: int) -> tuple:
     rng = np.random.default_rng(seed)
     pts = rng.uniform(40.0, 360.0, (8, 3))
     segs = [[0, 1], [1, 2], [1, 3], [2, 4], [2, 5], [3, 6], [3, 7]]
-    flow = np.array([2.4, 1.4, 1.0, 0.7, 0.7, 0.5, 0.5])
+    flow = np.array([2.4, 1.4, 1.0, 0.7, 0.7, 0.5, 0.5]) * flow_scale
     return make_vessels(pts, segs, [12.0, 28.0, 8.0, 6.0, 8.0, 6.0, 10.0], flow)
 
 
@@ -751,3 +757,211 @@ def test_territories_of_fewer_than_eight_cells_are_warned_about() -> None:
         capillary=CapillaryParams(),
     )
     assert r.tip_cells.tolist() == [3] and any("fewer than 8 cells" in w for w in r.warnings)
+
+
+SOLVE = {
+    "spacing": 25.0, "box": ((0.0,) * 3, (400.0,) * 3), "device": "cpu", "params": NERVE, "inlet_po2": 75.0,
+    "tol": 1e-7, "balance_tol": 1e-7, "linear_rtol": 1e-10, "tissue_distance": 60.0,
+}  # fmt: skip
+
+
+def reference_of(r: object) -> cap.ReferenceTerritories:
+    """The territories of a solved run as a reference.
+
+    Args:
+        r: The FieldResult of a run with capillaries.
+
+    Returns:
+        The ReferenceTerritories.
+    """
+    return cap.ReferenceTerritories(
+        r.tip_node, r.territory, r.tip_conductance, r.tip_volume, r.tip_cells, r.origin, r.spacing, r.tip_position
+    )
+
+
+def test_territories_of_a_reference_reproduce_the_run_and_skip_the_building(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same network with the territories of its own run gives the same field, the same tip arrays and no warning,
+    and `territories` is not called; the stored conductance is k_L rho_L V_i."""
+    net, fr = branching_tree(0)
+    params = CapillaryParams(perfusion=40.0)
+    ref = solve(net, fr, capillary=params, **SOLVE)
+    g = params.conductance(Resistance(), NERVE.diff * 1.0e8) * 300.0e-6 * ref.tip_volume
+    assert np.allclose(ref.tip_conductance, g, rtol=1e-12, atol=0.0)
+    monkeypatch.setattr("oxygen_field.solver.territories", lambda *a: pytest.fail("territories were built"))
+    r = solve(net, fr, capillary=params, reference_territories=reference_of(ref), **SOLVE)
+    assert r.converged and r.warnings == ref.warnings
+    assert np.allclose(r.po2, ref.po2, rtol=1e-9, atol=1e-9, equal_nan=True)
+    assert np.array_equal(r.territory, ref.territory) and np.array_equal(r.tip_cells, ref.tip_cells)
+    assert np.allclose(r.tip_uptake, ref.tip_uptake, rtol=1e-9) and np.allclose(r.tip_volume, ref.tip_volume)
+
+
+def test_scaled_flows_keep_the_territories_and_only_change_the_blood(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Doubling every flow with the territories of the reference: same cells and volumes, doubled tip flows and
+    capillary counts, closed oxygen balance, higher mean tension in the territories; without the option the volumes
+    double instead (the default is unchanged)."""
+    params = CapillaryParams(perfusion=40.0)
+    ref = solve(*branching_tree(0), capillary=params, **SOLVE)
+    net, fr = branching_tree(0, 2.0)
+    fixed = solve(net, fr, capillary=params, reference_territories=reference_of(ref), **SOLVE)
+    free = solve(net, fr, capillary=params, **SOLVE)
+    assert fixed.converged and np.array_equal(fixed.territory, ref.territory)
+    assert np.array_equal(fixed.tip_volume, ref.tip_volume) and np.array_equal(fixed.tip_cells, ref.tip_cells)
+    assert np.allclose(fixed.tip_flow, 2.0 * ref.tip_flow)
+    assert np.allclose(fixed.tip_capillaries, 2.0 * ref.tip_capillaries)
+    assert fixed.mass_balance_error < 1e-6 and fixed.consumption == pytest.approx(fixed.uptake + fixed.capillary_uptake)
+    inside = ref.territory >= 0
+    assert fixed.po2[inside].mean() > ref.po2[inside].mean()
+    assert np.allclose(free.tip_volume, 2.0 * ref.tip_volume) and free.tip_cells.sum() > ref.tip_cells.sum()
+
+
+def reference_from(
+    terr: cap.Territories, node_pos: np.ndarray, order: list | None = None, stored: bool = True
+) -> cap.ReferenceTerritories:
+    """Reference territories of territories made by `build`, with the tips listed in another order.
+
+    Args:
+        terr: The territories.
+        node_pos: Node coordinates (um), as `star` returns them.
+        order: Old index of the tip at every reference index (default: unchanged).
+        stored: False: the reference has no tip positions.
+
+    Returns:
+        The ReferenceTerritories (owner indices, conductances, volumes and counts follow the new order).
+    """
+    order = np.arange(len(terr.node)) if order is None else np.asarray(order)
+    new = np.empty(len(order), int)
+    new[order] = np.arange(len(order))
+    owner = np.where(terr.owner >= 0, new[np.maximum(terr.owner, 0)], -1)
+    return cap.ReferenceTerritories(
+        terr.node[order], owner, terr.conductance[order], terr.volume[order], terr.held[order], np.zeros(3), H,
+        node_pos[terr.node[order]] if stored else None,
+    )  # fmt: skip
+
+
+def test_cells_that_are_lumen_drop_out_and_a_closed_tip_keeps_its_cells_idle() -> None:
+    """Reference territories on a grid where a wall of lumen cells now cuts through them: those cells leave their
+    territory (weights renormalised through `held`, G_i unchanged, pairs of every tip in order of distance) and are
+    counted in the warning. A reference tip that carries no blood here has no compartment, its free cells are returned
+    as idle and named in a warning."""
+    pos, wanted, lumen = random_tips(0)
+    terr = build(CapillaryParams(), pos, wanted, np.zeros(SHAPE, bool), SHAPE)
+    bp, node_pos = star(pos[:4], terr.flow[:4] / FLOW_TO_UM3_PER_S)
+    ref = reference_from(terr, np.vstack([np.zeros(3), pos]))
+    got, idle, messages = cap.given_territories(
+        ref, CapillaryParams(), bp, node_pos, lumen.ravel(), np.zeros(3), SHAPE, H
+    )
+    kept = [[c for c in cells if not lumen.ravel()[c]] for cells in per_tip(terr)]
+    assert per_tip(got) == [sorted(k) for k in kept[:4]] and got.node.tolist() == [1, 2, 3, 4]
+    assert np.array_equal(got.held, [len(k) for k in kept[:4]]) and (got.held < terr.held[:4]).any()
+    assert np.array_equal(got.conductance, terr.conductance[:4]) and np.array_equal(got.volume, terr.volume[:4])
+    assert not lumen.ravel()[got.cell].any() and np.array_equal(np.sort(idle), sorted(kept[4]))
+    d2 = brute_distances(node_pos[got.node], SHAPE)[got.tip, got.cell]
+    assert all((np.diff(d2[got.tip == i]) >= 0).all() for i in range(4))
+    dropped = int(((terr.owner >= 0) & lumen).sum())
+    assert any(f"{dropped} of the {(terr.owner >= 0).sum()} cells" in m for m in messages)
+    assert any("[5] carry no blood" in m for m in messages)
+    assert any(f"{len(idle)} territory cells of the reference tips" in m for m in messages)
+
+
+def test_reference_territories_that_do_not_fit_raise() -> None:
+    """A tip that the reference does not have, a reference tip that blood flows through, and another grid are errors;
+    the reference territories also need `capillary`."""
+    pos, wanted, lumen = random_tips(1)
+    terr = build(CapillaryParams(), pos, wanted, lumen, SHAPE)
+    ref = reference_from(terr, np.vstack([np.zeros(3), pos]))
+    args = (CapillaryParams(),)
+    bp, node_pos = star(np.vstack([pos, pos[:1] + 10.0]), np.ones(6))
+    with pytest.raises(ValueError, match=r"tips \[6\] of this run are no tips"):
+        cap.given_territories(ref, *args, bp, node_pos, lumen.ravel(), np.zeros(3), SHAPE, H)
+    bp, node_pos = star(pos, np.ones(5))
+    for origin, spacing, shape in ((np.ones(3), H, SHAPE), (np.zeros(3), 2 * H, SHAPE), (np.zeros(3), H, (12, 10, 8))):
+        with pytest.raises(ValueError, match="another grid"):
+            cap.given_territories(
+                dataclasses.replace(ref, origin=origin, spacing=spacing),
+                *args, bp, node_pos, lumen.ravel(), np.zeros(3), shape, H,
+            )  # fmt: skip
+    chain = BloodPass(
+        Blood(SoluteParams()), np.array([0, 1]), np.array([1, 2]), np.ones(2) * FLOW_TO_UM3_PER_S, np.full(2, 0.4),
+        np.ones(2, int), 75.0,
+    )  # fmt: skip
+    with pytest.raises(ValueError, match=r"nodes \[1\] are tips of the reference but blood flows through"):
+        cap.given_territories(ref, *args, chain, np.zeros((3, 3)), lumen.ravel(), np.zeros(3), SHAPE, H)
+    net, fr = branching_tree(0)
+    with pytest.raises(ValueError, match="reference_territories needs capillary"):
+        solve(net, fr, reference_territories=ref, **SOLVE)
+
+
+def test_tips_are_matched_by_node_whatever_their_order_and_checked_by_position() -> None:
+    """A reference that lists its tips in another order gives every run tip its own cells, conductance and volume (by
+    value); tip positions that disagree are an error, missing positions a warning; a reference tip that is an inlet
+    here is reported as one; overlapping (balls) territories are refused."""
+    pos, wanted, _ = random_tips(2)
+    terr = build(CapillaryParams(), pos, wanted * 0 + 40 + np.arange(5) * 7, np.zeros(SHAPE, bool), SHAPE)
+    bp, node_pos = star(pos, terr.flow / FLOW_TO_UM3_PER_S)
+    nolumen, args = np.zeros(SHAPE, bool).ravel(), (CapillaryParams(), bp, node_pos)
+    got, _, messages = cap.given_territories(
+        reference_from(terr, node_pos, [3, 0, 4, 1, 2]), *args, nolumen, np.zeros(3), SHAPE, H
+    )
+    assert per_tip(got) == per_tip(terr) and messages == []
+    assert np.array_equal(got.conductance, terr.conductance) and np.array_equal(got.volume, terr.volume)
+    assert len(set(terr.volume)) == 5 and len(set(terr.conductance)) == 5
+    swapped = reference_from(terr, node_pos)
+    swapped.position = swapped.position[[1, 0, 2, 3, 4]]
+    with pytest.raises(ValueError, match=r"tips \[1, 2\] of this run lie elsewhere"):
+        cap.given_territories(swapped, *args, nolumen, np.zeros(3), SHAPE, H)
+    _, _, messages = cap.given_territories(
+        reference_from(terr, node_pos, stored=False), *args, nolumen, np.zeros(3), SHAPE, H
+    )
+    assert any("no stored tip positions" in m for m in messages)
+    inlet = reference_from(terr, node_pos)
+    inlet.node = np.array([1, 2, 3, 4, 0])  # node 0 is the inlet of the star
+    bp4, pos4 = star(pos[:4], terr.flow[:4] / FLOW_TO_UM3_PER_S)
+    _, idle, messages = cap.given_territories(
+        inlet, CapillaryParams(), bp4, pos4, nolumen, np.zeros(3), SHAPE, H
+    )
+    assert len(idle) == terr.held[4] and any("[0] are inlets" in m for m in messages)
+    balls = build(CapillaryParams(shape="balls"), pos, wanted, np.zeros(SHAPE, bool), SHAPE)
+    assert (np.bincount(balls.owner[balls.owner >= 0], minlength=5) != balls.held).any()
+    with pytest.raises(ValueError, match="overlap"):
+        cap.given_territories(reference_from(balls, node_pos), *args, nolumen, np.zeros(3), SHAPE, H)
+
+
+def test_a_closed_tip_in_the_solver_has_no_compartment_but_its_cells_consume() -> None:
+    """One terminal vessel of the tree carries no flow: it has no tip here, the warning names its node, its cells of the
+    reference still consume oxygen, and the balance closes with three compartments."""
+    params = CapillaryParams(perfusion=40.0)
+    ref = solve(*branching_tree(0), capillary=params, **SOLVE)
+    pts = np.random.default_rng(0).uniform(40.0, 360.0, (8, 3))
+    segs = [[0, 1], [1, 2], [1, 3], [2, 4], [2, 5], [3, 6], [3, 7]]
+    flow = [1.7, 0.7, 1.0, 0.0, 0.7, 0.5, 0.5]  # the vessel to node 4 is closed; the flows still balance
+    net, fr = make_vessels(pts, segs, [12.0, 28.0, 8.0, 6.0, 8.0, 6.0, 10.0], flow)
+    closed = 4
+    r = solve(net, fr, capillary=params, reference_territories=reference_of(ref), **SOLVE)
+    assert r.converged and len(r.tip_node) == 3 and closed not in r.tip_node
+    assert any(f"[{closed}] carry no blood" in w for w in r.warnings)
+    index = int(np.flatnonzero(ref.tip_node == closed)[0])
+    cells = (ref.territory == index) & ~r.lumen
+    assert cells.any() and r.tissue[cells].all() and (r.capillary_source[cells] == 0.0).all()
+    assert r.consumption == pytest.approx(r.uptake + r.capillary_uptake, rel=1e-6, abs=0.0)
+
+
+@pytest.mark.parametrize(("shift", "refused"), [(0.5, True), (0.005, False)])
+def test_tip_positions_are_compared_to_a_hundredth_of_a_cell(shift: float, refused: bool) -> None:
+    """A tip that lies half a cell from the reference's tip of the same node is refused, one that lies 0.005 cell away
+    (a rounding of the stored position) is accepted.
+
+    Args:
+        shift: Displacement of the reference position in cells.
+        refused: Whether the territories are refused.
+    """
+    pos, wanted, _ = random_tips(3)
+    terr = build(CapillaryParams(), pos, wanted, np.zeros(SHAPE, bool), SHAPE)
+    bp, node_pos = star(pos, terr.flow / FLOW_TO_UM3_PER_S)
+    ref = reference_from(terr, node_pos)
+    ref.position = ref.position + np.array([0.0, shift * H, 0.0])
+    call = (ref, CapillaryParams(), bp, node_pos, np.zeros(SHAPE, bool).ravel(), np.zeros(3), SHAPE, H)
+    if refused:
+        with pytest.raises(ValueError, match="lie elsewhere"):
+            cap.given_territories(*call)
+    else:
+        assert cap.given_territories(*call)[0].held.sum() == terr.held.sum()

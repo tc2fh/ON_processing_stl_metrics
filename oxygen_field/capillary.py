@@ -7,6 +7,9 @@ compartment goes into a venous sink that is not modelled.
   - `CapillaryParams`: the parameters and `conductance`, the exchange conductance per capillary length k_L.
   - `territories`: the tips, their territory cells (non-overlapping "grown" regions or overlapping "balls", equal
     weights within a territory) and the conductance G_i of every compartment, built once per solve.
+  - `ReferenceTerritories`, `given_territories`: the territories of a reference run used as they are (cells and G_i of
+    every tip), so that runs with different flows share one territory per tip (spec: "Territories from a reference
+    run"); the slow building step is skipped.
   - `exchange`: the blood balance of every (tip, cell) pair for given cell tensions, one vectorized call (with
     `CapillaryParams.advected` the blood flows from cell to cell instead: advection.py).
 
@@ -315,6 +318,152 @@ def territories(
         node, flow, hd, count, volume, wanted, held, np.where(held > 0, g, 0.0), tip, cell,
         owner.reshape(shape), inside,
     )
+
+
+@dataclass
+class ReferenceTerritories:
+    """Ready territories of a reference run, to be used by another run of the same network (`given_territories`).
+
+    Attributes:
+        node: Node index of every reference tip, shape (nref,).
+        owner: Index (into `node`) of the tip that owns each cell, -1 elsewhere; non-overlapping territories, grid
+            shape.
+        conductance: G_i of every reference tip (U/mmHg), shape (nref,).
+        volume: Territory volume V_i of every reference tip (um3), shape (nref,).
+        cells: Number of cells every reference tip holds, shape (nref,); equal to the count of its cells in `owner`
+            unless the territories overlapped (shape "balls"), which is refused.
+        origin: Low corner of the reference grid (um), shape (3,).
+        spacing: Cell size of the reference grid (um).
+        position: Coordinates of every reference tip (um), shape (nref, 3), or None when the reference did not store
+            them (then the node order of the reference cannot be checked).
+    """
+
+    node: np.ndarray
+    owner: np.ndarray
+    conductance: np.ndarray
+    volume: np.ndarray
+    cells: np.ndarray
+    origin: np.ndarray
+    spacing: float
+    position: np.ndarray | None = None
+
+
+def given_territories(
+    ref: ReferenceTerritories,
+    params: CapillaryParams,
+    bp: BloodPass,
+    node_pos: np.ndarray,
+    lumen: np.ndarray,
+    origin: np.ndarray,
+    shape: tuple,
+    h: float,
+) -> tuple[Territories, np.ndarray, list[str]]:
+    """Territories of this run taken from a reference run instead of being built (see `territories`).
+
+    Every tip of the run keeps the cells and the conductance G_i of the same node in the reference; only its flow and
+    hematocrit are the run's own. Reference cells that are lumen here drop out of their territory (the weights of the
+    remaining cells are renormalised, G_i stays). A reference tip that carries no blood here (closed vessel) or is an
+    inlet here has no compartment, but its cells still consume oxygen: they are returned as `idle`. Tips are matched by
+    node; when the reference has the tip positions they must equal this run's (within a hundredth of a cell), else the
+    node order differs and the territories would go to the wrong tips.
+
+    Args:
+        ref: The reference territories.
+        params: Capillary parameters of this run (only the capillary flow is used, for the capillary counts).
+        bp: The blood pass of this run.
+        node_pos: Coordinates of every node (um), shape (nnode, 3).
+        lumen: True for lumen (or blocked) cells of this run, flat shape (ncell,).
+        origin: Low corner of this run's grid (um).
+        shape: Grid shape (nx, ny, nz).
+        h: Cell size (um).
+
+    Returns:
+        (the Territories with the pairs of every tip in order of increasing distance from the tip; the flat indices of
+        the cells of closed reference tips that are not lumen; warning texts).
+
+    Raises:
+        ValueError: If the grid differs from the reference grid, the reference territories overlap, the flow graph has
+            no outflow tip, a tip of this run is no tip of the reference or lies elsewhere than the reference tip of
+            that node, or a reference tip is no tip here but blood flows through its node.
+    """
+    if (
+        tuple(ref.owner.shape) != tuple(shape) or abs(ref.spacing - h) > 1.0e-9 * h
+        or not np.allclose(ref.origin, origin, rtol=0.0, atol=1.0e-6 * h)
+    ):  # fmt: skip
+        raise ValueError(
+            f"the reference territories are on another grid (shape {ref.owner.shape}, spacing {ref.spacing:g} um, "
+            f"origin {np.round(ref.origin, 3).tolist()}) than this run (shape {tuple(shape)}, spacing {h:g} um, "
+            f"origin {np.round(origin, 3).tolist()})"
+        )
+    owner_flat = ref.owner.ravel()
+    claimed = owner_flat >= 0
+    if not np.array_equal(np.bincount(owner_flat[claimed], minlength=len(ref.node)), ref.cells):
+        raise ValueError("the reference territories overlap (shape 'balls'): only 'grown' territories can be used")
+    leaving = np.bincount(bp.node_from, minlength=bp.nnode)
+    node = np.flatnonzero((bp.q_in > 0.0) & (leaving == 0))
+    ntip = len(node)
+    if ntip == 0:
+        raise ValueError("the flow graph has no outflow tip for a capillary compartment")
+    unknown = np.setdiff1d(node, ref.node)
+    if len(unknown):
+        raise ValueError(f"tips {unknown.tolist()} of this run are no tips of the reference territories")
+    dropped_tips = np.setdiff1d(ref.node, node)
+    through = dropped_tips[(dropped_tips < bp.nnode) & (bp.q_in[np.minimum(dropped_tips, bp.nnode - 1)] > 0.0)]
+    if len(through):
+        raise ValueError(f"nodes {through.tolist()} are tips of the reference but blood flows through them here")
+    by_node = np.argsort(ref.node)
+    row = by_node[np.searchsorted(ref.node, node, sorter=by_node)]  # reference index of every tip of this run
+    pos = node_pos[node]
+    messages = []
+    if ref.position is None:
+        messages.append("the reference has no stored tip positions: its node order could not be checked")
+    else:
+        moved = np.abs(pos - ref.position[row]).max(axis=1) > 0.01 * h
+        if moved.any():
+            raise ValueError(
+                f"the tips {node[moved].tolist()} of this run lie elsewhere than the tips of the same nodes in the "
+                "reference territories (another node order or another network)"
+            )
+    flow = bp.q_in[node]
+    hd = bp.qhd_in[node] / flow
+    inv = np.full(len(ref.node), -1)
+    inv[row] = np.arange(ntip)
+    cells = np.flatnonzero(claimed & ~lumen)
+    mine = inv[owner_flat[cells]]
+    idle, cell = cells[mine < 0], cells[mine >= 0]
+    tip = mine[mine >= 0]
+    d2 = np.zeros(len(cell))  # one axis at a time: no (npair, 3) temporaries (the 25 um run has 102 million pairs)
+    for axis, index in enumerate(np.unravel_index(cell, shape)):
+        d2 += (origin[axis] + (index + 0.5) * h - pos[tip, axis]) ** 2
+    order = np.lexsort((cell, d2, tip))
+    tip, cell = tip[order], cell[order]
+    held = np.bincount(tip, minlength=ntip)
+    owner = np.full(owner_flat.size, -1, dtype=np.int32)
+    owner[cell] = tip
+    inside = ((pos >= origin) & (pos <= origin + np.array(shape) * h)).all(axis=1)
+    # wanted = held: nothing is clipped here, the cells lost to lumen have their own warning below
+    terr = Territories(
+        node, flow, hd, flow / (params.flow * FLOW_TO_UM3_PER_S), ref.volume[row], held, held,
+        np.where(held > 0, ref.conductance[row], 0.0), tip, cell, owner.reshape(shape), inside,
+    )  # fmt: skip
+    lost = int((claimed & lumen).sum())
+    if lost:
+        messages.append(
+            f"{lost} of the {int(claimed.sum())} cells of the reference territories are lumen or blocked in this run "
+            "and dropped out of their territories (the weights of the remaining cells are renormalised, the "
+            "conductances stay)"
+        )
+    inlet = dropped_tips[(dropped_tips < bp.nnode) & (leaving[np.minimum(dropped_tips, bp.nnode - 1)] > 0)]
+    closed = np.setdiff1d(dropped_tips, inlet)
+    for nodes, what in ((closed, "carry no blood"), (inlet, "are inlets")):
+        if len(nodes):
+            messages.append(
+                f"the reference tips {nodes.tolist()} {what} in this run: their territory cells get no capillary "
+                "blood and still consume oxygen"
+            )
+    if len(dropped_tips):
+        messages.append(f"{len(idle)} territory cells of the reference tips without a compartment still consume")
+    return terr, idle, messages
 
 
 def exchange(

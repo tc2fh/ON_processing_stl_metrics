@@ -36,6 +36,8 @@ Deliberate differences from the Green's function method (GreensV4_GPU):
      U_c = U0_c - A_c (P_c - P0_c), which puts A_c on the diagonal and U0_c + A_c P0_c into the right-hand side (no
      coupling between cells, the matrix stays symmetric positive definite). The fixed point is the model of
      capillary.py; the change of the venous tension of the tips that hold cells counts as a blood change.
+     With `reference_territories` the territories (cells and conductances) are those of a reference run instead of
+     being built from this run's flows (capillary.py, spec: "Territories from a reference run").
      With `CapillaryParams.advected` the capillary blood instead flows from cell to cell on a fixed Darcy flow, built
      once after the territories, and `advect` (advection.py) replaces `exchange` in every outer iteration; the change
      of the blood tension in the cells also counts as a blood change, and `FieldResult.capillary_po2` is filled.
@@ -53,7 +55,14 @@ from netflow import FlowResult, Network
 
 from .advection import FLOW_RTOL, advect, fixed_flow
 from .blood import BloodPass
-from .capillary import MIN_TERRITORY_CELLS, CapillaryParams, exchange, territories
+from .capillary import (
+    MIN_TERRITORY_CELLS,
+    CapillaryParams,
+    ReferenceTerritories,
+    exchange,
+    given_territories,
+    territories,
+)
 from .coupling import LAMBDA_OVER_H, build_exchange, tissue_mask
 from .multigrid import Multigrid
 from .physics import (
@@ -148,6 +157,10 @@ class FieldResult:
         tip_flow: Blood flow into the tip (nl/min).
         tip_capillaries: Number of capillaries N_i = flow / capillary flow.
         tip_volume: Territory volume V_i (um3).
+        tip_position: Coordinates of every tip (um), shape (ntip, 3); `reference_territories` of a later run compare
+            them to check that the nodes mean the same tips.
+        tip_conductance: Exchange conductance G_i of the compartment (U/mmHg), 0 where it holds no cell; a run with
+            `reference_territories` takes it from the reference.
         tip_cells: Number of cells the territory holds (fewer than round(V_i / h^3) where the grid clips it).
         tip_po2_in: Blood tension entering the compartment (mmHg).
         tip_po2_venous: Venous tension of the compartment, the tension of the content mix of its cells' outflows
@@ -204,6 +217,8 @@ class FieldResult:
     tip_flow: np.ndarray = field(default_factory=lambda: np.zeros(0))
     tip_capillaries: np.ndarray = field(default_factory=lambda: np.zeros(0))
     tip_volume: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    tip_conductance: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    tip_position: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))
     tip_cells: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
     tip_po2_in: np.ndarray = field(default_factory=lambda: np.zeros(0))
     tip_po2_venous: np.ndarray = field(default_factory=lambda: np.zeros(0))
@@ -279,6 +294,7 @@ def solve(
     capillary: CapillaryParams | None = None,
     consumption_scale: np.ndarray | None = None,
     territory_block: np.ndarray | None = None,
+    reference_territories: ReferenceTerritories | None = None,
 ) -> FieldResult:
     """Solve for the oxygen field of a flowing vessel network (see the module docstring).
 
@@ -339,6 +355,11 @@ def solve(
             are never claimed by a capillary territory (treated like lumen cells by `territories`, so a tip whose
             surroundings are blocked takes its full number of nearest free cells instead and is displaced, not
             shrunk; only the grid edge clips a territory). Needs `capillary`.
+        reference_territories: None (default): the territories are built from the tip flows. Otherwise the ready
+            territories of a reference run (`capillary.given_territories`): every tip keeps the cells and the
+            conductance of the same node in the reference and only its flow and hematocrit are this run's, so runs
+            with different flows share their territories; the building step is skipped, `tip_volume` and
+            `tip_cells` describe the territories used. Needs `capillary` and the grid of the reference.
 
     Returns:
         The FieldResult.
@@ -346,7 +367,8 @@ def solve(
     Raises:
         ValueError: If the network has no flowing segment, the resistance table is empty, the device is unknown,
             `tissue_distance` is negative, `consumption_scale` or `territory_block` does not have the grid shape or
-            the scale is negative, or `territory_block` is given without `capillary`.
+            the scale is negative, `territory_block` or `reference_territories` is given without `capillary`, or the
+            reference territories do not fit (another grid, tips that do not match).
         ImportError: If device is "gpu" and CuPy is not installed.
     """
     t_start = time.perf_counter()
@@ -390,6 +412,8 @@ def solve(
         raise ValueError("consumption_scale must be at least 0 or NaN everywhere")
     if territory_block is not None and capillary is None:
         raise ValueError("territory_block needs capillary")
+    if reference_territories is not None and capillary is None:
+        raise ValueError("reference_territories needs capillary")
 
     d_alpha = params.diff * DIFF_TO_UNIT  # U / (um mmHg)
     cp = wall_resistance(resistance, diam)
@@ -416,7 +440,14 @@ def solve(
         lumen_flat = (cpl.owner >= 0).ravel()
         if territory_block is not None:
             lumen_flat = lumen_flat | np.asarray(territory_block, dtype=bool).ravel()  # blocked cells are never claimed
-        terr = territories(capillary, bp, network.cnode, resistance, d_alpha, lumen_flat, origin, shape, h)
+        given_messages = []
+        if reference_territories is None:
+            terr = territories(capillary, bp, network.cnode, resistance, d_alpha, lumen_flat, origin, shape, h)
+        else:
+            terr, idle, given_messages = given_territories(
+                reference_territories, capillary, bp, network.cnode, lumen_flat, origin, shape, h
+            )
+            consuming[np.unravel_index(idle, shape)] = True  # cells of closed reference tips still consume
         consuming |= terr.owner >= 0
         if capillary.advected:
             adv = fixed_flow(terr, shape, xp, multigrid)
@@ -628,6 +659,7 @@ def solve(
             "gives the size on the real tree); the exact solution has none"
         )
     if terr is not None:
+        messages += given_messages
         lost, small = terr.wanted - terr.held, (terr.held < MIN_TERRITORY_CELLS) & terr.inside
         if lost.any():
             messages.append(
@@ -724,6 +756,8 @@ def solve(
                 "tip_flow": terr.flow / FLOW_TO_UM3_PER_S,
                 "tip_capillaries": terr.count,
                 "tip_volume": terr.volume,
+                "tip_conductance": terr.conductance,
+                "tip_position": network.cnode[terr.node],
                 "tip_cells": terr.held,
                 "tip_po2_in": tip_in,
                 "tip_po2_venous": tip_out,
