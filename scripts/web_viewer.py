@@ -1212,6 +1212,19 @@ class PageHandler(AppHandler):
         self.finish((STATIC / "index.html").read_bytes())
 
 
+class SlashHandler(AppHandler):
+    """Send a panel URL written without its closing slash (/app/TOKEN) on to the page (/app/TOKEN/): programs that
+    turn text into links often drop the last slash, and the page's relative addresses need it."""
+
+    def get(self) -> None:
+        """Redirect to the same path with a slash at the end.
+
+        Returns:
+            None.
+        """
+        self.redirect(self.request.path + "/")
+
+
 class StateHandler(AppHandler):
     """Answer the panel state by long polling: GET api/state?after=VERSION answers at once if the state's version is
     not VERSION (the page's), else when it changes or after POLL_SECONDS. Every answer is a complete response, so it
@@ -1491,6 +1504,7 @@ def serve(
     handlers = []
     for pattern, view_only in ((re.escape(prefix), False), (re.escape(view_prefix), True)):
         handlers += [
+            (rf"{pattern}", SlashHandler, {"app": app, "view_only": view_only}),
             (rf"{pattern}/", PageHandler, {"app": app, "view_only": view_only}),
             (rf"{pattern}/static/(.*)", StaticHandler, {"path": str(STATIC)}),
             (rf"{pattern}/api/state", StateHandler, {"app": app, "view_only": view_only}),

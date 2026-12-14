@@ -230,6 +230,16 @@ def test_the_page_needs_the_token(viewer: tuple[App, str]) -> None:
     assert request(url.replace(TOKEN, "w" * 40))[0] == 404
 
 
+def test_the_page_url_without_its_last_slash_leads_to_the_page(viewer: tuple[App, str]) -> None:
+    """A link whose closing slash was dropped is sent on to the page; a wrong token or host gains nothing by it."""
+    _app, url = viewer
+    bare = url.removesuffix("/")
+    status, headers, _ = request(bare)
+    assert status == 302 and headers["location"] == f"/app/{TOKEN}/"
+    assert request(bare.replace(TOKEN, "w" * 40))[0] == 404
+    assert request(bare, headers={"Host": "elsewhere.example:80"})[0] == 403
+
+
 def test_the_event_stream_sends_the_whole_state_at_once(viewer: tuple[App, str]) -> None:
     """The first event carries both sections and the colour bar of the visible flow layer."""
     app, url = viewer
