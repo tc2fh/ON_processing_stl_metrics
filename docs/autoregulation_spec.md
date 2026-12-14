@@ -228,3 +228,94 @@ points of section 2 not found in the retrieved texts, and the pressure values (d
 - Parameters come from several species and tissues (stated by the authors).
 - Cost: one oxygen solve per outer iteration; the advected capillary field at 25 um takes about 2 h per solve, so
   iterations run at 50 um with the per-cell capillaries and the fine grid is a final check.
+
+## 7. Stage 2: regulation on the two-body network (design of 2026-12-14) [M, E]
+
+The owner asked on 2026-12-14 for oxygen fields without regulation, with it and with intermediate amounts, in two
+senses: the capacity factor Reg from 0 to 100%, and the mechanisms switched on one after the other. This section is the
+design the build follows. Points marked CHOSEN were decided by the lead to get the first results and are open to the
+owner's correction.
+
+### 7.1 Control state (CHOSEN; settles decision 1)
+
+The control state is the built network `netflow_two_bodies_radii2_ends` as it stands: inlets 62 mmHg, venous 6 mmHg,
+outside the wall 4 mmHg (the owner's seated set), imaged diameters, activation 0.5, end conductances c d^3 as written
+by `scripts/set_end_boundaries.py`. Checked on 2026-12-14 with the fits of section 2:
+
+- Pressures 6.4 to 62 mmHg, so the transmural pressure is positive in every segment (blocker 2 of section 3 is gone).
+- The tension balance T_cs = T_pass + 0.5 T_act_max has exactly one root D0 for 9,124 of the 9,610 segments; 8,965
+  (93%) lie in the fit range 13 to 151 um. D/D0 is 0.64 to 0.88 (5th to 95th percentile), median 0.75; the paper's
+  own vessels have 0.76. D0: 50 to 130 um, median 84.
+- No root: 468 segments, 466 of them wider than 211 um (the trunks). Several roots: 18 segments of 100 to 211 um.
+- Regulating segments (decision 3): one root, D0 in 13 to 151 um, and the control state stable at fixed activation.
+  All others keep their diameter. The trunks, which carry the pressure to the branches, are therefore rigid.
+
+### 7.2 Flow
+
+Nodes, segments, pressure inlets, and at every outlet the fixed end conductance to the venous pressure (the lumped
+capillaries and venules; it does not regulate). Segment conductance as a function of its diameter with netflow's own
+viscosity law at the network's hematocrit (phase separation is off in these folders, so the network is linear for
+given diameters). One sparse solve gives pressures, flows and wall shear stress tau = 32 mu Q / (pi D^3). Segment
+pressure: the mean of its two node pressures.
+
+### 7.3 Wall, per segment
+
+Stage 1 unchanged (`flow_regulation/wall.py`), with the parameter fits of section 2 evaluated at each segment's D0,
+tau_d = 1 s, tau_a = 20 s, P_out = 4 mmHg. Each segment is its own vessel (the papers regulate whole vessels; our
+segments are about 90 um long and their imaged diameters vary along a branch).
+
+### 7.4 Steady states
+
+Integration in time from a known state, as in stage 1, never a root solve. The dense Jacobian of stage 1 cannot be
+used for 18,000 unknowns, so the network stage integrates with an explicit adaptive scheme and calls a state steady
+when the scaled residuals are below a tolerance; stability is then implied by having been reached in time, not
+proven from eigenvalues. Every curve is walked from the control state in pressure steps of at most 2 mmHg. A state
+that does not settle is returned as time averages with a flag; a closing vessel ends the run with its segment named.
+
+### 7.5 Metabolic signal (decision 2; CHOSEN details)
+
+- Along resolved vessels: S_loc = P0 / (P0 + PO2) with P0 = 10 mmHg and the blood PO2 of the oxygen solve.
+- At an outlet: the signal of its capillary territory, the integral of S_loc exp(-y / L0) over a capillary path of
+  length L_C from the arteriolar end, with the saturation falling linearly from the value entering the territory to
+  its mixed venous value (both from the oxygen solve) and no signal entering at the venous end, because the model
+  has no venules. CHOSEN: L_C = 500 um (the placeholder of `CapillaryParams.length`); a parameter.
+- Conducted upstream with L0 = 1 cm; at a branch point signal x diameter of the parent equals the sum over the
+  daughters (section 2, added 2026-12-13).
+- Loop with the oxygen solver (decision 5; changed on 2026-12-14 after measurements, CHOSEN). Holding the signal
+  fixed during a wall relaxation did not converge (the passes swung). The signal therefore acts inside the wall
+  integration through an estimate built from the last oxygen run (`flow_regulation.network.Feedback`): blood tension
+  along the vessels and entering each territory fixed, venous saturation of each territory from its fixed oxygen
+  uptake and its present flow, conduction exact for the present diameters. Between passes the blood data of the
+  estimate move only half way towards the new oxygen run (`scripts/regulated_oxygen.py`, `--relaxation 0.5`); the loop
+  ends when the largest diameter change of a pass is below 0.05%. At the end the estimate is built from the oxygen
+  run of the very network that is written, so the signal is the oxygen solver's own. A rule that lets the segment
+  saturations follow the flow was tried and removed (worse; see `docs/oxygen_modeling_notes.md`).
+- Open: with all three mechanisms at Reg 75% and 100% the wall equations do not settle below about 44 mmHg
+  (oscillation; tau_d 1 s with tau_a 20 s and 60 s, `--tau-a-s`; 200 s ran out of time). The driver ends such a case
+  at the first unsettled step of the walk and reports it as not converged, without an oxygen run. The steady states
+  at 50 mmHg do not depend on tau_a (checked for 20, 60 and 200 s). Limit cycles of this model family are published
+  (Arciero and Secomb 2012, doi:10.1093/imammb/dqr005, found through PubMed). Decision for the owner: leave these
+  runs out, report cycle averages, or solve the steady equations directly (Newton) to follow the steady branch.
+- The control value of the signal comes from the oxygen solve of the control state.
+- Expected weakness: the papers' signal is dominated by the venules, which this model lacks.
+
+### 7.6 Oxygen runs (CHOSEN)
+
+Capillary territories are sized by the tip flow, so a run with more flow would supply more tissue at about the same
+PO2 and a comparison between regulation cases would show volumes, not tensions. All runs of the comparison therefore
+take their territories (cell sets and exchange conductances) from the oxygen run of the control state; only the blood
+flow into each territory is the case's own. This is a new option of the oxygen runner.
+
+### 7.7 The cases
+
+| Case | Meaning |
+|---|---|
+| rigid | diameters fixed at the control state (the runs of 2026-12-13) |
+| Reg 0% | activation fixed at 0.5, diameters follow the pressure passively (the papers' "no regulation") |
+| myogenic | myogenic response only, Reg 100% |
+| myogenic + shear | both, Reg 100% |
+| all three | myogenic, shear and metabolic, Reg 100% (needs the loop with the oxygen solver) |
+| Reg 25, 50, 75% | all three mechanisms at reduced capacity |
+
+Each at inlet pressures between 40 and 80 mmHg around the control value 62. "Rigid" and "Reg 0%" are two different
+meanings of "without regulation"; both are shown.
