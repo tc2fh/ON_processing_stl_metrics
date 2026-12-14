@@ -147,3 +147,38 @@ territories only 6 cells (8 with regions) are cut off from every source.
     python -m scripts.oxygen_whole_tree OUT/radv25.npz --spacing 25 --float32 --box-like OUT/radv50.npz --capillary --advected --regions R
     python -m scripts.oxygen_whole_tree --compare OUT/rcell25.npz OUT/radv25.npz
 and the same four without `--regions`. Submitted by the lead on 2026-11-29 (results/run1129).
+
+### Results at 25 um (cluster, 2026-11-29; `results/run1129`, fetched to `cluster_results/`)
+All eight solves converged. Float32 at 25 um; the Darcy residual stays at 9.5e-13 to 9.7e-13 (largest deviation from
+the balanced sink 4.1e-5). Unfed territory cells: 44 of 7.18 million with regions, 59 without.
+
+With nerve regions, advected field, 50 against 25 um (grid check of the new model):
+- Capillary uptake 2.166e-5 against 2.163e-5 cm3 O2/s (0.1%), vessel uptake 7.90e-6 against 7.92e-6, extraction 0.5109
+  against 0.5107, outer iterations 31 against 35.
+- Blood tension per segment: flow-weighted mean difference 0.088 mmHg, worst segment +1.70 mmHg.
+- Tissue outside the nerve below 10 mmHg 25.0% against 26.8%; territory cells below 10 mmHg 13.2% against 15.4%,
+  5th percentile 6.9 against 6.2 mmHg; capillary blood 5th percentile 7.5 against 6.8 mmHg. Cell by cell (block means
+  of the fine grid against the coarse cells): mean absolute difference 0.24 mmHg, rms 0.62.
+- So the hypoxic far ends are not an artefact of the first-order upwind smoothing at 50 um: halving the grid makes
+  them slightly larger, and the totals do not move.
+
+With nerve regions at 25 um, per-cell against advected (the physical difference between the two models):
+- Capillary uptake 2.367e-5 against 2.163e-5 cm3 O2/s (8.6% less), extraction 0.550 against 0.511, consumption
+  3.180e-5 against 2.955e-5.
+- Tissue outside the nerve below 10 mmHg 12.8% against 26.8%; territory cells below 10 mmHg 0.01% against 15.4%,
+  5th percentile 16.1 against 6.2 mmHg. Cell by cell: mean absolute difference 1.68 mmHg, rms 3.99, mean -0.32.
+- Blood in the resolved vessels: flow-weighted mean difference 0.11 mmHg, worst segment +7.1 mmHg (a 45 um vessel).
+- Share of demand met: sheath 20.4% against 17.6%, gap 2.4% against 2.0%.
+
+Per-cell model, 50 against 25 um with regions: capillary uptake 2.339e-5 against 2.367e-5 (1.2%), extraction 0.544
+against 0.550, cell-by-cell mean absolute difference 0.11 mmHg. Without nerve regions the picture is the same
+(advected, 50 against 25 um: extraction 0.5424 against 0.5416, territory cells below 10 mmHg 14.3% against 16.7%).
+
+Cost at 25 um: advected 1 h 57 min (regions, 80 GB A100, 8 cores, 43.6 GB of GPU memory) and 2 h 35 min (plain, A6000,
+4 cores, 31.0 GB) against 7 to 9 minutes for the per-cell model. The capillary sweep on the CPU is about 90% of it:
+177 s and 263 s per sweep, above the 1 to 2 minutes estimated. A GPU kernel per level is the obvious next step if
+25 um advected runs become routine (not built).
+
+The cluster's 50 um regions runs agree with the local final-code runs to better than 1e-4 on every result number.
+One job (o2_radv50, 23633024) failed only because the repository folder on the cluster was replaced by a sync while
+it ran; it was rerun (23636141). Never sync while a job runs.
