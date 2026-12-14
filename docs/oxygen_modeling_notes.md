@@ -274,10 +274,46 @@ cm/s, median 1.4 mm/s. Three features of this network to keep in mind when readi
 Decision on feature 3 (project owner, in the session, 2026-12-13, on Claude's recommendation): the orange body keeps
 the same end constant as the dark blue one. Reasons given to the owner: c stands for the vessel bed behind an end of a
 given width, and nothing says that bed differs between the two arteries; a constant of its own, set to reach 3.4 cm/s
-at the orange inlet (412,200 nl/min), would have to be about 20 times larger (1.31e-03) and would push ten times the flow
-through the same 61 thin ends, to make up for branches of the orange body that were not traced. The orange inflow is
+at the orange inlet (412,200 nl/min), would have to be about 20 times larger (1.31e-03) and would push ten times
+the flow through the same 61 thin ends, to make up for branches of the orange body that were not traced. The orange
+inflow is
 therefore read as a lower bound: it is what the traced ends can carry. A run with a separate orange constant stays
 possible as a sensitivity case (the tool takes one constant per run; it would need the two bodies built separately).
+
+## First oxygen runs on the two-body network (2026-12-13, Rivanna, `results/run1213tb`, 50 and 25 um grids)
+
+Same options as the single-tree runs `r2_main` and `r2_adv` (capillary model, nerve regions, sheath scale 0.1, human
+parameters, inlet 75 mmHg), on `netflow_two_bodies_radii2_ends`; the box is the network's own (574 x 245 x 226 cells
+at 50 um, 1148 x 490 x 452 at 25 um, same box through `--box-like`).
+All runs converged. Local copies of the summaries: `cluster_results/results/run1213tb/*.json`.
+
+| run | network | oxygen in (cm3 O2/s) | supplied volume (mm3) | extraction | sheath: mean PO2, demand met | gap | core |
+|---|---|---|---|---|---|---|---|
+| `r2_main` (earlier) | single tree, fixed flows | 3.61e-5 | 63 | 0.60 | 4.1 mmHg, 15% | 0.21, 1.3% | 0.0007, 0.01% |
+| `tb50` | two bodies, 62 mmHg | 8.55e-4 | 1,600 | 0.50 | 23.1 mmHg, 50% | 2.0, 10% | 0.02, 0.15% |
+| `tb50adv` | same, flowing capillary blood | 8.55e-4 | 1,600 | 0.45 | 27.2 mmHg, 49% | 2.9, 12% | 0.04, 0.21% |
+| `tb50_p50` | inlet 50 mmHg, vessels passive | 6.72e-4 | 1,250 | 0.50 | 21.3 mmHg, 47% | 1.8, 9% | 0.02, 0.14% |
+| `tb50_p80` | inlet 80 mmHg, vessels passive | 1.13e-3 | 2,127 | 0.50 | 25.4 mmHg, 54% | 2.2, 11% | 0.02, 0.16% |
+| `tb25` | as `tb50`, 25 um grid, float32 | 8.55e-4 | 1,600 | 0.50 | 22.9 mmHg, 50% | 2.1, 10% | 0.02, 0.15% |
+
+- The supplied volume follows from the rule that sizes capillary territories by perfusion (14 ml/100 ml/min): with 24
+  times the blood the territories fill 1,600 mm3, 40% of the box. Most of that tissue lies outside the nerve.
+- The core stays without oxygen in every run (99.5% or more of it below 1 mmHg). The finding of 2026-11-19 holds: the
+  traced vessels do not supply the inside of the nerve.
+- With flowing capillary blood (`tb50adv`) 8% of the supplied tissue lies below 1 mmHg and 17% below 10 mmHg (0% and
+  0.2% in `tb50`): blood that has passed through much tissue of a large territory arrives empty.
+- The pressure cases are passive: no regulation, same end constant, so the flows scale with the pressure difference
+  (0.79 and 1.32 times). They are the baseline the regulation model will be compared with.
+- Grid: the 25 um run agrees with the 50 um run in every number of the table (sheath mean 22.86 against 23.09 mmHg,
+  demand met 49.72% in both; gap 10.38% against 10.15%; core 0.147% against 0.150%; extraction 0.5015 in both). The
+  50 um grid is fine enough for the model without flowing capillary blood on this network.
+  Cell by cell (`--compare`, job 24463564, block means of the 25 um field against the 50 um cells): mean difference
+  0.05 mmHg, rms 0.26, largest 17 mmHg in single cells next to vessels; blood tension along the 9,610 segments
+  differs by 0.024 mmHg in the flow-weighted mean, at worst 3.4 mmHg in a segment carrying 0.85 nl/min.
+- Cost: setup (growing the territories) took 7 to 12 minutes and up to 58 GB of host memory at 50 um; the single
+  tree needed 6 seconds. At 25 um: 2 h 13 min in all on an A100 80 GB, of which setup 7,275 s (17.6 times the 50 um
+  setup for 8 times the cells), tissue solve 211 s; 286 GB of host memory, 57.5 GB on the GPU. The setup runs on
+  the CPU and is now the cost of a run; it is the step to speed up before finer or repeated runs.
 
 ## Roadmap items stated by the project owner
 
