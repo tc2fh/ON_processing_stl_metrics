@@ -1,3 +1,5 @@
 # Shell scripts and job templates run on Linux (the cluster): always LF, also in a Windows checkout.
 *.sh text eol=lf
 *.sbatch text eol=lf
+# Data files are kept byte for byte (no line-ending conversion): their checksums and the solver's readers rely on it.
+/Harvard_Manual_Optic_decimated_1mfaces/** -text
