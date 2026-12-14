@@ -14,12 +14,12 @@ all can be installed through pip. This script verified with python 3.13
 
 
 #%% imports
-import trimesh as tm
-import skeletor as sk
 import numpy as np
-import networkx as nx
 import pandas as pd
 import pyvista as pv
+import trimesh as tm
+
+import skeletor as sk
 
 #%% skeletonize
 # Load the mesh
@@ -160,7 +160,7 @@ def write_network_dat_segments_and_nodes(skel, output_file="Network.dat", custom
 
     with open(output_file, 'w') as f:
         # Write header information
-        f.write(f"Custom network\n")
+        f.write("Custom network\n")
         f.write(f"  {max_x:.1f}  {max_y:.1f}  {max_z:.1f}  box dimensions in microns\n")
         f.write(f"  {tissue_points_x}    {tissue_points_y}    {tissue_points_z}		number of tissue points in x,y,z directions\n")
         f.write(f"  {outer_bound_distance:.1f}			outer bound distance (100. in test case)\n")
@@ -235,10 +235,7 @@ def write_boundary_nodes(skel, flow=2.0, hct=0.4, po2=50.0, solute=1.0, output_f
         for idx, row in boundary_nodes.iterrows():
             node_id = row['node_id'] + 1  # Convert to 1-based indexing
             bctyp = 2  # Boundary condition type, assuming '2' for now (modify as needed)
-            flow = flow  # Default flow value
             hematocrit = hct  # Default hematocrit (HD)
-            po2 = po2  # Default PO2 value
-            solute = solute  # Default solute value
             
             # Write boundary node information to file
             f.write(f"{int(node_id)}\t{bctyp}\t{flow:.1f}\t{hematocrit:.1f}\t{po2:.1f}\t{solute:.1f}\n")

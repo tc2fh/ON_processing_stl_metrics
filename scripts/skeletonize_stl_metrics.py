@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import subprocess
 import sys
@@ -183,7 +184,7 @@ def branch_samples(
         if len(path) < 2:
             continue
 
-        for edge_index, (child, parent) in enumerate(zip(path[:-1], path[1:])):
+        for edge_index, (child, parent) in enumerate(itertools.pairwise(path)):
             child = int(child)
             parent = int(parent)
             if not graph.has_edge(child, parent):
@@ -468,7 +469,7 @@ def add_skeleton(
     lines = skeleton_polydata(skel, edge_to_branch=edge_to_branch)
     try:
         skeleton = lines.tube(radius=tube_radius)
-    except Exception:
+    except Exception:  # noqa: BLE001 - whatever the tube filter refuses, the plain lines are drawn
         skeleton = lines
 
     if colored and "radius_um" in skeleton.cell_data:
@@ -703,7 +704,6 @@ def save_summary_figure(
     }
     for axis, ax in tortuosity_axes.items():
         axis_metrics = metrics_by_axis[axis]
-        tortuosity_points = tortuosity_points_by_axis[axis]
         position_column = f"{axis}_position_um"
         ax.fill_between(
             axis_metrics[position_column],
@@ -715,6 +715,7 @@ def save_summary_figure(
             label="25th-75th percentile",
             zorder=1,
         )
+        # tortuosity_points = tortuosity_points_by_axis[axis]
         # ax.scatter(
         #     tortuosity_points[position_column],
         #     tortuosity_points["local_tortuosity"],

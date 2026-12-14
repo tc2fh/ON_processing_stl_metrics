@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -62,7 +62,7 @@ def set_gmsh_options(mesh_size_min: float, mesh_size_max: float, algorithm3d: in
 def cell_counts(mesh: meshio.Mesh) -> dict[str, int]:
     counts: dict[str, int] = {}
     for block in mesh.cells:
-        counts[block.type] = counts.get(block.type, 0) + int(len(block.data))
+        counts[block.type] = counts.get(block.type, 0) + len(block.data)
     return counts
 
 
@@ -148,12 +148,12 @@ def build_mesh(
             element_types, element_tags, _ = gmsh.model.mesh.getElements(dim)
             for element_type, tags in zip(element_types, element_tags):
                 name, _, _, _, _, _ = gmsh.model.mesh.getElementProperties(element_type)
-                element_counts[name] = element_counts.get(name, 0) + int(len(tags))
+                element_counts[name] = element_counts.get(name, 0) + len(tags)
 
         return {
-            "gmsh_node_count": int(len(node_tags)),
+            "gmsh_node_count": len(node_tags),
             "gmsh_element_counts": element_counts,
-            "surface_patch_count": int(len(surface_tags)),
+            "surface_patch_count": len(surface_tags),
             "surface_tags": surface_tags,
             "volume_tag": int(volume),
             "mode": "reparametrize" if reparametrize else "discrete_surface",
@@ -218,7 +218,7 @@ def main() -> None:
     counts = cell_counts(volume_mesh)
     quality = tetra_edge_ratios(volume_mesh)
     report = {
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "input": str(input_path),
         "msh": str(msh_path),
         "vtu": str(vtu_path),
@@ -236,7 +236,7 @@ def main() -> None:
             **gmsh_summary,
         },
         "meshio": {
-            "point_count": int(len(volume_mesh.points)),
+            "point_count": len(volume_mesh.points),
             "cell_counts": counts,
             "tetra_quality": quality,
         },

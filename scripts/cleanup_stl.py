@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter, defaultdict, deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -125,17 +125,17 @@ def edge_stats(faces: np.ndarray) -> dict[str, Any]:
 
 
 def summarize_mesh(name: str, mesh: trimesh.Trimesh) -> dict[str, Any]:
-    labels, sizes = edge_components(mesh.faces)
+    _, sizes = edge_components(mesh.faces)
     stats = edge_stats(mesh.faces)
     bounds = mesh.bounds if len(mesh.vertices) else np.zeros((2, 3), dtype=float)
     sorted_sizes = sorted((int(size) for size in sizes), reverse=True)
     summary: dict[str, Any] = {
         "name": name,
-        "vertices": int(len(mesh.vertices)),
-        "faces": int(len(mesh.faces)),
+        "vertices": len(mesh.vertices),
+        "faces": len(mesh.faces),
         "bounds_min": [float(x) for x in bounds[0]],
         "bounds_max": [float(x) for x in bounds[1]],
-        "component_count": int(len(sizes)),
+        "component_count": len(sizes),
         "component_face_counts_desc_top20": sorted_sizes[:20],
         "component_face_counts_omitted": max(0, len(sorted_sizes) - 20),
         "euler_characteristic": int(len(mesh.vertices) - stats["unique_edges"] + len(mesh.faces)),
@@ -186,7 +186,7 @@ def main() -> None:
     repaired.export(output_path, file_type="stl")
 
     report = {
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "input": str(input_path),
         "output": str(output_path),
         "steps": [
