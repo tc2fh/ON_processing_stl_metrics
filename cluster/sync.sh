@@ -15,16 +15,18 @@ DATA=Harvard_Manual_Optic_decimated_1mfaces
 tar --exclude=__pycache__ --exclude='*.pyc' --exclude=.git --exclude=.ruff_cache --exclude=.pytest_cache -cf - \
   cluster oxygen_field greens_fft flow_regulation netflow_py greens_py NetFlowV2 GreensV4_GPU \
   scripts/__init__.py scripts/netflow_to_greens.py scripts/swc_to_netflow.py scripts/skeleton_to_csv.py \
-  scripts/set_end_boundaries.py \
-  scripts/oxygen_defaults.py scripts/oxygen_whole_tree.py scripts/nerve_regions.py \
+  scripts/set_end_boundaries.py scripts/regulate_network.py scripts/regulated_oxygen.py \
+  scripts/oxygen_defaults.py scripts/oxygen_whole_tree.py scripts/nerve_regions.py scripts/oxygen_reduce.py \
   tests/test_oxygen_whole_tree.py tests/test_oxygen_field.py tests/test_oxygen_capillary.py \
   tests/test_oxygen_advected.py tests/test_oxygen_regions.py tests/test_greens_fft.py tests/test_greens_fft_solver.py \
   tests/test_netflow.py tests/test_greens.py tests/test_greens_files.py \
   tests/test_netflow_to_greens.py tests/test_swc_to_netflow.py tests/test_set_end_boundaries.py \
-  tests/test_flow_regulation.py \
+  tests/test_flow_regulation.py tests/test_regulation_network.py tests/test_oxygen_reduce.py \
+  tests/test_regulated_oxygen.py \
   pyproject.toml $DATA/netflow_largest_tree $DATA/netflow_largest_tree_radii2 \
   $DATA/netflow_two_bodies_radii2_ends $DATA/netflow_two_bodies_radii2_ends_p50 \
-  $DATA/netflow_two_bodies_radii2_ends_p80 $DATA/two_bodies_end_labels.csv $DATA/nerve_regions.npz |
+  $DATA/netflow_two_bodies_radii2_ends_p80 $DATA/netflow_two_bodies_radii2_ends_p40 \
+  $DATA/netflow_two_bodies_radii2_ends_p70 $DATA/two_bodies_end_labels.csv $DATA/nerve_regions.npz |
   ssh -o BatchMode=yes "$HOST" "set -e; cd '$WORK'; mkdir -p snapshots logs results;
     rm -rf 'snapshots/$STAMP.part'; mkdir 'snapshots/$STAMP.part'; tar -xf - -C 'snapshots/$STAMP.part';
     mv 'snapshots/$STAMP.part' 'snapshots/$STAMP';

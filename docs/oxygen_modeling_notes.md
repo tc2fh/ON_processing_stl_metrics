@@ -315,6 +315,154 @@ All runs converged. Local copies of the summaries: `cluster_results/results/run1
   setup for 8 times the cells), tissue solve 211 s; 286 GB of host memory, 57.5 GB on the GPU. The setup runs on
   the CPU and is now the cost of a run; it is the step to speed up before finer or repeated runs.
 
+## Regulation comparison (2026-12-14, Rivanna `results/run1214reg`, page `.lavish/regulation-comparison.html`)
+
+Asked by the owner on 2026-12-14: compare the oxygen tension with, without and with intermediate amounts of
+autoregulation (capacity Reg 0 to 100%, and the mechanisms switched on one by one), with saved figures, an
+interactive page, and a plot of the summed oxygen per YZ slice against x with a line at the circle of Zinn-Haller.
+
+Where things are:
+- Page and figures: `Harvard_Manual_Optic_decimated_1mfaces/regulation_comparison/` (`index.html`, `figures/*.png`,
+  `data/`, `make_manifest.py`). Built by `scripts/oxygen_compare.py` from runs reduced by `scripts/oxygen_reduce.py`.
+- Regulated runs: `scripts/regulated_oxygen.py` (loop between `flow_regulation/network.py` and the oxygen runner).
+- Design: `docs/autoregulation_spec.md` section 7 (the points marked CHOSEN there are the assistant's, taken while the
+  owner was away, and wait for the owner's word).
+
+Fixed capillary territories. Every run of the comparison uses the capillary territories of the control run
+(`--territories-from tb50.npz`), so a change of flow changes the tension and not the supplied volume. Check on the
+real control run: `rigid_62` with the territories of `tb50` reproduces `tb50` to rounding (18 iterations both, uptake
+equal to 3e-14 relative); the set-up step drops from about 2 minutes to 8 s.
+
+Rigid vessels, territories of the control state, 50 um grid:
+
+| Inlet (mmHg) | O2 carried in (cm3/s) | Extraction | Supplied tissue mean (mmHg) | Sheath mean / demand met | Gap | Core |
+|---|---|---|---|---|---|---|
+| 40 | 5.19e-4 | 0.730 | 17.5 | 18.8 / 46.7% | 1.50 / 8.4% | 0.013 / 0.10% |
+| 50 | 6.72e-4 | 0.607 | 21.5 | 21.1 / 48.4% | 1.75 / 9.3% | 0.017 / 0.12% |
+| 62 | 8.55e-4 | 0.501 | 25.0 | 23.1 / 49.7% | 2.00 / 10.1% | 0.021 / 0.15% |
+| 70 | 9.77e-4 | 0.448 | 26.9 | 24.2 / 50.4% | 2.14 / 10.6% | 0.023 / 0.16% |
+| 80 | 1.13e-3 | 0.395 | 29.0 | 25.4 / 51.1% | 2.30 / 11.1% | 0.025 / 0.17% |
+
+Circle of Zinn-Haller. Estimate x = 3.0 mm (range 2.5 to 3.3 mm), not a measurement: the nerve outline of the label
+file begins at x = 3.19 mm on the globe side, the circle lies in the sclera where the nerve leaves the globe, and the
+traced vessels have their only local peak of circumferential course at x = 2.75 to 3.0 mm (106 segments,
+circumferential share 0.65). The traced network holds no closed ring there.
+
+Where the pressure drop lies (control state, 62 to 6 mmHg). Weighted by outlet flow, 83.3% of the drop lies in the
+fixed end resistances, 14.6% in the regulating segments and 2.1% in the rigid trunks; at the median outlet the split
+is 42% / 56% / 1.4%. Most of the flow leaves through a few wide ends at high pressure (flow-weighted mean end pressure
+52.6 mmHg, median 29.5). Consequence: the traced vessels alone have little authority over the total inflow; the
+vessels that would regulate most of it (below the tracing limit) sit inside the fixed end resistances.
+
+Regulated runs (2026-12-14, `results/run1214reg` without and `results/run1214regb` with the metabolic response;
+driver `scripts/regulated_oxygen.py`, wall equations `flow_regulation/network.py`, spec section 7). Every run uses the
+capillary territories of the control run; at 62 mmHg every regulated case is the control state by construction.
+Columns are inlet pressures in mmHg.
+
+Blood inflow in % of control:
+
+| Case | 40 | 50 | 70 | 80 |
+|---|---|---|---|---|
+| Rigid | 60.7 | 78.6 | 114.3 | 132.1 |
+| Passive wall (Reg 0%) | 58.4 | 77.0 | 115.7 | 135.6 |
+| Myogenic + shear, Reg 25% | 58.5 | 77.1 | 115.5 | 135.1 |
+| Myogenic + shear, Reg 50% | 58.7 | 77.3 | 115.4 | 134.8 |
+| Myogenic + shear, Reg 75% | 58.8 | 77.4 | 115.3 | 134.6 |
+| Myogenic + shear | 59.0 | 77.5 | 115.2 | 134.4 |
+| Myogenic | 61.5 | 79.2 | 113.9 | 131.4 |
+| All three, Reg 25% | 62.3 | 79.4 | 113.8 | 131.3 |
+| All three, Reg 50% | 63.3 | 80.0 | 113.4 | 130.3 |
+| All three, Reg 75% | no steady state | 80.5 | 113.1 | 129.8 |
+| All three (Reg 100%) | no steady state | 80.8 | 112.9 | 129.4 |
+
+Mean tension in the sheath (mmHg):
+
+| Case | 40 | 50 | 70 | 80 |
+|---|---|---|---|---|
+| Rigid | 18.84 | 21.05 | 24.21 | 25.41 |
+| Passive wall (Reg 0%) | 18.00 | 20.64 | 24.44 | 25.91 |
+| Myogenic + shear, Reg 25% | 18.03 | 20.66 | 24.42 | 25.85 |
+| Myogenic + shear, Reg 50% | 18.08 | 20.69 | 24.40 | 25.81 |
+| Myogenic + shear, Reg 75% | 18.12 | 20.70 | 24.39 | 25.79 |
+| Myogenic + shear | 18.16 | 20.72 | 24.38 | 25.77 |
+| Myogenic | 19.04 | 21.16 | 24.15 | 25.33 |
+| All three, Reg 25% | 19.37 | 21.28 | 24.11 | 25.25 |
+| All three, Reg 50% | 19.65 | 21.41 | 24.04 | 25.11 |
+| All three, Reg 75% | no steady state | 21.51 | 23.99 | 25.03 |
+| All three (Reg 100%) | no steady state | 21.58 | 23.96 | 24.97 |
+
+Median diameter change of the segments (%):
+
+| Case | 40 | 50 | 70 | 80 |
+|---|---|---|---|---|
+| Rigid | +0.0 | +0.0 | +0.0 | +0.0 |
+| Passive wall (Reg 0%) | -4.7 | -2.4 | +1.5 | +3.4 |
+| Myogenic + shear, Reg 25% | -4.1 | -2.1 | +1.2 | +2.6 |
+| Myogenic + shear, Reg 50% | -3.2 | -1.6 | +0.9 | +2.0 |
+| Myogenic + shear, Reg 75% | -2.8 | -1.4 | +0.8 | +1.8 |
+| Myogenic + shear | -2.1 | -1.1 | +0.7 | +1.5 |
+| Myogenic | -1.0 | -0.4 | +0.3 | +0.6 |
+| All three, Reg 25% | +0.9 | +0.3 | -0.0 | +0.0 |
+| All three, Reg 50% | +4.5 | +1.9 | -0.7 | -1.1 |
+| All three, Reg 75% | no steady state | +3.0 | -1.2 | -2.0 |
+| All three (Reg 100%) | no steady state | +3.8 | -1.5 | -2.6 |
+
+What the runs show. (1) Regulation of the traced vessels moves the inflow only a little: at 40 mmHg all cases lie
+between 58% and 63% of control (rigid 61%), at 80 mmHg between 129% and 136% (rigid 132%); full autoregulation would
+hold 100%. The reason is the pressure split above (83% of the drop in the fixed end resistances). (2) The order of
+the cases is the expected one: the passive wall is lowest at low pressure (its vessels narrow), shear works against
+the myogenic response, the metabolic response adds the most. (3) For the oxygen the inlet pressure matters far more
+than the regulation: sheath mean 23.1 mmHg at 62, 18.0 to 19.7 mmHg at 40 depending on the case. (4) The nerve core
+stays unsupplied in every case (at most 0.17% of its demand).
+
+How the loop with the oxygen solver was made to converge (all measured on 2026-12-14):
+- Holding the metabolic signal fixed during a wall solve and updating it between passes (with 50% relaxation) swung:
+  stimulus changes of 70 to 870 and diameter changes of 40 to 56% per pass at 60 mmHg on a 200 um grid.
+- The signal now acts inside the wall integration through an estimate (`flow_regulation.network.Feedback`): it follows
+  the diameters exactly (conduction operator) and the tip flows with every territory's oxygen uptake held fixed. With
+  it every 2 mmHg step of the wall equations settles.
+- The outer loop (oxygen solve, new estimate, wall equations) still two-cycled when undamped, because the estimate
+  holds the blood tension along the vessels fixed while low-flow branches lose much oxygen through their walls. A
+  rule that lets the segment saturations follow the flow (wall loss fixed) was tried and was worse (largest estimate
+  error 18.6 against 4.4 stimulus units; the true losses scale only as about (Q_ref / Q)^0.35), so it was removed.
+- Damping the blood data between passes (`blend`, `--relaxation 0.5`) converges: the largest diameter change halves
+  per pass; 5 to 9 oxygen solves per pressure at 50 um reach a change below 0.05%.
+- Not settled: with all three mechanisms at Reg 75% and 100%, the wall equations at 40 mmHg do not come to rest
+  (tau_d 1 s, tau_a 20 s: diameters oscillate by 6% and 15% peak to peak; Reg 25% and 50% settle). Those two runs
+  ran out of time (jobs 24472214, 24472217) and are not on the page. The driver now ends a case at the first
+  pressure step of the walk whose wall equations do not settle: no oxygen run, `CASE_P.regulation.json` with
+  `converged: false`, `unsettled_at_mmhg` and `amplitude`, exit code 1.
+- Slower muscle did not help (`--tau-a-s`, reruns of 2026-12-14, jobs 24480349 to 24480352). tau_a 60 s (the value
+  of the 2020 paper): Reg 100% does not settle at 44 mmHg (amplitude 0.197 of the control diameter), Reg 75% not at
+  40 mmHg (0.073). tau_a 200 s: both finished 50 mmHg and then ran into the 2.5 h limit on the walk towards 40 mmHg
+  (outcome unknown). Check that the time constant only decides whether a state is reached, not which: at 50 mmHg the
+  converged inflows for tau_a 20, 60 and 200 s agree to 9 digits (Reg 100%: 153,416.1358 and 34,161.8397 nl/min;
+  Reg 75%: 152,796.7817 and 33,982.4529), with the same number of passes (9 and 8).
+- Reading: the model family is known to have limit cycles. According to PubMed, Arciero and Secomb (Math Med Biol
+  2012; 29:163-80, [doi:10.1093/imammb/dqr005](https://doi.org/10.1093/imammb/dqr005)) show that the same wall and
+  activation equations predict limit cycle oscillations (vasomotion) for certain ranges of wall shear stress,
+  arterial pressure and oxygen consumption rate. The unsettled runs are therefore most likely a property of the
+  equations at low pressure with a strong metabolic response (activation near 0 in many segments already at 50
+  mmHg), not a solver fault. Not checked here: whether a steady state exists and is unstable, or does not exist.
+  Options if these runs are wanted: report cycle averages (a model statement to make openly), or follow the
+  steady branch with a Newton solve of the steady equations instead of time integration.
+
+Reviews of 2026-12-14 (adversarial, two reviewers; no critical finding). Capillary territories taken from a
+reference run (`--territories-from`): 4 major points fixed (a chained reference is refused; the territory statistic
+runs over the reference's cells; tips are matched by position, not only by index; sizing options together with a
+reference are an error). Regulation on the network and the driver: mismatched files after a failed pressure
+(old files are now cleared first), unsettled states (the driver stops, see above), input errors that escaped the
+error handling (caught), and test gaps (tests added). Independent re-implementations by the reviewer agree with the
+flow solve, the wall steady states, the conduction and the Feedback estimate to 6e-7 or better. The three checks the
+territories reviewer asked for on the page's runs pass (control run has no reference of its own; no "carry no
+blood" warning; at most 776 of 13,261,689 cells dropped out of a territory; all runs share the control run's
+options, box, grid and capillary parameters). A second review round on the territories fixes confirmed them (default
+path bit-identical to the committed code; arrays of 14 runs on references in the old file format bit-identical) and
+left three test gaps and four small points, which are done: the runner hands the tip positions to the solver
+(tested), a run keeps its own `--advected`, a differing tissue definition (`--tissue-distance`, `--regions`) is
+warned about, and the napari panel no longer takes a run made with a reference as its own result. Known gap in the
+tests of the regulation stage: no small network that oscillates on its own.
+
 ## Roadmap items stated by the project owner
 
 1. Nerve region, step 1: find a way to map out the region of the nerve (likely not trivial) and record and compare

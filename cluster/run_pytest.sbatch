@@ -4,6 +4,9 @@
 # Usage: bash cluster/remote.sh sbatch cluster/run_pytest.sbatch tests/test_oxygen_field.py -m "not slow"
 # Override resources on the command line, e.g. sbatch --time=02:00:00 --mem=64G ... (GPU choice by memory: see docs/cluster.md;
 # the B200s are reserved for runs estimated above 80 GB of GPU memory).
+# Keep the default GPU slice for tests of the compiled greens package: it is built for the architectures in
+# cluster/build_env.sbatch (CUDA_ARCHS), and on another GPU type (e.g. -p gpu --gres=gpu:a40:1) its GPU tests
+# fail with "no kernel image is available for execution on the device".
 #SBATCH -A bii_dsc_community
 #SBATCH -p gpu-mig
 #SBATCH --gres=gpu:1g.24gb:1
