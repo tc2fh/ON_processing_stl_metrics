@@ -374,7 +374,8 @@ class App:
                    for name, layer, shown_visible, _ in shown]  # fmt: skip
             state.layers.clear()
             state.layers.extend(
-                [layer for layer in kept[:place] if not old(layer.name)] + new
+                [layer for layer in kept[:place] if not old(layer.name)]
+                + new
                 + [layer for layer in kept[place:] if not old(layer.name)]
             )
             names = [layer.name for layer in state.layers]
@@ -1580,8 +1581,10 @@ def start_tunnel(port: int) -> tuple[str, subprocess.Popen, int | None]:
         host = None
     if host is None:
         terminate(process, job)
-        raise RuntimeError(f"cloudflared gave no trycloudflare address; its last message: {last[0] or 'none'} "
-                           "(status 429: too many quick tunnels were asked for lately, try again later)")
+        raise RuntimeError(
+            f"cloudflared gave no trycloudflare address; its last message: {last[0] or 'none'} "
+            "(status 429: too many quick tunnels were asked for lately, try again later)"
+        )
     return host, process, job
 
 
@@ -1599,22 +1602,36 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--network", type=Path, help="NetFlow Network.dat of the tree")
     parser.add_argument("--params", type=Path, help="NetFlow RheolParams.dat (default: NetFlow's defaults)")
-    parser.add_argument("--solver", choices=("sor", "direct"), default="direct",
-                        help="NetFlow solver (default direct: sor does not converge on the largest tree)")
+    parser.add_argument(
+        "--solver",
+        choices=("sor", "direct"),
+        default="direct",
+        help="NetFlow solver (default direct: sor does not converge on the largest tree)",
+    )
     parser.add_argument("--mesh", type=Path, action="append", default=[], help="surface mesh (repeatable)")
     parser.add_argument("--skeleton", type=Path, action="append", default=[], help="SWC skeleton (repeatable)")
     parser.add_argument("--result", type=Path, action="append", default=[], help="whole-tree OUT.npz (repeatable)")
     parser.add_argument("--image", type=Path, action="append", default=[], help="Imaris .ims image (repeatable)")
     parser.add_argument("--labels", type=Path, action="append", default=[], help="Imaris .ims labels (repeatable)")
     parser.add_argument("--port", type=int, default=8800, help="port on 127.0.0.1 (default 8800)")
-    parser.add_argument("--token", help="fixed control token (the panel URL that can change, run and load), at "
-                        "least 32 letters, digits, - or _ (default: random on every start)")
+    parser.add_argument(
+        "--token",
+        help="fixed control token (the panel URL that can change, run and load), at "
+        "least 32 letters, digits, - or _ (default: random on every start)",
+    )
     parser.add_argument("--view-token", help="fixed view-only token (the panel URL to share), as --token")
-    parser.add_argument("--tunnel", choices=("cloudflare",),
-                        help="also serve through a Cloudflare quick tunnel (a public https://*.trycloudflare.com "
-                        "address; the tokens are its only key)")
-    parser.add_argument("--allowed-host", action="append", default=[],
-                        help="Host header a tunnel sends, such as viewer.example.org (repeatable)")
+    parser.add_argument(
+        "--tunnel",
+        choices=("cloudflare",),
+        help="also serve through a Cloudflare quick tunnel (a public https://*.trycloudflare.com "
+        "address; the tokens are its only key)",
+    )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="Host header a tunnel sends, such as viewer.example.org (repeatable)",
+    )
     args = parser.parse_args(argv)
     if args.result and args.network is None:
         parser.error("--result needs --network (a result belongs to a network)")
@@ -1633,8 +1650,11 @@ def main(argv: list[str] | None = None) -> None:
         first = args.result[0].resolve()
         app.oxygen.request_load(next(name for name, path in app.oxygen.results.items() if path == first))
     for base in bases:
-        print(f"Web viewer at {base}:\n  control (keep it private: it can run, cancel and load): "
-              f"{base}{urlsplit(url).path}\n  view only (to share): {base}{urlsplit(app.view_url).path}", flush=True)
+        print(
+            f"Web viewer at {base}:\n  control (keep it private: it can run, cancel and load): "
+            f"{base}{urlsplit(url).path}\n  view only (to share): {base}{urlsplit(app.view_url).path}",
+            flush=True,
+        )
     print("Everyone who opens either link sees and moves the same view (camera, layers, slices).", flush=True)
     if tunnel is not None:
         print("The tunnel address can take half a minute to answer after it is printed.", flush=True)

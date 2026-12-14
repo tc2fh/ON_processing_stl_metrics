@@ -380,8 +380,10 @@ def viewer_body(with_viewer: bool) -> bytes:
         '<input type="checkbox">'
         '<input class="neuroglancer-layer-list-panel-item-name" value="y"></div>'
     )
-    status = ('<ul class="status"><li id="status-python" style="display: block">Connecting to Python server</li>'
-              '<li id="status-other" style="display: block">Loading chunks</li></ul>')
+    status = (
+        '<ul class="status"><li id="status-python" style="display: block">Connecting to Python server</li>'
+        '<li id="status-other" style="display: block">Loading chunks</li></ul>'
+    )
     return f"<!doctype html><html><body><h1>Stub viewer</h1>{rows}{status}{script}</body></html>".encode()
 
 
@@ -829,12 +831,8 @@ def test_layer_list_tweaks(page: Page) -> None:
     expect(rows).to_have_count(2)
 
     hidden, visible = rows.nth(0), rows.nth(1)
-    assert hidden.locator('input[type="checkbox"]').evaluate(
-        "element => getComputedStyle(element).display"
-    ) == "none"
-    assert visible.locator('input[type="checkbox"]').evaluate(
-        "element => getComputedStyle(element).display"
-    ) == "none"
+    assert hidden.locator('input[type="checkbox"]').evaluate("element => getComputedStyle(element).display") == "none"
+    assert visible.locator('input[type="checkbox"]').evaluate("element => getComputedStyle(element).display") == "none"
     name = ".neuroglancer-layer-list-panel-item-name"
     assert hidden.locator(name).evaluate("element => getComputedStyle(element).opacity") == "0.45"
     assert visible.locator(name).evaluate("element => getComputedStyle(element).opacity") == "1"
@@ -1504,10 +1502,7 @@ def test_screenshot(page: Page) -> None:
     """Save a screenshot of both sections with colour bars, the run controls and a two-line note."""
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     oxygen_summary = "\n".join(f"iteration {index}: residual {index * 0.001:.3f}" for index in range(1, 5))
-    note = (
-        "The run uses the folder's own RheolParams.dat\n"
-        "Saved result: spacing_50_band_150_capillary.npz"
-    )
+    note = "The run uses the folder's own RheolParams.dat\nSaved result: spacing_50_band_150_capillary.npz"
     box_summary = "converged after 12 iterations\nsolve time 3.9 s on the gpu"
     set_state(
         title="NetFlow viewer",
@@ -1568,7 +1563,6 @@ def test_screenshot(page: Page) -> None:
     assert page.locator("#box-summary").inner_text().count("\n") == 1
 
     page.screenshot(path=str(ARTIFACTS / "web_panel.png"))
-
 
 
 @pytest.mark.parametrize("status", [302, 403, 404])

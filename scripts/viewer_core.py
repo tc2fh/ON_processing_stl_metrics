@@ -279,7 +279,12 @@ def estimate_seconds(start: np.ndarray, end: np.ndarray, grid_points: int, devic
 
 
 def pick_segment(
-    start: np.ndarray, end: np.ndarray, radius: np.ndarray, origin: np.ndarray, direction: np.ndarray, reach: float,
+    start: np.ndarray,
+    end: np.ndarray,
+    radius: np.ndarray,
+    origin: np.ndarray,
+    direction: np.ndarray,
+    reach: float,
     ahead: bool = False,
 ) -> int | None:
     """Find the tube under a line through the mouse with plain NumPy geometry.

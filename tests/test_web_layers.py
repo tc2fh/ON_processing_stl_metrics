@@ -28,8 +28,8 @@ def decoded(source: w.MeshSource, key: int) -> tuple[np.ndarray, np.ndarray]:
     """Decode a MeshSource mesh into vertices in um (x y z) and triangle vertex indices."""
     data = source.meshes[key]
     count = int(np.frombuffer(data[:4], "<u4")[0])
-    vertices = np.frombuffer(data[4:4 + 12 * count], "<f4").reshape(-1, 3)
-    triangles = np.frombuffer(data[4 + 12 * count:], "<u4").reshape(-1, 3)
+    vertices = np.frombuffer(data[4 : 4 + 12 * count], "<f4").reshape(-1, 3)
+    triangles = np.frombuffer(data[4 + 12 * count :], "<u4").reshape(-1, 3)
     return vertices / 1e-6 + source.voxel_offset, triangles
 
 
@@ -98,8 +98,9 @@ def test_served() -> None:
     """A MeshSource disables the default and bounds subsources; a plain volume only bounds."""
     mesh = (np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]), np.array([[0, 1, 2]]))
     assert w.served(w.MeshSource({1: mesh})).to_json()["subsources"] == {"bounds": False, "default": False}
-    volume = neuroglancer.LocalVolume(np.zeros((2, 2, 2), np.uint32), dimensions=w.UM, voxel_offset=[0, 0, 0],
-                                      volume_type="segmentation")
+    volume = neuroglancer.LocalVolume(
+        np.zeros((2, 2, 2), np.uint32), dimensions=w.UM, voxel_offset=[0, 0, 0], volume_type="segmentation"
+    )
     assert w.served(volume).to_json()["subsources"] == {"bounds": False}
 
 
@@ -159,7 +160,7 @@ def test_ball_layer() -> None:
         assert triangles.max() < len(vertices)
     balls, _ = decoded(source, 1)
     for point in (0, 1):
-        block = balls[point * 66:(point + 1) * 66]
+        block = balls[point * 66 : (point + 1) * 66]
         np.testing.assert_allclose(np.linalg.norm(block - centres[point], axis=1), radius[point], rtol=1e-6)
     cube, _ = decoded(source, 2)
     np.testing.assert_allclose(np.max(np.abs(cube - centres[2]), axis=1), radius[2], rtol=1e-6)
@@ -353,15 +354,20 @@ def test_box_summary_lines() -> None:
         "converged after 7 iterations",
         "solve time 12.3 s on the cpu",
         "hemoglobin P50 37 mmHg, Hill exponent 2.7; tissue D*alpha 2e-05 cm3 O2/cm/s/mmHg",
-        ("40 tissue points; 1 of them inside vessel lumens are masked (not shown, not in the statistics: "
-         "the line-source model has no tissue PO2 there)"),
-        ("1 of the 10 remaining tissue points have a negative PO2, which is not physical (shown empty, "
-         "counted in the statistics): the demand exceeds what these vessels can supply"),
+        (
+            "40 tissue points; 1 of them inside vessel lumens are masked (not shown, not in the statistics: "
+            "the line-source model has no tissue PO2 there)"
+        ),
+        (
+            "1 of the 10 remaining tissue points have a negative PO2, which is not physical (shown empty, "
+            "counted in the statistics): the demand exceeds what these vessels can supply"
+        ),
         "tissue PO2 mean 44.5, min -5.0, max 50.0 mmHg; 10.0 % of the tissue below 1 mmHg",
         "blood PO2 20.0 to 60.0 mmHg",
     ]
-    lines = w.box_summary(fake_box_outcome(converged=False, warnings=("a", "b"), negative=False), "gpu",
-                          params).split("\n")
+    lines = w.box_summary(fake_box_outcome(converged=False, warnings=("a", "b"), negative=False), "gpu", params).split(
+        "\n"
+    )
     assert lines[0] == "NOT CONVERGED after 7 iterations: do not interpret these values"
     assert lines[1] == "solve time 12.3 s on the gpu"
     assert not any("have a negative PO2" in line for line in lines)

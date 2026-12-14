@@ -66,8 +66,9 @@ UM = neuroglancer.CoordinateSpace(names=["x", "y", "z"], units="um", scales=[1.0
 NAN_TEST = "(floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u"  # isnan() is optimised away by some GLSL compilers
 
 
-def served(source: neuroglancer.LocalVolume, transform: neuroglancer.CoordinateSpaceTransform | None = None
-           ) -> neuroglancer.LayerDataSource:
+def served(
+    source: neuroglancer.LocalVolume, transform: neuroglancer.CoordinateSpaceTransform | None = None
+) -> neuroglancer.LayerDataSource:
     """Use a python:// volume as a layer's data source without its bounding box (napari draws none either); of a
     MeshSource only the meshes are used, its empty volume is never downloaded.
 
@@ -362,8 +363,17 @@ def ball_layer(
         m = len(ball) + index.reshape(3, -1).T  # midpoints of edges 01, 12, 20 of each triangle
         ball = np.vstack([ball, middle / np.linalg.norm(middle, axis=1, keepdims=True)])
         a, b, c = faces.T
-        faces = np.concatenate([np.stack(t, axis=1) for t in (
-            (a, m[:, 0], m[:, 2]), (m[:, 0], b, m[:, 1]), (m[:, 2], m[:, 1], c), (m[:, 0], m[:, 1], m[:, 2]))])
+        faces = np.concatenate(
+            [
+                np.stack(t, axis=1)
+                for t in (
+                    (a, m[:, 0], m[:, 2]),
+                    (m[:, 0], b, m[:, 1]),
+                    (m[:, 2], m[:, 1], c),
+                    (m[:, 0], m[:, 1], m[:, 2]),
+                )
+            ]
+        )
     cube = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], float)
     cube_faces = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6],
                            [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])  # fmt: skip
@@ -617,7 +627,9 @@ def surface_layer(vertices: np.ndarray, faces: np.ndarray) -> neuroglancer.Segme
         The layer.
     """
     return neuroglancer.SegmentationLayer(
-        source=served(MeshSource({1: (vertices, faces)})), segments=[1], segment_colors={1: "#b4b4b4"},
+        source=served(MeshSource({1: (vertices, faces)})),
+        segments=[1],
+        segment_colors={1: "#b4b4b4"},
         mesh_silhouette_rendering=SILHOUETTE,
     )
 
@@ -784,8 +796,11 @@ def box_layers(outcome: tuple, low: np.ndarray, inlet: float) -> list[Shown]:
     outline = neuroglancer.SegmentationLayer(
         source=served(MeshSource({1: (vertices, faces)})), segments=[1], segment_colors={1: "#d0d0d0"},
     )  # fmt: skip
-    return [(names[0], tissue, True, {**po2, "image": True}), (names[1], vessels, True, vessel_bar),
-            (names[2], outline, True, None)]
+    return [
+        (names[0], tissue, True, {**po2, "image": True}),
+        (names[1], vessels, True, vessel_bar),
+        (names[2], outline, True, None),
+    ]
 
 
 def box_summary(outcome: tuple, device: str, params: greens.SoluteParams) -> str:

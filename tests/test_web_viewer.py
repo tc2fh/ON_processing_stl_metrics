@@ -777,8 +777,16 @@ def test_po2_layers_share_the_highest_inlet_of_the_visible_ones(viewer: tuple[Ap
     cut = SimpleNamespace(nodname=names, cnode=np.array([[0.0, 0, 0], [100.0, 0, 0]]), segnodname=np.array([names]),
                           segname=np.array([1]), diam=np.array([10.0]), box=np.array([100.0, 100.0, 100.0]),
                           grid=np.array([2, 2, 2]))  # fmt: skip
-    result = SimpleNamespace(po2=np.full((2, 2, 2), 50.0), pv=np.array([90.0]), ax=np.array([[50.0, 0, 0]]),
-                             mainseg=np.array([0]), pt=np.zeros((8, 3)), converged=True, iterations=1, warnings=[])
+    result = SimpleNamespace(
+        po2=np.full((2, 2, 2), 50.0),
+        pv=np.array([90.0]),
+        ax=np.array([[50.0, 0, 0]]),
+        mainseg=np.array([0]),
+        pt=np.zeros((8, 3)),
+        converged=True,
+        iterations=1,
+        warnings=[],
+    )
     outcome = (cut, None, result, np.zeros((2, 2, 2), bool), 1.0)
     app.replace(lambda name: name.startswith("box "), box_layers(outcome, np.zeros(3), 100.0))
 
