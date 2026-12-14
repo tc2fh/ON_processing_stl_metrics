@@ -47,7 +47,7 @@ under the whole chain? Then each member: does this piece lie on that tube? A cha
 another, or across dark tissue, is not one vessel, however good its pieces look.
 
 ## Tools
-One command line, run from the repository `E:\LivingEye\processing_stl\ON_processing_stl_metrics` (Git Bash):
+One command line, run from the repository root (Git Bash):
 
     export OMP_NUM_THREADS=2 VT_PROJECT="<project folder>" VT_JOB=<your job id> VT_ROLE=verifier
     uv run --no-sync --group viewer python -m vessel_trace COMMAND ...

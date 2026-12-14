@@ -1,6 +1,6 @@
 # Common rules for every agent on this project
 
-Repo: `D:\LivingEye\processing_stl\ON_processing_stl_metrics` (moved from `E:` in December 2026) (Windows 11, PowerShell and Git Bash, RTX 5090 32 GB,
+Repo: the root of this repository (Windows 11, PowerShell and Git Bash, RTX 5090 32 GB,
 32 cores, 135 GB RAM, CUDA Toolkit 13.5 at `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5`,
 Visual Studio 2022, MinGW g++).
 Scratchpad root (the only place for temporary files; make your own subfolder): the folder named in your own

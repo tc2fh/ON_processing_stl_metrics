@@ -59,7 +59,7 @@ cheap estimate (defect correction): at convergence of the outer loop the signal 
    is unchanged (existing tests still pass).
 
 5. Real folder, with the 200 um control run
-   `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\ends\e2e\smoke200.npz` (read only): control
+   `<scratchpad>\ends\e2e\smoke200.npz` (read only): control
    signal from it at control diameters, `control_state(folder, 4.0, s_control)`, Feedback at the control state, then
    walk 62 -> 60 -> 56 -> 50 and 62 -> 66 -> 70 with all three mechanisms, reg 1 (and reg 0.5 if time allows). Report
    per step: settles or not (amplitude if not), model time, flow solves, seconds, inflow / control per inlet, range
@@ -103,7 +103,7 @@ reference state.
 Tests: the reference equality; a hand calculation on the synthetic forest for doubled and halved flows (a chain of
 three segments is enough); the limits; `solve` with the new Feedback still returns the control state at the control
 pressure at once. Real folder: Feedback of smoke200 at the control state evaluated at the diameters and flows of the
-lead's run `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\reg\loop2\all_60.npz` (its
+lead's run `<scratchpad>\reg\loop2\all_60.npz` (its
 `segment_diameter`, `segment_flow`) against `metabolic_signal` of that run at those diameters: report the largest and
 the 99th percentile of C_meta |dS| over the regulating segments before (4.40 and 1.72 with the present estimate) and
 after. Send a short message as soon as the tests pass.

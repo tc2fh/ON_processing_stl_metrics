@@ -5,7 +5,7 @@ points below. Do exactly these, nothing else.
 
 ## Rules
 
-- Repo root: `D:\LivingEye\processing_stl\ON_processing_stl_metrics`. Python only as
+- Work from the repo root. Python only as
   `OMP_NUM_THREADS=2 uv run --no-sync --group viewer python ...` or `... pytest -q -p no:cacheprovider ...` from the
   repo root. Never `uv sync`.
 - Lint only the files you change: `uvx ruff check <files>` and `uvx ruff format --check <files>` (do not reformat

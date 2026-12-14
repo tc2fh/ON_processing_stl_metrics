@@ -4,7 +4,7 @@ Read first: `docs/agent_briefs/COMMON.md` (environment, code style, reporting; b
 `docs/netflow_modeling_rules.md` (the rules the network builder implements), then the section "Decision taken on
 2026-12-13 (project owner): which vessels and which inlets for the full size run" of `docs/oxygen_modeling_notes.md`.
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\two_body_writer\`.
+Your scratch folder: `<scratchpad>\two_body_writer\`.
 
 ## Background
 
@@ -100,4 +100,4 @@ difference.
 Your final message: what you changed (file, function), which consumers needed a change and which did not (with the
 evidence), the test command and result, the numbers asked for above, and anything that surprised you. Be plain about
 failures. Under 600 words; longer tables go to
-`C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\two_body_writer\report.md`.
+`<scratchpad>\two_body_writer\report.md`.

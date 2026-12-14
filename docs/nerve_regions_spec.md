@@ -16,7 +16,7 @@ how much oxygen reaches the nerve by diffusion from the vessels of the solved tr
   that do not consume still diffuse. The nerve interior is therefore today a diffusing region without consumption
   wherever it is farther than the band from a vessel.
 - `D alpha` is one scalar for the whole grid.
-- The nerve outline exists only outside the repository (`E:\LivingEye\nerve_outline_trial\`): boolean masks on the
+- The nerve outline exists only outside the repository (`<data>/nerve_outline_trial/`): boolean masks on the
   imaging grid of 717 x 466 x 638 voxels, axes (x, z, y), voxel 41.2 x 24.0 x 20.6 um, in the same coordinate frame as
   the tree.
 

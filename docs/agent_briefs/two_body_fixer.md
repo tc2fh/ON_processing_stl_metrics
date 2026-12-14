@@ -6,7 +6,7 @@ and their tests. It found no defect in `swc_tree_to_network` itself (600 random 
 without inlet points; about 1700 random networks with inlet points equal to an independent per-tree reference). The
 points below remain. Fix all of them; where you disagree, say why in your report instead of silently skipping.
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\two_body_writer\`.
+Your scratch folder: `<scratchpad>\two_body_writer\`.
 The reviewer's probe scripts are in `...\scratchpad\two_body_reviewer\` (read only; `mutate.py` and `mutate.log` list
 the surviving mutants).
 

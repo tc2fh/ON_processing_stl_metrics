@@ -13,7 +13,7 @@ its evidence, so that a second agent and the owner can check it.
 The toolkit is one Python package with a command line. Nothing in it knows about any LLM or harness.
 
 ## Data (measured by the lead on 2026-11-29)
-- Image: `E:\LivingEye\F29_74_1_5X_all_6um__singleViewStitch_Sbg_Dcv_imaris_p_0.ims` (background subtracted and
+- Image: `<data>/F29_74_1_5X_all_6um__singleViewStitch_Sbg_Dcv_imaris_p_0.ims` (background subtracted and
   deconvolved by the collaborator). uint16, level 0 size (z, y, x) = (1864, 5111, 11487), voxel 6.0 x 2.571 x 2.571 um,
   extent x 0 to 29537.7, y 0 to 13142.4, z 0 to 11184 um, 7 pyramid levels (factor 2 per level and axis), chunks
   (32, 128, 128). Reader: `scripts/ims_io.py` (`ImsFile`, lazy, cached, thread safe); a 32 x 512 x 512 read takes 35 ms.
@@ -816,7 +816,7 @@ height), table.py and cure_table.py (the before / after tables), and the picture
 ## Owner decisions of 2026-12-03 and the chain rule
 
 - The owner labelled the 40 lines; after a second look the set holds 12 vessels, 24 lines that are no vessel and
-  4 that cannot be told from pictures (labels, key and scripts: `E:\LivingEye\vessel_trace_projects\labelset_20261202`,
+  4 that cannot be told from pictures (labels, key and scripts: `<data>/vessel_trace_projects/labelset_20261202`,
   file `owner_labels_rev1.json`). Against it the verifier's first "confirmed" is right for 4 of 8 decided lines,
   "uncertain" for 3 of 14, "rejected" for 0 of 7; about 23 % of the 256 judged worker lines inside the nerve are
   vessels. A second reader who saw only the pictures agreed with the owner on 23 of 38 lines, near chance on lines

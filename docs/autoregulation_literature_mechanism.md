@@ -457,7 +457,7 @@ Printed in the main text (VERIFIED-FULLTEXT): the term "- C_CO2 S_CO2" in Eq. 7;
 
 ("dilate in response to lowered tissue PCO2" is as printed.) The functional form of S_CO2, how tissue PCO2 is computed, and its control value are NOT FOUND in the main text; they are in the supplement, which I could not retrieve. S_CR is described only in words: "S_CR is a red blood cell-derived conducted response signal that is initiated by the release of ATP at the downstream end of the small venule according to the saturation of the red blood cell; the signal is transmitted upstream" (details in the supplement).
 
-### 5.4a The supplement, read 2026-12-13 by the lead (PDF supplied by the owner: `D:\LivingEye\papers\iovs-12-11543-s01-supplement.pdf`, 7 pages, Eqs. 12 to 29)
+### 5.4a The supplement, read 2026-12-13 by the lead (PDF supplied by the owner: `<data>/papers/iovs-12-11543-s01-supplement.pdf`, 7 pages, Eqs. 12 to 29)
 
 - Eq. 12, 13: T_passive = C_pass exp(C'_pass (D/D_0 - 1)) and T_active^max = C_act exp[-((D/D_0 - C'_act)/C''_act)^2].
   This confirms that the "- 1" sits inside the parenthesis.

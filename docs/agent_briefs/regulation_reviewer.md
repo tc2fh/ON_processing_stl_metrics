@@ -10,7 +10,7 @@ The source of truth for equations, parameters and published numbers is the extra
 `docs/autoregulation_literature_mechanism.md` (sections 3, 4, 7, 8). The extraction itself may be wrong: where code
 and extraction agree but something still looks off, say so.
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\regulation_reviewer\`.
+Your scratch folder: `<scratchpad>\regulation_reviewer\`.
 
 ## Your job
 

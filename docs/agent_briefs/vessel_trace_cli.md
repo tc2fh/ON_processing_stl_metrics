@@ -9,7 +9,7 @@ report it to the lead.
 
 You write: `vessel_trace/cli.py`, `vessel_trace/__main__.py`, `vessel_trace/pi/vt.ts` (the pi extension),
 `tests/test_vessel_trace_cli.py`. Scratch folder:
-`C:\Users\Tien\AppData\Local\Temp\claude\ba3b6f2279d88ffc\0d24e469-f75f-419f-8e0e-a51304298ffe\scratchpad\trace\D\`
+`<scratchpad>\trace\D\`
 Rules as in `docs/agent_briefs/vessel_trace_writer.md` section "Rules specific to this task" (only your files, ruff
 only on your files, no sub-agents, no commits, no network, no new dependencies).
 
@@ -162,7 +162,7 @@ an unknown block. The pi tool kills the whole process tree when a command passes
 command may have completed (check `summary` before repeating it).
 
 ## The pi extension (`vessel_trace/pi/vt.ts`)
-pi documentation: `C:\Users\Tien\.pi\agent\install\releases\1.5.2\node_modules\@earendil-works\pi-coding-agent\docs\`
+pi documentation: `~/.pi/agent/install/releases/1.5.2/node_modules/@earendil-works/pi-coding-agent/docs/`
 (`extensions.md`, section on `pi.registerTool`; a tool result is `{content: [...], details: {}}` and content may hold
 `{type: "image", data: <base64>, mimeType: "image/png"}` items beside text items). The extension registers ONE tool,
 `vt`, with one parameter `args` (array of strings: the command and its options, as for the command line). It runs

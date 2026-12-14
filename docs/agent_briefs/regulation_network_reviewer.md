@@ -3,7 +3,7 @@
 Read first: `docs/agent_briefs/COMMON.md` (binding), then `docs/autoregulation_spec.md` (sections 2, 3 and 7), the
 writer's briefs `docs/agent_briefs/regulation_network_writer.md` and `docs/agent_briefs/regulation_feedback_writer.md`.
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\regulation_network_reviewer\`.
+Your scratch folder: `<scratchpad>\regulation_network_reviewer\`.
 
 ## What you review
 

@@ -10,7 +10,7 @@ Read first, in this order:
    `end_boundaries.csv` and `end_boundaries.json` hold, and how a solved network is written back as equivalent netflow
    boundaries with a self-check.
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\regulation_network_writer\`.
+Your scratch folder: `<scratchpad>\regulation_network_writer\`.
 
 Hard limits: lint only files you created or changed. Never touch `scripts/skeletonize_stl_metrics.py` or the owner's
 untracked files (`scripts/decimate_stl.py`, `export_largest_components_html.py`, `export_top_trees_by_nodes.py`,

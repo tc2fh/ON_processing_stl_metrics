@@ -5,7 +5,7 @@ Read first: `docs/agent_briefs/COMMON.md` (environment, code style and reporting
 scripts that make a tree folder today: `scripts/swc_to_netflow.py`, `scripts/recompute_tree_radii.py`,
 `scripts/skeleton_to_csv.py`.
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\end_boundaries_writer\`.
+Your scratch folder: `<scratchpad>\end_boundaries_writer\`.
 
 ## Why
 

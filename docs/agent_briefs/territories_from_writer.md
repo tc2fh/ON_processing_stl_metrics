@@ -8,7 +8,7 @@ Read first:
    where `territories(...)` is called, `oxygen_field/advection.py` where it uses the territories, and
    `scripts/oxygen_whole_tree.py` (module docstring, `run`, `main`).
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\territories_from_writer\`.
+Your scratch folder: `<scratchpad>\territories_from_writer\`.
 
 Hard limits: lint only files you created or changed. Never touch `scripts/skeletonize_stl_metrics.py` or the owner's
 untracked files (`scripts/decimate_stl.py`, `export_largest_components_html.py`, `export_top_trees_by_nodes.py`,

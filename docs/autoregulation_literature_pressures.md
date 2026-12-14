@@ -9,7 +9,7 @@
 Date of search: 2026-12-13. Sources: PubMed (search, metadata, PMC full text), PMC article pages read directly, web search for locating papers. Based on articles retrieved from PubMed; every reference carries its DOI or PMID in the reference list.
 
 > Addendum by the lead, 2026-12-13, from the publisher's PDF of Guidoboni 2014 supplied by the owner
-> (`D:\LivingEye\papers\iovs-article-p4105.pdf`, read in full, all 14 pages):
+> (`<data>/papers/iovs-article-p4105.pdf`, read in full, all 14 pages):
 > - The tissue pressure behind the lamina, marked RECALLED below, is now verified: "We assume that, for a healthy
 >   individual, IOP = 15 mm Hg, RLTp = 7 mm Hg, SP = 120 mm Hg, and DP = 80 mm Hg." The sources given for the 7 mmHg
 >   are Morgan 1998 (IOVS 39:1419) and Ren 2010 (Ophthalmology 117:259). The retrobulbar segments of the central
@@ -24,7 +24,7 @@ Date of search: 2026-12-13. Sources: PubMed (search, metadata, PMC full text), P
 >   is about 8 to 10 mmHg wide, which the authors name as a limitation.
 
 > Second addendum by the lead, 2026-12-13: Hayreh and Edwards 1971 (Br J Ophthalmol 55:649), marked "not read" below,
-> read in full from the scan supplied by the owner (`D:\LivingEye\papers\brjopthal00310-0001-hayreh-edwards.pdf`,
+> read in full from the scan supplied by the owner (`<data>/papers/brjopthal00310-0001-hayreh-edwards.pdf`,
 > 15 pages).
 > - Method: "27 healthy adult rhesus monkeys", nembutal anaesthesia, lying on an operating table; ophthalmic artery
 >   and superior ophthalmic vein cannulated at the supraorbital margin (artery: 0.2 mm tubing "inserted for 0.5 to

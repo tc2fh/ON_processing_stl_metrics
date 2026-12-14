@@ -3,7 +3,7 @@
 You wrote the fixed-territories change (`oxygen_field/capillary.py`, `oxygen_field/solver.py`,
 `scripts/oxygen_whole_tree.py`, spec `docs/capillary_territories_spec.md`). The reviewer found no critical defect and
 confirmed physics, conservation and the unchanged default path. Fix the findings below. The reviewer's scripts are in
-`C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\territories_from_reviewer\` (e1 to e8); use them as
+`<scratchpad>\territories_from_reviewer\` (e1 to e8); use them as
 reproductions, and turn each fix into a test that fails before and passes after.
 
 ## Major
@@ -50,7 +50,7 @@ reproductions, and turn each fix into a test that fails before and passes after.
 ## Rules
 
 - Python only through `uv run --no-sync --group viewer python ...` / `... pytest -q -p no:cacheprovider ...` from the
-  repo root `D:\LivingEye\processing_stl\ON_processing_stl_metrics`, with `OMP_NUM_THREADS=2`. Never `uv sync`.
+  repo root, with `OMP_NUM_THREADS=2`. Never `uv sync`.
 - Lint only the files you created or changed: `uvx ruff check <files>` and `uvx ruff format <files>`.
 - Never touch `scripts/skeletonize_stl_metrics.py` or the owner's untracked files (`scripts/decimate_stl.py`,
   `export_largest_components_html.py`, `export_top_trees_by_nodes.py`, `preview_component_skeletons.py`,

@@ -15,7 +15,7 @@ Your role (A, B or C) is given in the one-line prompt that started you. You writ
   yours. Run `uvx ruff check` and `uvx ruff format` only on your own files, named one by one, never on a folder.
   Never touch `scripts/skeletonize_stl_metrics.py` or any untracked file you did not create.
 - Scratch folder (the only place for temporary files and test pictures):
-  `C:\Users\Tien\AppData\Local\Temp\claude\ba3b6f2279d88ffc\0d24e469-f75f-419f-8e0e-a51304298ffe\scratchpad\trace\<your role>\`
+  `<scratchpad>\trace\<your role>\`
 - Do not spawn sub-agents. Do not commit. No cluster, no ssh, no network.
 - Allowed libraries: what the environment has (numpy, scipy, scikit-image 0.26, Pillow 12, h5py, matplotlib,
   networkx, sqlite3 from the standard library). Do not add dependencies. Drawing of views: Pillow (matplotlib is too

@@ -384,7 +384,7 @@ Neither `GreensV4_GPU` nor `greens_fft` alters the near-vessel kernel when vesse
 ### 5.1 Existing Fast Test Suite (CPU, `OMP_NUM_THREADS=2`)
 
 - `tests/test_greens.py` (`-m "not slow" -k "not gpu"`): **162 passed** (69.4 s), including byte-for-byte parity of `greens.run_main` against a freshly compiled unmodified `GreensV4_GPU` executable.
-- `tests/test_greens_fft.py`, `tests/test_greens_fft_solver.py`, `tests/test_greens_files.py` (`-m "not slow"`): **245 passed** (all CPU tests). The 4 GPU tests in `test_greens_fft*.py` failed with `PermissionError` accessing CuPy's disk kernel cache outside the sandbox (`C:\Users\Tien\.cupy\kernel_cache`), not from numerical errors.
+- `tests/test_greens_fft.py`, `tests/test_greens_fft_solver.py`, `tests/test_greens_files.py` (`-m "not slow"`): **245 passed** (all CPU tests). The 4 GPU tests in `test_greens_fft*.py` failed with `PermissionError` accessing CuPy's disk kernel cache outside the sandbox (`~/.cupy/kernel_cache`), not from numerical errors.
 
 ### 5.2 Side-by-Side Comparison (`greens.simulate` CPU vs `greens_fft.solve` CPU)
 

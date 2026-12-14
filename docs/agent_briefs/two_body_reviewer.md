@@ -12,7 +12,7 @@ inlet of its tree, exactly the trees holding a selected leaf are kept in one net
 through. The result on the real data is in `Harvard_Manual_Optic_decimated_1mfaces/netflow_two_bodies` and
 `netflow_two_bodies_radii2` (read only; inlet points `19200 4560 950` and `20180 7270 6690` um).
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\two_body_reviewer\`.
+Your scratch folder: `<scratchpad>\two_body_reviewer\`.
 
 ## Your job
 

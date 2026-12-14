@@ -4,7 +4,7 @@ You wrote `flow_regulation/network.py` and `tests/test_regulation_network.py`. T
 defect in the code (flow, wall steady states, conduction and Feedback all matched independent implementations), but
 14 of 31 mutants survive the 19 tests. Close those gaps with tests; change `network.py` only where a point below says
 so. The reviewer's scripts are in
-`C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\regulation_network_reviewer\` (`mutate.py` lists
+`<scratchpad>\regulation_network_reviewer\` (`mutate.py` lists
 the mutants, `check_*.py` hold independent references you may borrow from).
 
 ## Mutants that survive (each needs a test that kills it)
@@ -41,7 +41,7 @@ in D / D_cs), while Reg 0.5 settles; find a small tree that shows the same, or c
 ## Rules
 
 - Python only through `uv run --no-sync --group viewer python ...` / `... pytest -q -p no:cacheprovider ...` from the
-  repo root `D:\LivingEye\processing_stl\ON_processing_stl_metrics`, with `OMP_NUM_THREADS=2`. Never `uv sync`.
+  repo root, with `OMP_NUM_THREADS=2`. Never `uv sync`.
 - Lint only the files you created or changed: `uvx ruff check <files>` and `uvx ruff format <files>`.
 - Never touch `scripts/skeletonize_stl_metrics.py` or the owner's untracked files (`scripts/decimate_stl.py`,
   `export_largest_components_html.py`, `export_top_trees_by_nodes.py`, `preview_component_skeletons.py`,

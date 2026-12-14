@@ -38,7 +38,7 @@ teammate name and job id, and your scratch folder.
 - If a command of the toolkit crashes, prints something that is not one JSON object, or a picture is misleading,
   that is a bug: note the exact command and tell the lead; do not work around it by editing data.
 
-## Tools (Git Bash, from the repository `E:\LivingEye\processing_stl\ON_processing_stl_metrics`)
+## Tools (Git Bash, from the repository root)
 
     export OMP_NUM_THREADS=2 VT_PROJECT="<project folder>" VT_JOB=<your job id> VT_ROLE=orchestrator
     vt() { uv run --no-sync --group viewer python -m vessel_trace "$@"; }

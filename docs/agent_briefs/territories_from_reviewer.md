@@ -4,7 +4,7 @@ Read first: `docs/agent_briefs/COMMON.md` (binding), then the writer's brief
 `docs/agent_briefs/territories_from_writer.md` (what was asked) and `docs/capillary_territories_spec.md` (the model,
 including the new section "Territories from a reference run").
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\territories_from_reviewer\`.
+Your scratch folder: `<scratchpad>\territories_from_reviewer\`.
 
 ## What you review
 

@@ -5,7 +5,7 @@ The lead's end-to-end run on the real network and an independent reviewer went t
 and `tests/test_set_end_boundaries.py`. One critical bug, one rule change, and the points below. Fix all of them; where
 you disagree, say why in your report instead of silently skipping.
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\end_boundaries_writer\`.
+Your scratch folder: `<scratchpad>\end_boundaries_writer\`.
 The reviewer's probes are in `...\scratchpad\end_boundaries_reviewer\` (read only): `probe1.py` (random cases against
 a dense solver), `probe2.py`, `probe5.py` (root find), `probe6.py` (written files), `mutate.py` (the mutants).
 

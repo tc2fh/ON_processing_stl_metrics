@@ -12,7 +12,7 @@ terminal branches of ends labelled closed, holds the labelled inlets at a pressu
 boundaries. Its result will set the blood flow of the project's full size run, so a wrong number here spoils
 everything after it.
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\end_boundaries_reviewer\`.
+Your scratch folder: `<scratchpad>\end_boundaries_reviewer\`.
 
 ## Your job
 

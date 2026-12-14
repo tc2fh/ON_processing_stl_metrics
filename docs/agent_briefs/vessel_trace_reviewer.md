@@ -29,7 +29,7 @@ wrong number or a rule that can be bypassed is worse than a crash.
 
 ## Rules
 - You do not edit files in the repo. Your scratch folder:
-  `C:\Users\Tien\AppData\Local\Temp\claude\ba3b6f2279d88ffc\0d24e469-f75f-419f-8e0e-a51304298ffe\scratchpad\trace\review<N>\`
+  `<scratchpad>\trace\review<N>\`
 - No sub-agents, no commits, no network. Tests:
   `uv run --no-sync --group viewer pytest -q -p no:cacheprovider tests/<file>` with `OMP_NUM_THREADS=2`.
 - Another writer (D) is adding `vessel_trace/cli.py`, `vessel_trace/__main__.py`, `vessel_trace/pi/` and

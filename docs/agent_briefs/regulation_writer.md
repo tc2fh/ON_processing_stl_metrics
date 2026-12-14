@@ -6,7 +6,7 @@ Read first, in this order:
 3. `docs/autoregulation_literature_mechanism.md` (the extraction from the papers: equations, tables, test numbers,
    and what the papers leave unsaid). Sections 3, 4, 7 and 8 are your working material.
 
-Your scratch folder: `C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\regulation_writer\`.
+Your scratch folder: `<scratchpad>\regulation_writer\`.
 
 ## What you build
 
@@ -84,4 +84,4 @@ its reason, and tell me.
 Your final message: what you built (files, functions), the reading of each unsaid point you adopted, a table of every
 published number against the value you reach, anything you could not reproduce, and the exact test command with its
 result. Be plain about failures. Under 500 words; put longer tables in
-`C:\Users\Tien\AppData\Local\Temp\claude\s\632240384376\scratchpad\regulation_writer\report.md`.
+`<scratchpad>\regulation_writer\report.md`.
