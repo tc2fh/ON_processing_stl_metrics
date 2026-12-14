@@ -7,7 +7,7 @@ mesh, skeleton, flow network, flow regulation, oxygen field.
 
 | Folder | Content |
 |---|---|
-| `scripts/` | Command line tools: mesh cleanup and skeleton, skeleton to flow network (`swc_to_netflow.py`), end boundaries (`set_end_boundaries.py`), vessel radii (`recompute_tree_radii.py`), oxygen runs (`oxygen_whole_tree.py`), regulation (`regulate_network.py`, `regulated_oxygen.py`), comparison pages (`oxygen_compare.py`), napari viewer (`view_netflow_napari.py`). Each file starts with its usage. |
+| `scripts/` | Command line tools: mesh decimation, cleanup and skeleton (`process_stl.py` runs the steps in order), pages of the largest bodies and trees (`export_*_html.py`, `visualize_*.py`), skeleton to flow network (`swc_to_netflow.py`), end boundaries (`set_end_boundaries.py`), vessel radii (`recompute_tree_radii.py`), oxygen runs (`oxygen_whole_tree.py`), regulation (`regulate_network.py`, `regulated_oxygen.py`), comparison pages (`oxygen_compare.py`), napari viewer (`view_netflow_napari.py`). Each file starts with its usage. |
 | `netflow_py/`, `NetFlowV2/` | Python package `netflow`: bindings for Secomb's NetFlowV2 blood flow solver (submodule). |
 | `greens_py/`, `GreensV4_GPU/` | Python package `greens`: bindings for Secomb's Green's function oxygen solver (submodule). |
 | `oxygen_field/` | Oxygen solver on a uniform grid (GPU through CuPy), with capillary territories and nerve regions. |
@@ -39,7 +39,7 @@ In the repository (folder `Harvard_Manual_Optic_decimated_1mfaces/`, lengths in 
 |---|---|
 | `netflow_two_bodies_radii2_ends/` | The two vessel bodies supplied by the posterior ciliary arteries as a skeleton (`tree.swc`, `tree.nodes.csv`, `tree.segments.csv`) and as a flow network with its boundary conditions (`Network.dat`, `RheolParams.dat`, `ContourParams.dat`, `end_boundaries.csv`, `end_boundaries.json`): 9,612 nodes, 9,610 segments, 2 inlets, 405 outlets. |
 | `two_bodies_end_labels.csv` | The labelled vessel ends (inlet, closed) that `scripts/set_end_boundaries.py` reads. |
-| `Harvard_Manual_Optic_decimated_1mfaces.bodies_1_3_by_area.stl` | Surface mesh of the two bodies (155,732 faces; bodies 1 and 3 by surface area of the decimated vessel surface), with a page that shows them in a browser (`.html`) and a small report (`.json`). |
+| `Harvard_Manual_Optic_decimated_1mfaces.bodies_1_3_by_area.stl` | Surface mesh of the two bodies (155,732 faces; bodies 1 and 3 by surface area of the decimated vessel surface), with a page that shows them in a browser (`.html`) and a small report (`.json`). Written by `scripts/export_selected_bodies_html.py`. |
 | `nerve_regions.npz` | Segmentation of the optic nerve as a label volume: 3 core, 2 gap, 1 sheath, 0 everything else, with voxel size, origin and axis order (`scripts/nerve_regions.py`, `docs/nerve_regions_spec.md`). |
 
 Not in the repository, because of their size: the image volumes (`.ims`), the full vessel surface, the masks the
