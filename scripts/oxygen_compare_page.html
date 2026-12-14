@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en" data-theme="luxury" data-lavish-annotate="on">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/daisyui@5.5.19/daisyui.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/daisyui@5.5.19/themes.css">
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.2.4/dist/index.global.js"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  :where(.grid, .flex) > * { min-width: 0; }
+  :where(p, h1, h2, h3, h4, li, td, th, .badge, label, figcaption) { overflow-wrap: anywhere; }
+  body { background: var(--color-base-100); color: var(--color-base-content); }
+  code { font-size: 0.85em; background: var(--color-base-300); padding: 0.1em 0.35em; border-radius: 0.3em; }
+  .wrap { max-width: 78rem; margin: 0 auto; padding: 1.5rem 1rem 5rem; }
+  section { margin-top: 2.75rem; }
+  h2 { font-size: 1.35rem; font-weight: 700; margin-bottom: .35rem; }
+  h3 { font-weight: 700; margin-bottom: .35rem; }
+  .lede { opacity: .8; max-width: 60rem; }
+  .tablewrap { overflow-x: auto; }
+  .viz { --grid: color-mix(in oklab, currentColor 14%, transparent); --axis: color-mix(in oklab, currentColor 45%, transparent);
+         --muted: color-mix(in oklab, currentColor 65%, transparent); }
+  .viz svg { width: 100%; height: auto; display: block; overflow: visible; }
+  .viz svg text { fill: currentColor; font-size: 12px; font-family: inherit; }
+  .viz svg text.muted { fill: var(--muted); }
+  .viz svg text.axis-title { font-size: 12.5px; fill: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: .25rem .9rem; font-size: .85rem; margin: .35rem 0 .5rem; }
+  .legend label { display: inline-flex; align-items: center; gap: .4rem; cursor: pointer; user-select: none; }
+  .legend .off { opacity: .35; }
+  .swatch { width: 1.6rem; height: 0; border-top: 3px solid var(--c); flex: none; }
+  .swatch.dash { border-top-style: dashed; }
+  .tip { position: absolute; pointer-events: none; z-index: 20; background: var(--color-base-300); border: 1px solid var(--grid);
+         border-radius: .5rem; padding: .4rem .6rem; font-size: .8rem; line-height: 1.35; min-width: 11rem; box-shadow: 0 6px 20px #0008; }
+  .tip b { font-weight: 700; }
+  .tip .row { display: flex; align-items: center; gap: .4rem; justify-content: space-between; }
+  .tip .row span:first-child { display: inline-flex; align-items: center; gap: .35rem; }
+  .tip i { width: .7rem; height: .7rem; border-radius: 50%; background: var(--c); display: inline-block; flex: none; }
+  .chartbox { position: relative; }
+  .filters { position: sticky; top: 0; z-index: 30; background: color-mix(in oklab, var(--color-base-100) 92%, transparent);
+             backdrop-filter: blur(6px); border-bottom: 1px solid color-mix(in oklab, currentColor 12%, transparent); }
+  .filters .inner { max-width: 78rem; margin: 0 auto; padding: .5rem 1rem; display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; align-items: center; }
+  .filters label { font-size: .8rem; display: flex; align-items: center; gap: .4rem; }
+  .ctl { display: inline-flex; align-items: center; gap: .5rem; white-space: nowrap; }
+  .filters label, .ctl { white-space: nowrap; }
+  .filters select, .ctl select { width: auto; max-width: min(100%, 34rem); }
+  #n-table td:first-child { white-space: nowrap; }
+  #n-table th { white-space: normal; overflow-wrap: normal; word-break: normal; hyphens: none; vertical-align: bottom; line-height: 1.2; min-width: 4.6rem; }
+  #n-table th:first-child, #n-table td:first-child { min-width: 13rem; overflow-wrap: normal; position: sticky; left: 0; background: var(--color-base-100); }
+  #n-table { min-width: 96rem; }
+  .maps { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); }
+  .maps canvas { width: 100%; height: auto; display: block; image-rendering: pixelated; border-radius: .4rem; background: #000; cursor: crosshair; }
+  .bar { height: .7rem; border-radius: .35rem; }
+  #v-canvas { width: 100%; height: auto; display: block; border-radius: .4rem; background: #050505; }
+  .big { font-size: 1.9rem; font-weight: 800; line-height: 1.05; }
+  .multi { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #method-body p + p { margin-top: 0.6rem; }
+  #method-body a { color: var(--color-info); text-decoration: underline; text-underline-offset: 2px; }
+</style>
+</head>
+<body>
+<div class="wrap" style="padding-bottom:0">
+<header>
+  <span class="badge badge-soft badge-info" id="built"></span>
+  <h1 class="text-3xl font-bold mt-2">__TITLE__</h1>
+  <p class="lede mt-2" id="intro"></p>
+  <div id="status" class="mt-4"></div>
+  <div id="findings" class="mt-6"></div>
+</header>
+</div>
+
+<div class="filters mt-6"><div class="inner">
+  <label>Compare <select id="f-group" class="select select-sm"></select></label>
+  <label>by <select id="f-mode" class="select select-sm">
+    <option value="cases">cases at one inlet pressure</option>
+    <option value="pressures">inlet pressures for one case</option></select></label>
+  <label id="f-pressure-l">Inlet pressure <select id="f-pressure" class="select select-sm"></select></label>
+  <label id="f-case-l">Case <select id="f-case" class="select select-sm"></select></label>
+  <span class="text-xs opacity-60" id="f-note"></span>
+</div></div>
+
+<div class="wrap viz" style="padding-top:0">
+
+<section id="along-x">
+  <h2>1. Oxygen along the nerve</h2>
+  <p class="lede">Oxygen tension summed over each cross section (YZ slice), against the position along the long axis X.
+  The sum is PO<sub>2</sub> times the cross-section area of the cells counted, so it does not depend on the grid spacing; it is
+  proportional to the dissolved oxygen per millimetre of length. The dashed line marks where the circle of Zinn-Haller most likely lies.</p>
+  <div class="flex flex-wrap gap-x-6 gap-y-2 items-center mt-3 text-sm">
+    <label class="ctl">Cells counted <select id="p-cells" class="select select-sm"></select></label>
+    <label class="ctl">Value <select id="p-measure" class="select select-sm">
+      <option value="sum">summed over the slice</option><option value="mean">mean over the slice</option>
+      <option value="delta">summed, difference to the reference line</option></select></label>
+  </div>
+  <div class="legend" id="p-legend"></div>
+  <div class="chartbox" id="p-chart"></div>
+  <p class="text-sm opacity-70 mt-2" id="p-note"></p>
+</section>
+
+<section id="response">
+  <h2>2. Response to inlet pressure</h2>
+  <p class="lede">Each measure against the inlet pressure, one line per case of the group chosen above. A flat line means the measure is held when pressure changes.</p>
+  <div class="legend" id="r-legend"></div>
+  <div class="multi" id="r-charts"></div>
+</section>
+
+<section id="dist">
+  <h2>3. How the tension is distributed</h2>
+  <p class="lede">Share of each region's volume that lies below a given oxygen tension (cumulative distribution). A curve further to the right means better supplied tissue.</p>
+  <div class="legend" id="d-legend"></div>
+  <div class="multi" id="d-charts"></div>
+</section>
+
+<section id="maps">
+  <h2>4. Where it happens</h2>
+  <p class="lede">The oxygen field in planes through the nerve. Left: the run chosen here. Right: its difference to the reference run (blue: less oxygen, red: more). Move the pointer over a map to read values.</p>
+  <div class="flex flex-wrap gap-x-6 gap-y-2 items-center mt-3 text-sm">
+    <label class="ctl">Run <select id="m-run" class="select select-sm"></select></label>
+    <label class="ctl">Reference <select id="m-ref" class="select select-sm"></select></label>
+    <label class="ctl">Plane <select id="m-plane" class="select select-sm"></select></label>
+    <label class="ctl">Colour scale up to <select id="m-max" class="select select-sm">
+      <option>10</option><option>30</option><option selected>60</option><option>80</option></select> mmHg</label>
+    <label class="ctl">Difference scale &plusmn; <select id="m-dmax" class="select select-sm">
+      <option>2</option><option selected>5</option><option>10</option><option>20</option></select> mmHg</label>
+  </div>
+  <div class="maps mt-3">
+    <figure><figcaption class="text-sm mb-1" id="m-cap-a"></figcaption><canvas id="m-a"></canvas>
+      <div class="flex items-center gap-2 text-xs mt-1"><span>0</span><div class="bar grow" id="m-bar-a"></div><span id="m-bar-a-max"></span><span>mmHg</span></div></figure>
+    <figure><figcaption class="text-sm mb-1" id="m-cap-b"></figcaption><canvas id="m-b"></canvas>
+      <div class="flex items-center gap-2 text-xs mt-1"><span id="m-bar-b-min"></span><div class="bar grow" id="m-bar-b"></div><span id="m-bar-b-max"></span><span>mmHg</span></div></figure>
+  </div>
+  <p class="text-sm mt-2" id="m-read">&nbsp;</p>
+  <p class="text-sm opacity-70" id="m-note"></p>
+</section>
+
+<section id="vessels">
+  <h2>5. How the vessels respond</h2>
+  <p class="lede">Every traced vessel segment, coloured by the change of its diameter against the control state (blue: narrower, red: wider). The line width follows the vessel width. The dashed line is the estimate for the circle of Zinn-Haller.</p>
+  <div id="v-body">
+  <div class="flex flex-wrap gap-x-6 gap-y-2 items-center mt-3 text-sm">
+    <label class="ctl">Run <select id="v-run" class="select select-sm"></select></label>
+    <label class="ctl">View <select id="v-view" class="select select-sm"><option value="1">from above (x, y)</option><option value="2">from the side (x, z)</option></select></label>
+    <label class="ctl">Colour scale &plusmn; <select id="v-max" class="select select-sm">
+      <option>5</option><option selected>10</option><option>20</option><option>40</option></select> %</label>
+  </div>
+  <canvas id="v-canvas" class="mt-3"></canvas>
+  <div class="flex items-center gap-2 text-xs mt-1" style="max-width: 28rem"><span id="v-bar-min"></span><div class="bar grow" id="v-bar"></div><span id="v-bar-max"></span><span>% diameter change</span></div>
+  </div>
+  <p class="text-sm mt-2" id="v-note"></p>
+</section>
+
+<section id="numbers">
+  <h2>6. Numbers</h2>
+  <div class="tablewrap"><table class="table table-sm" id="n-table"></table></div>
+</section>
+
+<section id="method">
+  <h2>7. What is behind this</h2>
+  <div id="method-body" class="grid gap-4 md:grid-cols-2"></div>
+</section>
+</div>
+
+<script id="data" type="application/json">__DATA__</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = (id) => document.getElementById(id);
+const CAT = ["#338ced", "#e76624", "#00a888", "#e24d8b", "#9887ef", "#d28e05", "#0aac23", "#eb6263"];
+const RAMP = ["#cce3fd", "#84b9f3", "#338ced", "#1b64be", "#6a4ce2"];  // ordered cases or pressures, light to dark
+const NEUTRAL = "#9c9c9c";
+const fmt = (v, d = 2) => v == null || !isFinite(v) ? "n/a" : Math.abs(v) >= 1000 ? v.toLocaleString("en-US", {maximumFractionDigits: 0}) : v.toFixed(d);
+const runOf = (c, p) => D.runs.find((r) => r.case === c && r.pressure === p);
+const caseOf = (id) => D.cases.find((c) => c.id === id);
+const state = {hidden: new Set()};
+
+function option(sel, value, text) { const o = document.createElement("option"); o.value = value; o.textContent = text; sel.appendChild(o); }
+
+/* The series of the current view: [{run, label, color, dash}], colour by entity (case or pressure), never by rank. */
+function view() {
+  const g = D.groups.find((x) => x.id === $("f-group").value), mode = $("f-mode").value, out = [];
+  if (mode === "cases") {
+    const p = +$("f-pressure").value;
+    g.cases.forEach((c, i) => { const r = runOf(c, p); if (r) out.push({run: r, label: caseOf(c).label, color: colour(g, c, i), dash: caseOf(c).dash}); });
+  } else {
+    const c = $("f-case").value, ps = D.pressures.filter((p) => runOf(c, p));
+    ps.forEach((p, i) => out.push({run: runOf(c, p), label: p + " mmHg", color: ps.length > 1 ? RAMP[Math.round(i * (RAMP.length - 1) / (ps.length - 1))] : RAMP[2]}));
+  }
+  return out;
+}
+function colour(g, c, i) {
+  if (caseOf(c).neutral) return NEUTRAL;
+  const rest = g.cases.filter((x) => !caseOf(x).neutral), k = rest.indexOf(c);
+  return g.ordered ? RAMP[rest.length > 1 ? Math.round(k * (RAMP.length - 1) / (rest.length - 1)) : 2] : CAT[k % CAT.length];
+}
+
+function legend(el, series) {
+  el.innerHTML = "";
+  series.forEach((s) => {
+    const l = document.createElement("label"), key = s.run.id;
+    l.className = state.hidden.has(key) ? "off" : "";
+    l.innerHTML = `<span class="swatch${s.dash ? " dash" : ""}" style="--c:${s.color}"></span>${s.label}`;
+    l.onclick = () => { state.hidden.has(key) ? state.hidden.delete(key) : state.hidden.add(key); redrawAll(); };
+    el.appendChild(l);
+  });
+}
+
+/* Line chart in SVG with a crosshair and a tooltip. series: [{label, color, dash, x[], y[], points}]. */
+function lineChart(box, series, o) {
+  const W = o.width || 1100, H = o.height || 420, m = {l: 64, r: o.right || 18, t: o.vlines ? 44 : 16, b: 44};
+  const xs = series.flatMap((s) => s.x), ys = series.flatMap((s) => s.y).filter((v) => isFinite(v));
+  let x0 = o.x0 ?? Math.min(...xs), x1 = o.x1 ?? Math.max(...xs), y0 = o.y0 ?? Math.min(0, ...ys), y1 = o.y1 ?? Math.max(...ys);
+  if (!(y1 > y0)) { y1 = y0 + 1; }
+  if (o.y1 == null) y1 += 0.06 * (y1 - y0);
+  if (o.y0 == null && y0 < 0) y0 -= 0.06 * (y1 - y0);
+  if (!(x1 > x0)) { x0 -= 1; x1 += 1; }
+  const X = (v) => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r), Y = (v) => H - m.b - (v - y0) / (y1 - y0) * (H - m.t - m.b);
+  const ticks = (a, b, n) => { const raw = (b - a) / n, p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p,
+    step = (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * p, out = []; for (let v = Math.ceil(a / step - 1e-9) * step; v <= b + 1e-9 * step; v += step) out.push(+v.toPrecision(12)); return out; };
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${o.title || ""}">`;
+  const yt = ticks(y0, y1, 5), ydec = yt.length > 1 ? Math.max(0, -Math.floor(Math.log10(yt[1] - yt[0]) + 1e-9)) : 0;
+  for (const v of yt) s += `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text class="muted" x="${m.l - 8}" y="${Y(v) + 4}" text-anchor="end">${fmt(v, ydec)}</text>`;
+  for (const v of (o.xTicks || ticks(x0, x1, 8))) s += `<line x1="${X(v)}" x2="${X(v)}" y1="${H - m.b}" y2="${H - m.b + 5}" stroke="var(--axis)"/><text class="muted" x="${X(v)}" y="${H - m.b + 19}" text-anchor="middle">${v}</text>`;
+  s += `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(Math.max(y0, 0))}" y2="${Y(Math.max(y0, 0))}" stroke="var(--axis)"/>`;
+  s += `<text class="axis-title" x="${(m.l + W - m.r) / 2}" y="${H - 6}" text-anchor="middle">${o.xLabel}</text>`;
+  s += `<text class="axis-title" transform="translate(14 ${(m.t + H - m.b) / 2}) rotate(-90)" text-anchor="middle">${o.yLabel}</text>`;
+  for (const b of (o.bands || [])) s += `<rect x="${X(b.lo)}" width="${X(b.hi) - X(b.lo)}" y="${m.t}" height="${H - m.t - m.b}" fill="currentColor" opacity="0.07"/>`;
+  for (const v of (o.vlines || [])) s += `<line x1="${X(v.x)}" x2="${X(v.x)}" y1="${m.t}" y2="${H - m.b}" stroke="currentColor" stroke-width="1.5" stroke-dasharray="6 5"/>`
+    + `<text x="${X(v.x) - 4}" y="${m.t - 24}">${v.label}</text>` + (v.sub ? `<text class="muted" x="${X(v.x) - 4}" y="${m.t - 8}">${v.sub}</text>` : "");
+  for (const z of series) {
+    let d = "", pen = false;
+    z.x.forEach((x, i) => { const y = z.y[i]; if (!isFinite(y)) { pen = false; return; } d += (pen ? "L" : "M") + X(x).toFixed(1) + " " + Y(y).toFixed(1); pen = true; });
+    s += `<path d="${d}" fill="none" stroke="${z.color}" stroke-width="2" stroke-linejoin="round"${z.dash ? ' stroke-dasharray="7 4"' : ""}/>`;
+    if (z.points) z.x.forEach((x, i) => { if (isFinite(z.y[i])) s += `<circle cx="${X(x)}" cy="${Y(z.y[i])}" r="4.5" fill="${z.color}" stroke="var(--color-base-100)" stroke-width="2"/>`; });
+  }
+  s += `<line class="cross" y1="${m.t}" y2="${H - m.b}" stroke="var(--axis)" visibility="hidden"/><rect class="hit" x="${m.l}" y="${m.t}" width="${W - m.l - m.r}" height="${H - m.t - m.b}" fill="transparent"/></svg>`;
+  box.innerHTML = s + `<div class="tip" hidden></div>`;
+  const svg = box.querySelector("svg"), tip = box.querySelector(".tip"), cross = box.querySelector(".cross");
+  const move = (ev) => {
+    const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) / r.width * W, xv = x0 + (px - m.l) / (W - m.l - m.r) * (x1 - x0);
+    let rows = "", head = null;
+    for (const z of series) {
+      let k = 0, best = Infinity; z.x.forEach((x, i) => { const dd = Math.abs(x - xv); if (dd < best) { best = dd; k = i; } });
+      if (o.snap && best > o.snap) continue;
+      head ??= z.x[k];
+      rows += `<div class="row"><span><i style="--c:${z.color}"></i>${z.label}</span><b>${fmt(z.y[k], o.tipDigits ?? 2)}</b></div>`;
+    }
+    if (!rows) { tip.hidden = true; cross.setAttribute("visibility", "hidden"); return; }
+    cross.setAttribute("x1", X(head)); cross.setAttribute("x2", X(head)); cross.setAttribute("visibility", "visible");
+    tip.innerHTML = `<div class="opacity-70">${o.tipHead ? o.tipHead(head) : fmt(head)}</div>${rows}`; tip.hidden = false;
+    const bx = box.getBoundingClientRect(), left = ev.clientX - bx.left + 14;
+    tip.style.left = Math.min(left, bx.width - tip.offsetWidth - 4) + "px"; tip.style.top = Math.max(ev.clientY - bx.top - tip.offsetHeight - 10, 0) + "px";
+  };
+  svg.addEventListener("pointermove", move);
+  svg.addEventListener("pointerleave", () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); });
+}
+
+/* 1. profile along x */
+const CELLS = [["model", "tissue of the model (surroundings supplied or near a vessel, plus the nerve)", ["surroundings", "sheath", "gap", "core"]],
+  ["nerve", "the nerve (sheath, gap and core)", ["sheath", "gap", "core"]], ["sheath", "sheath only", ["sheath"]], ["gap", "gap only", ["gap"]],
+  ["core", "core only", ["core"]], ["surroundings", "surroundings only", ["surroundings"]],
+  ["slice", "the whole slice (every cell outside a vessel lumen)", ["surroundings", "sheath", "gap", "core", "idle"]]];
+function profile(run, cells, measure) {
+  const cls = CELLS.find((c) => c[0] === cells)[2], n = run.profile.x.length, y = new Array(n);
+  for (let i = 0; i < n; i++) { let s = 0, a = 0; for (const c of cls) { s += run.profile.sum[c][i]; a += run.profile.area[c][i]; }
+    y[i] = measure === "mean" ? (a > 0 ? s / a : NaN) : s; }
+  return y;
+}
+function drawProfile() {
+  const all = view(), series = all.filter((s) => !state.hidden.has(s.run.id)), cells = $("p-cells").value, measure = $("p-measure").value;
+  legend($("p-legend"), all);
+  let lines = series.map((s) => ({label: s.label, color: s.color, dash: s.dash, x: s.run.profile.x, y: profile(s.run, cells, measure === "mean" ? "mean" : "sum")}));
+  let note = "";
+  if (measure === "delta" && lines.length) {
+    const ref = lines[0];
+    lines = lines.slice(1).filter((l) => l.x.length === ref.x.length).map((l) => ({...l, y: l.y.map((v, i) => v - ref.y[i])}));
+    note = `Difference to "${ref.label}". Runs on another grid are left out. `;
+  }
+  const z = D.zinn_haller;
+  lineChart($("p-chart"), lines, {title: "Oxygen along the nerve", xLabel: "Distance along X (mm); the globe is on the left, the posterior ciliary artery inlets near 19 to 20 mm",
+    yLabel: measure === "mean" ? "Mean oxygen tension in the slice (mmHg)" : "Summed oxygen in the slice (mmHg mm²)", x0: 0, x1: D.x_max_mm,
+    vlines: [{x: z.x_mm, label: "Circle of Zinn-Haller", sub: "most likely near x = " + z.x_mm + " mm"}], bands: [{lo: z.lo_mm, hi: z.hi_mm}],
+    tipHead: (x) => "x = " + x.toFixed(2) + " mm", tipDigits: 2, snap: 0.2});
+  $("p-note").textContent = note + D.notes.profile;
+}
+
+/* 2. response curves */
+const MEASURES = [["inflow_ml_min", "Blood inflow (ml/min)", 3], ["diameter_median", "Median change of vessel diameter against control (%)", 1], ["extraction", "Oxygen extraction (share of the oxygen carried in)", 2],
+  ["tissue_mean", "Mean tension in the supplied surroundings (mmHg)", 1], ["sheath_met", "Sheath: share of oxygen demand met (%)", 1], ["gap_met", "Gap: share of oxygen demand met (%)", 1],
+  ["core_met", "Core: share of oxygen demand met (%)", 2], ["sheath_mean", "Sheath: mean tension (mmHg)", 1], ["hypoxic_10", "Supplied tissue below 10 mmHg (%)", 2]];
+function drawResponse() {
+  const g = D.groups.find((x) => x.id === $("f-group").value), box = $("r-charts");
+  const cases = g.cases.map((c, i) => ({c, color: colour(g, c, i), runs: D.pressures.map((p) => runOf(c, p)).filter(Boolean)})).filter((z) => z.runs.length);
+  $("r-legend").innerHTML = cases.map((z) => `<label><span class="swatch${caseOf(z.c).dash ? " dash" : ""}" style="--c:${z.color}"></span>${caseOf(z.c).label}</label>`).join("");
+  box.innerHTML = "";
+  for (const [key, label, digits] of MEASURES) {
+    const card = document.createElement("div"); card.className = "card card-border bg-base-200 p-3"; box.appendChild(card);
+    const inner = document.createElement("div"); inner.className = "chartbox";
+    card.innerHTML = `<h3 class="text-sm">${label}</h3>`; card.appendChild(inner);
+    lineChart(inner, cases.map((z) => ({label: caseOf(z.c).label, color: z.color, dash: caseOf(z.c).dash, points: true, x: z.runs.map((r) => r.pressure), y: z.runs.map((r) => r.metrics[key])})),
+      {width: 520, height: 300, xLabel: "Inlet pressure (mmHg)", yLabel: "", x0: Math.min(...D.pressures) - 4, x1: Math.max(...D.pressures) + 4, xTicks: D.pressures,
+       tipHead: (x) => x + " mmHg", tipDigits: digits, snap: 3});
+  }
+}
+
+/* 3. distributions */
+function drawDist() {
+  const all = view(), series = all.filter((s) => !state.hidden.has(s.run.id)), box = $("d-charts");
+  legend($("d-legend"), all); box.innerHTML = "";
+  for (const [cls, title, xmax] of [["surroundings", "Supplied surroundings", 60], ["sheath", "Sheath", 60], ["gap", "Gap", 30], ["core", "Core", 5]]) {
+    const card = document.createElement("div"); card.className = "card card-border bg-base-200 p-3"; box.appendChild(card);
+    const inner = document.createElement("div"); inner.className = "chartbox"; card.innerHTML = `<h3 class="text-sm">${title}</h3>`; card.appendChild(inner);
+    lineChart(inner, series.map((s) => { const c = s.run.cdf[cls], x = [], y = []; c.forEach((v, i) => { if (D.cdf_x[i] <= xmax) { x.push(D.cdf_x[i]); y.push(100 * v); } });
+      return {label: s.label, color: s.color, dash: s.dash, x, y}; }),
+      {width: 520, height: 300, xLabel: "Oxygen tension (mmHg)", yLabel: "Volume below (%)", x0: 0, x1: xmax, y0: 0, y1: 100, tipHead: (x) => "below " + x.toFixed(1) + " mmHg", tipDigits: 1});
+  }
+}
+
+/* 4. maps: each plane is a PNG whose red and green bytes hold the tension (16 bit, 0 to D.plane_max mmHg) and whose blue byte holds the cell class. */
+const decoded = new Map();
+function decode(url) {
+  if (!decoded.has(url)) decoded.set(url, new Promise((done) => { const im = new Image(); im.onload = () => { const c = document.createElement("canvas"); c.width = im.width; c.height = im.height;
+    const cx = c.getContext("2d", {willReadFrequently: true}); cx.drawImage(im, 0, 0); const px = cx.getImageData(0, 0, im.width, im.height).data, n = im.width * im.height;
+    const v = new Float32Array(n), k = new Uint8Array(n); for (let i = 0; i < n; i++) { v[i] = (px[4 * i] * 256 + px[4 * i + 1]) / 65535 * D.plane_max; k[i] = px[4 * i + 2]; }
+    done({w: im.width, h: im.height, v, k}); }; im.src = url; }));
+  return decoded.get(url);
+}
+const seq = (t) => { t = Math.min(Math.max(t, 0), 1); const a = [[8, 12, 28], [14, 61, 126], [51, 140, 237], [204, 227, 253]], s = t * 3, i = Math.min(Math.floor(s), 2), f = s - i;
+  return a[i].map((c, j) => c + (a[i + 1][j] - c) * f); };
+const diverge = (t) => { t = Math.min(Math.max(t, -1), 1); const mid = [56, 56, 56], end = t < 0 ? [51, 140, 237] : [235, 98, 99], f = Math.abs(t); return mid.map((c, j) => c + (end[j] - c) * f); };
+let mapData = null;
+async function drawMaps() {
+  const run = D.runs.find((r) => r.id === $("m-run").value), ref = D.runs.find((r) => r.id === $("m-ref").value), key = $("m-plane").value;
+  const pa = run.planes[key], pb = ref.planes[key], vmax = +$("m-max").value, dmax = +$("m-dmax").value;
+  $("m-cap-a").textContent = run.label; $("m-cap-b").textContent = `${run.label} minus ${ref.label}`;
+  $("m-bar-a").style.background = `linear-gradient(90deg, ${[0, .33, .67, 1].map((t) => `rgb(${seq(t).map(Math.round)})`)})`; $("m-bar-a-max").textContent = vmax;
+  $("m-bar-b").style.background = `linear-gradient(90deg, ${[-1, 0, 1].map((t) => `rgb(${diverge(t).map(Math.round)})`)})`; $("m-bar-b-min").textContent = -dmax; $("m-bar-b-max").textContent = "+" + dmax;
+  if (!pa) { $("m-note").textContent = "This run has no such plane."; return; }
+  const A = await decode(D.images[pa.png]), B = pb && pb.w === pa.w && pb.h === pa.h ? await decode(D.images[pb.png]) : null;
+  mapData = {A, B, pa};
+  for (const [id, which] of [["m-a", 0], ["m-b", 1]]) {
+    const c = $(id); c.width = A.w; c.height = A.h; const cx = c.getContext("2d"), im = cx.createImageData(A.w, A.h);
+    for (let i = 0; i < A.w * A.h; i++) {
+      let rgb;
+      if (A.k[i] === 255) rgb = [0, 0, 0];
+      else if (which === 0) rgb = seq(A.v[i] / vmax);
+      else rgb = B && B.k[i] !== 255 ? diverge((A.v[i] - B.v[i]) / dmax) : [20, 20, 20];
+      if (which === 0 && A.k[i] === 4) rgb = rgb.map((v) => v * 0.45);
+      im.data[4 * i] = rgb[0]; im.data[4 * i + 1] = rgb[1]; im.data[4 * i + 2] = rgb[2]; im.data[4 * i + 3] = 255;
+    }
+    cx.putImageData(im, 0, 0);
+  }
+  $("m-note").textContent = (B ? "" : "The reference run has another grid, so no difference is shown. ") + pa.note + " Black: vessel lumen. Dimmed on the left map: cells that only conduct oxygen and are not tissue of the model.";
+}
+function readMap(ev) {
+  if (!mapData) return; const c = ev.currentTarget, r = c.getBoundingClientRect(), {A, B, pa} = mapData;
+  const i = Math.min(A.w - 1, Math.floor((ev.clientX - r.left) / r.width * A.w)), j = Math.min(A.h - 1, Math.floor((ev.clientY - r.top) / r.height * A.h)), n = j * A.w + i;
+  const u = pa.u0 + (i + 0.5) * pa.du, v = pa.v0 + (A.h - j - 0.5) * pa.dv, kind = A.k[n] === 255 ? "vessel lumen" : D.class_names[A.k[n]];
+  $("m-read").innerHTML = `${pa.u} = <b>${(u / 1000).toFixed(2)} mm</b>, ${pa.v} = <b>${(v / 1000).toFixed(2)} mm</b> (${kind}): ` + (A.k[n] === 255 ? "no tissue value"
+    : `<b>${fmt(A.v[n])} mmHg</b>` + (B && B.k[n] !== 255 ? `, difference to the reference <b>${(A.v[n] - B.v[n] >= 0 ? "+" : "") + fmt(A.v[n] - B.v[n])} mmHg</b>` : ""));
+}
+
+/* 5. vessels */
+const divergeV = (t) => { t = Math.min(Math.max(t, -1), 1); const mid = [128, 128, 128], end = t < 0 ? [51, 140, 237] : [235, 98, 99], f = Math.abs(t); return mid.map((c, j) => c + (end[j] - c) * f); };
+function drawVessels() {
+  const V = D.vessels, run = D.runs.find((r) => r.id === $("v-run").value);
+  if (!V || !run) { $("v-body").style.display = "none"; $("v-note").textContent = "No run with changed diameters is in yet: the vessels have their control diameters in every run shown."; return; }
+  const k = +$("v-view").value, vmax = +$("v-max").value, c = $("v-canvas"), W = 2400, pad = 60, change = run.diameter_change, n = change.length;
+  const x0 = 0, x1 = D.x_max_mm, u0 = V.low[k] - 0.5, u1 = V.high[k] + 0.5, s = (W - 2 * pad) / (x1 - x0), H = Math.ceil((u1 - u0) * s) + 2 * pad;
+  c.width = W; c.height = H; const cx = c.getContext("2d"); cx.fillStyle = "#050505"; cx.fillRect(0, 0, W, H);
+  const px = (x) => pad + (x - x0) * s, py = (u) => H - pad - (u - u0) * s;
+  cx.font = "24px sans-serif"; cx.fillStyle = "#b8a37a"; cx.strokeStyle = "#3a3a3a"; cx.lineWidth = 1; cx.textAlign = "center";
+  for (let x = 0; x <= x1; x += 5) { cx.beginPath(); cx.moveTo(px(x), H - pad); cx.lineTo(px(x), H - pad + 10); cx.stroke(); cx.fillText(x, px(x), H - pad + 38); }
+  cx.textAlign = "right"; cx.fillText("x (mm)", W - pad, H - pad + 38); cx.textAlign = "left"; cx.fillText((k === 1 ? "y" : "z") + ": " + u0.toFixed(1) + " to " + u1.toFixed(1) + " mm", pad, 34);
+  cx.save(); cx.setLineDash([12, 10]); cx.strokeStyle = "#e0b060"; cx.lineWidth = 2.5; cx.beginPath(); cx.moveTo(px(D.zinn_haller.x_mm), pad); cx.lineTo(px(D.zinn_haller.x_mm), H - pad); cx.stroke(); cx.restore();
+  const order = Array.from({length: n}, (_, i) => i).sort((a, b) => Math.abs(change[a]) - Math.abs(change[b]));
+  cx.lineCap = "round";
+  for (const i of order) {
+    cx.strokeStyle = `rgb(${divergeV(change[i] / vmax).map(Math.round)})`; cx.lineWidth = Math.max(1.6, V.diameter[i] / 1000 * s);
+    cx.beginPath(); cx.moveTo(px(V.ends[6 * i]), py(V.ends[6 * i + k])); cx.lineTo(px(V.ends[6 * i + 3]), py(V.ends[6 * i + 3 + k])); cx.stroke();
+  }
+  $("v-bar").style.background = `linear-gradient(90deg, ${[-1, 0, 1].map((t) => `rgb(${divergeV(t).map(Math.round)})`)})`; $("v-bar-min").textContent = -vmax; $("v-bar-max").textContent = "+" + vmax;
+  const m = run.metrics, sign = (v) => (v >= 0 ? "+" : "") + v.toFixed(1);
+  $("v-note").innerHTML = `<b>${run.label}</b>: median diameter change <b>${sign(m.diameter_median)}%</b>, 5th to 95th percentile ${sign(m.diameter_p5)} to ${sign(m.diameter_p95)}%; blood inflow <b>${fmt(m.inflow_rel, 1)}%</b> of control. The wide trunks do not regulate and keep their diameter.`;
+}
+
+/* 6. numbers */
+function drawNumbers() {
+  const cols = [["Case", (r) => caseOf(r.case).label], ["Inlet (mmHg)", (r) => r.pressure], ["Inflow (ml/min)", (r) => fmt(r.metrics.inflow_ml_min, 3)],
+    ["O₂ in (10⁻⁴ cm³/s)", (r) => fmt(r.metrics.oxygen_in)], ["Extraction", (r) => fmt(r.metrics.extraction, 3)], ["Supplied volume (mm³)", (r) => fmt(r.metrics.supplied_mm3, 0)],
+    ["Surroundings mean (mmHg)", (r) => fmt(r.metrics.tissue_mean, 1)], ["Sheath mean (mmHg)", (r) => fmt(r.metrics.sheath_mean, 1)], ["Sheath met (%)", (r) => fmt(r.metrics.sheath_met, 1)],
+    ["Gap met (%)", (r) => fmt(r.metrics.gap_met, 1)], ["Core met (%)", (r) => fmt(r.metrics.core_met, 2)], ["Below 10 mmHg (%)", (r) => fmt(r.metrics.hypoxic_10, 2)], ["Inflow (% of control)", (r) => fmt(r.metrics.inflow_rel, 1)],
+    ["Diameter change, median (5th to 95th) (%)", (r) => r.metrics.diameter_median == null ? "n/a" : `${fmt(r.metrics.diameter_median, 1)} (${fmt(r.metrics.diameter_p5, 1)} to ${fmt(r.metrics.diameter_p95, 1)})`],
+    ["Converged", (r) => r.metrics.converged ? "yes" : "NO"]];
+  const rank = (r) => D.cases.findIndex((c) => c.id === r.case), rows = [...D.runs].sort((a, b) => rank(a) - rank(b) || a.pressure - b.pressure);
+  $("n-table").innerHTML = `<thead><tr>${cols.map((c, i) => `<th class="${i ? "num" : ""}">${c[0]}</th>`).join("")}</tr></thead><tbody>`
+    + rows.map((r) => `<tr>${cols.map((c, i) => `<td class="${i ? "num" : ""}">${c[1](r)}</td>`).join("")}</tr>`).join("") + "</tbody>";
+}
+
+function syncFilters() {
+  const g = D.groups.find((x) => x.id === $("f-group").value), mode = $("f-mode").value;
+  $("f-pressure-l").style.display = mode === "cases" ? "" : "none"; $("f-case-l").style.display = mode === "pressures" ? "" : "none";
+  const keepP = $("f-pressure").value, keepC = $("f-case").value;
+  $("f-pressure").innerHTML = ""; D.pressures.filter((p) => g.cases.some((c) => runOf(c, p))).forEach((p) => option($("f-pressure"), p, p + " mmHg"));
+  $("f-case").innerHTML = ""; g.cases.filter((c) => D.pressures.some((p) => runOf(c, p))).forEach((c) => option($("f-case"), c, caseOf(c).label));
+  $("f-pressure").value = [...$("f-pressure").options].some((o) => o.value === keepP) ? keepP : (() => { const ps = [...$("f-pressure").options].map((o) => +o.value), count = (q) => g.cases.filter((c) => runOf(c, q)).length - (q === D.control_pressure ? 0.5 : 0);
+    return ps.reduce((best, q) => count(q) > count(best) ? q : best, ps[0]); })();  /* the pressure with the most cases; the control pressure only if nothing else has as many */
+  if ([...$("f-case").options].some((o) => o.value === keepC)) $("f-case").value = keepC;
+  $("f-note").textContent = g.note || "";
+}
+function redrawAll() { drawProfile(); drawResponse(); drawDist(); }
+
+/* set-up */
+$("built").textContent = "Built " + D.built; $("intro").innerHTML = D.intro;
+$("status").innerHTML = `<div class="grid gap-3 md:grid-cols-${Math.min(D.status.length, 3)}">` + D.status.map((s) =>
+  `<div class="alert alert-soft alert-${s.kind}"><span><b>${s.head}</b> ${s.text}</span></div>`).join("") + "</div>";
+if (D.findings.length) $("findings").innerHTML = `<h2 style="margin-top:0">What the runs show</h2><ol class="list-decimal pl-6 mt-2 space-y-2" style="max-width: 62rem">` + D.findings.map((f) =>
+  `<li><b>${f.head}</b> ${f.text}</li>`).join("") + "</ol>";
+D.groups.forEach((g) => option($("f-group"), g.id, g.label));
+$("f-group").value = (D.groups.find((g) => D.pressures.some((p) => g.cases.filter((c) => runOf(c, p)).length >= 2)) || D.groups[0]).id;
+CELLS.forEach((c) => option($("p-cells"), c[0], c[1]));
+D.runs.forEach((r) => { option($("m-run"), r.id, r.label); option($("m-ref"), r.id, r.label); });
+$("m-ref").value = D.control_run; $("m-run").value = (D.runs.find((r) => r.id !== D.control_run) || D.runs[0]).id;
+D.plane_keys.forEach((p) => option($("m-plane"), p[0], p[1]));
+D.runs.filter((r) => r.diameter_change).forEach((r) => option($("v-run"), r.id, r.label));
+for (const id of ["v-run", "v-view", "v-max"]) $(id).onchange = drawVessels;
+$("method-body").innerHTML = D.method.map((m) => `<div class="card card-border bg-base-200"><div class="card-body p-4"><h3>${m.head}</h3><div class="text-sm opacity-85">${m.html}</div></div></div>`).join("");
+syncFilters();
+for (const id of ["f-group", "f-mode"]) $(id).onchange = () => { syncFilters(); redrawAll(); };
+for (const id of ["f-pressure", "f-case", "p-cells", "p-measure"]) $(id).onchange = redrawAll;
+for (const id of ["m-run", "m-ref", "m-plane", "m-max", "m-dmax"]) $(id).onchange = drawMaps;
+for (const id of ["m-a", "m-b"]) { $(id).addEventListener("pointermove", readMap); }
+redrawAll(); drawNumbers(); drawMaps(); drawVessels();
+</script>
+</body>
+</html>
