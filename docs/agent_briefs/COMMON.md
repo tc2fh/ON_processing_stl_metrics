@@ -1,10 +1,10 @@
 # Common rules for every agent on this project
 
-Repo: `E:\LivingEye\processing_stl\ON_processing_stl_metrics` (Windows 11, PowerShell and Git Bash, RTX 5090 32 GB,
+Repo: `D:\LivingEye\processing_stl\ON_processing_stl_metrics` (moved from `E:` in December 2026) (Windows 11, PowerShell and Git Bash, RTX 5090 32 GB,
 32 cores, 135 GB RAM, CUDA Toolkit 13.5 at `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5`,
 Visual Studio 2022, MinGW g++).
-Scratchpad root (the only place for temporary files; make your own subfolder):
-`C:\Users\Tien\AppData\Local\Temp\claude\ba3b6f2279d88ffc\bee065b2-caeb-42a1-b260-2878e48015f3\scratchpad\`
+Scratchpad root (the only place for temporary files; make your own subfolder): the folder named in your own
+brief. It changes with every session of the lead, so it is not written here.
 
 ## Environment
 - Python only as `uv run --no-sync --group viewer python ...` and

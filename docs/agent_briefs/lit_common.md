@@ -1,6 +1,6 @@
 # Common rules for the literature searches
 
-Research only: do not create or edit files in the repository `E:\LivingEye\processing_stl\ON_processing_stl_metrics`
+Research only: do not create or edit files in the repository `D:\LivingEye\processing_stl\ON_processing_stl_metrics`
 (you may read them), do not run project code.
 
 Project in one paragraph: a vessel network skeletonized from lightsheet microscopy of an optic nerve (one tree of
